@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "agent-workbench",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

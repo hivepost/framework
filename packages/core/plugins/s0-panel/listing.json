@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "s0-panel",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

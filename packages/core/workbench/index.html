@@ -1,0 +1,329 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1" />
+  <title>HivePost 框架控制台</title>
+  <link rel="stylesheet" href="./style.css" />
+</head>
+<body>
+  <div id="adminbar" class="adminbar">
+    <div class="adminbar-left">
+      <span class="adminbar-brand"><span class="adminbar-mark">TL</span> HivePost</span>
+      <div class="host" id="host-card">正在加载宿主…</div>
+    </div>
+    <div class="adminbar-right">
+      <div id="permission-indicator" class="adminbar-indicator" role="status" aria-live="polite" aria-label="宿主权限指示层"></div>
+      <div id="adminbar-user" class="adminbar-user"></div>
+    </div>
+  </div>
+
+  <nav class="adminmenu" id="admin-menu" aria-label="后台菜单">
+    <button class="menu-item" type="button" data-action="tab" data-tab="overview"><span class="menu-icon" aria-hidden="true">◇</span><span class="menu-label">概览</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="health"><span class="menu-icon" aria-hidden="true">✜</span><span class="menu-label">状态体检</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="plugins"><span class="menu-icon" aria-hidden="true">▣</span><span class="menu-label">插件</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="sideload"><span class="menu-icon" aria-hidden="true">⇩</span><span class="menu-label">侧载</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="bundles"><span class="menu-icon" aria-hidden="true">▥</span><span class="menu-label">产品包 · 主题</span><span class="count" id="bundles-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="profiles"><span class="menu-icon" aria-hidden="true">▤</span><span class="menu-label">产品组合</span><span class="count" id="profiles-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="front" id="menu-front"><span class="menu-icon" aria-hidden="true">▢</span><span class="menu-label">前台</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="editor" id="menu-editor"><span class="menu-icon" aria-hidden="true">✎</span><span class="menu-label">编辑器</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="permissions"><span class="menu-icon" aria-hidden="true">⚿</span><span class="menu-label">权限设置</span><span class="count" id="permissions-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="automation" id="menu-automation"><span class="menu-icon" aria-hidden="true">◷</span><span class="menu-label">后台任务</span><span class="count" id="automation-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="actions" id="menu-actions"><span class="menu-icon" aria-hidden="true">⛨</span><span class="menu-label">动作闸</span><span class="count" id="actions-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="capabilities" id="menu-capabilities"><span class="menu-icon" aria-hidden="true">◈</span><span class="menu-label">能力</span><span class="count" id="capabilities-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="publishers" id="menu-publishers"><span class="menu-icon" aria-hidden="true">◎</span><span class="menu-label">发布者</span><span class="count" id="publishers-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="context" id="menu-context"><span class="menu-icon" aria-hidden="true">◎</span><span class="menu-label">记忆与上下文</span><span class="count" id="context-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="vault"><span class="menu-icon" aria-hidden="true">⬡</span><span class="menu-label">保险柜与恢复</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="facts"><span class="menu-icon" aria-hidden="true">≡</span><span class="menu-label">事实日志</span><span class="count" id="facts-count">0</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="users" id="menu-users" hidden><span class="menu-icon" aria-hidden="true">◍</span><span class="menu-label">用户</span></button>
+    <button class="menu-item" type="button" data-action="tab" data-tab="settings"><span class="menu-icon" aria-hidden="true">⚙</span><span class="menu-label">设置</span></button>
+    <div class="adminmenu-foot">
+      <strong>共享宿主控制台</strong>
+      <span>桌面 / 服务器共用同一套界面，按宿主能力显隐。</span>
+    </div>
+  </nav>
+
+  <div id="wpbody" class="wpbody">
+    <div class="wpbody-content">
+      <div class="wp-notices" id="wp-notices" hidden></div>
+
+      <section class="page" id="overview-center" hidden>
+        <div class="page-head">
+          <h1>概览</h1>
+          <div class="page-actions"><span class="chip" id="overview-host-line"></span></div>
+        </div>
+        <section class="recovery-bar" id="recovery-bar" aria-label="恢复健康度"></section>
+        <div id="overview-body"></div>
+      </section>
+
+      <section class="page" id="health-page" hidden>
+        <div class="page-head">
+          <h1>状态体检</h1>
+          <div class="page-actions">
+            <span id="health-summary"></span>
+            <button class="btn small ghost" type="button" data-action="health-refresh">重新体检</button>
+          </div>
+        </div>
+        <div id="health-body"></div>
+      </section>
+
+      <section class="page" id="plugins-page" hidden>
+        <div class="page-head">
+          <h1>插件</h1>
+          <div class="page-actions"><span class="chip" id="plugin-summary"></span></div>
+        </div>
+        <div class="wp-tab-nav" id="plugin-tabs" role="tablist" aria-label="插件视图">
+          <button type="button" class="wp-tab active" data-action="plugin-subtab" data-subtab="installed" id="plugin-tab-installed">已安装插件 <span class="count" id="installed-count">0</span></button>
+          <button type="button" class="wp-tab" data-action="plugin-subtab" data-subtab="available" id="plugin-tab-available">可用插件包 <span class="count" id="available-count">0</span></button>
+        </div>
+        <div id="installed-panel">
+          <div class="list-controls">
+            <ul class="subsubsub" id="plugin-status-links"></ul>
+            <div class="list-controls-right">
+              <div id="plugin-bulk-controls" class="list-controls-right">
+                <select id="plugin-bulk-action" aria-label="批量操作">
+                  <option value="">批量操作</option>
+                  <option value="enable">启用</option>
+                  <option value="disable">停用</option>
+                </select>
+                <button class="btn small" type="button" data-action="plugin-bulk-apply">应用</button>
+              </div>
+              <input id="plugin-search" type="search" placeholder="搜索插件…" autocomplete="off" />
+            </div>
+          </div>
+          <div id="installed-list"></div>
+        </div>
+        <div id="available-panel" hidden>
+          <div class="list-controls">
+            <div class="list-controls-right">
+              <input id="available-search" type="search" placeholder="搜索可用插件包…" autocomplete="off" />
+            </div>
+          </div>
+          <div id="available-list"></div>
+        </div>
+        <div id="empty-state" class="empty-mini" hidden>还没有选中插件。安装后点击列表里的「详情」查看插件能力与权限。</div>
+        <div class="postbox" id="plugin-detail-box" hidden>
+          <h2 class="postbox-header">插件详情</h2>
+          <div class="inside" id="plugin-detail"></div>
+        </div>
+        <div class="panel-wrap" id="panel-wrap" hidden>
+          <div class="panel-head">
+            <div><strong>插件面板</strong><span class="chip sandbox">沙箱 iframe</span></div>
+            <button class="btn ghost small" id="close-panel" type="button" data-action="close-panel">关闭</button>
+          </div>
+          <div class="panel-host-indicator" id="panel-indicator" aria-live="polite"></div>
+          <iframe id="plugin-frame" sandbox="allow-scripts" referrerpolicy="no-referrer" title="插件面板"></iframe>
+          <p class="panel-hint">iframe 只允许脚本执行，宿主注入 CSP 禁止网络外联（connect-src 'none'）；没有同源、文件或宿主 DOM 权限。上方指示条由宿主在 iframe 外绘制，插件不能关闭。</p>
+        </div>
+      </section>
+
+      <section class="page" id="sideload-page" hidden>
+        <div class="page-head">
+          <h1>侧载（开发者通道）</h1>
+          <div class="page-actions"><span class="chip warn">未验证通道 · 不受平台背书</span></div>
+        </div>
+        <div class="postbox">
+          <h2 class="postbox-header">边界与规则</h2>
+          <div class="inside">
+            <p class="description">侧载只放<b>本机插件与纯主题</b>；<code>runs=remote-entry</code> 与外部服务器应用不得侧载直装，一律走应用审核（<code>SRC-08</code>）。侧载只能由你显式发起，确认页必须展示来源与产物哈希（<code>SRC-02</code>）；结论始终标「未验证 · 本地检查通过」，不会升格为已审核（<code>SRC-04</code>）；默认关闭自动更新（<code>SRC-03</code>）；联网、导出、后台任务、控制台槽位等高风险能力必须先进入开发者模式并逐项确认。</p>
+            <div class="sideload-path-row">
+              <label for="sideload-path">插件目录（含 plugin.json）</label>
+              <input id="sideload-path" type="text" spellcheck="false" autocomplete="off" placeholder="例如 D://plugins//my-local-plugin" />
+              <button class="btn small ghost" type="button" data-action="sideload-pick">选择目录…</button>
+              <button class="btn small" type="button" data-action="sideload-preview">预检</button>
+            </div>
+          </div>
+        </div>
+        <div id="sideload-result"></div>
+      </section>
+
+      <section class="page" id="bundles-page" hidden>
+        <div class="page-head">
+          <h1>产品包 · 主题</h1>
+          <div class="page-actions"><span class="chip" id="bundle-summary"></span></div>
+        </div>
+        <div class="postbox">
+          <h2 class="postbox-header">产品包 Bundles <span class="count" id="bundle-count">0</span></h2>
+          <div class="inside">
+            <p class="description">主题 = 带 <code>layout.json</code> 的产品包（Bundle）。应用产品包会创建/更新对应产品组合（Profile），并在提供前台渲染组件的宿主上提交布局数据。</p>
+            <div class="list" id="bundle-list"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="profiles-page" hidden>
+        <div class="page-head">
+          <h1>产品组合</h1>
+          <div class="page-actions">
+            <span class="chip" id="profiles-summary"></span>
+            <button class="btn small" type="button" data-action="open-front-mode">打开前台</button>
+            <button class="btn small ghost" type="button" data-action="open-editor-mode">打开编辑器</button>
+          </div>
+        </div>
+        <div class="columns-2">
+          <div class="col-left">
+            <div class="postbox" id="profile-create-box">
+              <h2 class="postbox-header">新建产品组合</h2>
+              <div class="inside">
+                <form id="profile-form" class="profile-form">
+                  <input id="profile-name" type="text" placeholder="例如：示例配置" maxlength="60" autocomplete="off" />
+                  <button class="btn" type="submit">新建组合</button>
+                </form>
+                <p class="form-hint">产品组合（Profile）是宿主上的运行配置：插件集合 + 补丁层 + 已提交布局；不是主题本身（主题 = 带 layout.json 的产品包）。</p>
+              </div>
+            </div>
+            <div class="postbox">
+              <h2 class="postbox-header">已有组合 <span class="count" id="profile-count">0</span></h2>
+              <div class="inside"><div class="list" id="profile-list"></div></div>
+            </div>
+          </div>
+          <div class="col-right">
+            <div class="postbox">
+              <h2 class="postbox-header">组合详情</h2>
+              <div class="inside" id="profile-center"></div>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <section class="page" id="front-page" hidden>
+        <div class="page-head">
+          <h1>前台</h1>
+          <div class="page-actions">
+            <span class="chip" id="front-summary"></span>
+            <button class="btn small" type="button" data-action="open-front-mode">打开前台模式</button>
+          </div>
+        </div>
+        <div class="columns-2">
+          <div class="col-left postbox" id="front-sidebar">
+            <h2 class="postbox-header">选择产品组合 <span class="count" id="front-profile-count">0</span></h2>
+            <div class="inside">
+              <div class="list" id="front-profile-list"></div>
+              <p class="form-hint">桌面前台只渲染 Profile 的 desktop 布局数据；组件由宿主提供，布局只是数据。</p>
+            </div>
+          </div>
+          <div class="col-right" id="front-center"></div>
+        </div>
+      </section>
+
+      <section class="page" id="editor-page" hidden>
+        <div class="page-head">
+          <h1>编辑器</h1>
+          <div class="page-actions">
+            <span class="chip" id="editor-summary"></span>
+            <button class="btn small" type="button" data-action="open-editor-mode">打开独立编辑器</button>
+          </div>
+        </div>
+        <div id="editor-console-root"></div>
+      </section>
+
+      <section class="page" id="permissions-page" hidden>
+        <div class="page-head">
+          <h1>权限设置</h1>
+          <div class="page-actions"><span class="chip" id="permissions-summary"></span></div>
+        </div>
+        <div class="page-grid">
+          <aside class="sidebar" id="permission-sidebar">
+            <section class="block">
+              <div class="block-title">总览视图</div>
+              <div class="perm-view-toggle" id="perm-view-toggle" role="group" aria-label="权限总览视图切换">
+                <button class="btn small" type="button" data-action="permission-view" data-view="by-app" id="perm-view-by-app">按应用看</button>
+                <button class="btn small" type="button" data-action="permission-view" data-view="by-scope" id="perm-view-by-scope">按权限看</button>
+              </div>
+              <p class="form-hint" id="perm-view-hint"></p>
+            </section>
+            <section class="block" id="permission-app-block" style="margin-top:16px">
+              <div class="block-title">应用 <span class="count" id="permission-app-count">0</span></div>
+              <div class="list" id="permission-app-list"></div>
+            </section>
+            <section class="block" id="permission-scope-block" style="margin-top:16px" hidden>
+              <div class="block-title">权限范围 <span class="count" id="permission-scope-count">0</span></div>
+              <div class="list" id="permission-scope-list"></div>
+            </section>
+          </aside>
+          <div class="center" id="permission-center"></div>
+        </div>
+      </section>
+
+      <section class="page" id="automation-page" hidden>
+        <div class="page-head">
+          <h1>后台任务</h1>
+          <div class="page-actions"><span class="chip" id="automation-summary"></span></div>
+        </div>
+        <div id="automation-root"></div>
+      </section>
+
+      <section class="page" id="capabilities-page" hidden>
+        <div class="page-head">
+          <h1>能力</h1>
+          <div class="page-actions">
+            <span class="chip" id="capabilities-summary"></span>
+            <button class="btn small ghost" type="button" data-action="capabilities-refresh">刷新</button>
+          </div>
+        </div>
+        <div id="capabilities-root"></div>
+      </section>
+
+      <section class="page" id="publishers-page" hidden>
+        <div class="page-head">
+          <h1>发布者与审核</h1>
+          <div class="page-actions">
+            <span class="chip" id="publishers-summary"></span>
+            <button class="btn small ghost" type="button" data-action="publishers-refresh">刷新</button>
+          </div>
+        </div>
+        <div id="publishers-root"></div>
+      </section>
+
+      <section class="page" id="actions-page" hidden>
+        <div class="page-head">
+          <h1>动作闸</h1>
+          <div class="page-actions"><span class="chip" id="actions-summary"></span></div>
+        </div>
+        <div id="actions-root"></div>
+      </section>
+
+      <section class="page" id="context-page" hidden>
+        <div class="page-head">
+          <h1>记忆与上下文</h1>
+          <div class="page-actions"><span class="chip" id="context-summary"></span></div>
+        </div>
+        <div id="context-root"></div>
+      </section>
+
+      <section class="page" id="vault-center" hidden>
+        <div class="page-head">
+          <h1>保险柜与恢复</h1>
+          <div class="page-actions"><span class="chip">内核计算 · 宿主呈现 · 插件关不掉</span></div>
+        </div>
+        <div id="vault-panel" class="vault-panel vault-page-panel"></div>
+      </section>
+
+      <section class="page" id="facts-center" hidden>
+        <div class="page-head">
+          <h1>事实日志</h1>
+          <div class="page-actions"><span class="chip" id="facts-shown">0 条</span></div>
+        </div>
+        <div id="facts-section-root" class="console-section-root"></div>
+      </section>
+
+      <section class="page" id="settings-center" hidden></section>
+
+      <section class="page" id="users-page" hidden>
+        <div class="page-head">
+          <h1>用户</h1>
+          <div class="page-actions"><span class="chip" id="users-summary"></span></div>
+        </div>
+        <div id="users-section-root" class="console-section-root"></div>
+      </section>
+    </div>
+  </div>
+  <div id="front-mode" class="front-mode-shell" hidden></div>
+  <div id="editor-mode" class="editor-mode-shell" hidden></div>
+  <div id="auth-screen" class="auth-screen" hidden></div>
+  <dialog id="auth-dialog" class="auth-dialog" aria-labelledby="auth-dialog-title"></dialog>
+  <div class="toast" id="toast" hidden></div>
+  <script src="./panel-sdk.js"></script>
+  <script src="./app.js"></script>
+</body>
+</html>

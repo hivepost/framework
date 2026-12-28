@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "fact-log",
+  "name": "官方事实日志",
+  "version": "0.1.0",
+  "runs": "local",
+  "hostVersion": ">=0.1",
+  "needs": {},
+  "data": {
+    "where": "local-vault",
+    "operator": null
+  },
+  "permissions": [],
+  "requires": [],
+  "keeps": [],
+  "panel": "ui/index.html",
+  "provides": ["console-section"],
+  "console": {
+    "slot": "facts",
+    "title": "事实日志"
+  },
+  "consoleApis": ["facts.read"]
+}

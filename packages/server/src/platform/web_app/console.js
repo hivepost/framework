@@ -1,0 +1,1065 @@
+/* 站点控制台（后台）前端：原生 JS，无构建步骤；严格 CSP（无内联脚本/内联样式）。 */
+(function () {
+  'use strict';
+
+  var root = document.getElementById('console-root');
+  var paletteEl = document.getElementById('console-palette');
+  var toastEl = document.getElementById('console-toast');
+  if (!root || !paletteEl || !toastEl) return;
+
+  var BRAND = document.documentElement.getAttribute('data-brand') || 'HivePost';
+  var SCHEME_KEY = 'hivepost.console.scheme';
+
+  var VIEWS = {
+    overview: { title: '总览', section: '工作台' },
+    content: { title: '内容', section: '管理' },
+    appearance: { title: '外观', section: '管理' },
+    extensions: { title: '扩展', section: '管理' },
+    settings: { title: '设置', section: '系统' }
+  };
+  var NAV = [
+    { label: '工作台', items: ['overview'] },
+    { label: '管理', items: ['content', 'appearance', 'extensions'] },
+    { label: '系统', items: ['settings'] }
+  ];
+
+  var ICONS = {
+    overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
+    content: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><path d="M9 12h7M9 16h5"/></svg>',
+    appearance: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18h1.2a2.2 2.2 0 0 0 0-4.4H12a1.6 1.6 0 0 1 0-3.2h3.5A5.5 5.5 0 0 0 21 8 5 5 0 0 0 12 3z"/><circle cx="7.6" cy="10.2" r="1"/><circle cx="10.2" cy="7.2" r="1"/><circle cx="14" cy="6.8" r="1"/></svg>',
+    extensions: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4H5a2 2 0 0 0-2 2v4h4a2 2 0 1 1 0 4H3v2a2 2 0 0 0 2 2h4v-4a2 2 0 1 1 4 0v4h4a2 2 0 0 0 2-2v-4h-4a2 2 0 1 1 0-4h4V9a2 2 0 0 0-2-2h-4V3z"/></svg>',
+    settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 .95-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55.95H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>',
+    search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
+    sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
+    moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
+    external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
+    logout: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 4H5a1 1 0 0 0-1 1v14a1 1 0 0 0 1 1h5"/><path d="M15 8l4 4-4 4"/><path d="M19 12H9"/></svg>',
+    users: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8" r="3.2"/><path d="M3.5 19a5.5 5.5 0 0 1 11 0"/><path d="M16 5.6a3 3 0 0 1 0 5.6"/><path d="M17.5 14.2A5.2 5.2 0 0 1 20.5 19"/></svg>',
+    command: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 6a3 3 0 1 0-3 3h12a3 3 0 1 0-3-3v12a3 3 0 1 0 3-3H6a3 3 0 1 0 3 3z"/></svg>'
+  };
+
+  var state = {
+    csrf: '',
+    route: 'overview',
+    sectionId: null,
+    routeError: '',
+    overview: null,
+    sections: null,
+    themes: null,
+    apps: null,
+    kernel: null,
+    facts: null,
+    settings: null,
+    settingsCat: 'site',
+    palette: { open: false, query: '', index: 0 }
+  };
+  var toastTimer = null;
+
+  /* -------------------- 基础工具 -------------------- */
+
+  function svgIcon(name) {
+    var span = document.createElement('span');
+    span.className = 'icon';
+    span.innerHTML = ICONS[name] || ICONS.overview;
+    return span;
+  }
+
+  function h(tag, attrs) {
+    var node = document.createElement(tag);
+    if (attrs) {
+      Object.keys(attrs).forEach(function (key) {
+        var val = attrs[key];
+        if (val === null || val === undefined || val === false) return;
+        if (key === 'class') node.className = val;
+        else if (key === 'text') node.textContent = val;
+        else if (key === 'for') node.setAttribute('for', val);
+        else if (key.indexOf('on') === 0 && typeof val === 'function') node.addEventListener(key.slice(2), val);
+        else if (val === true) node.setAttribute(key, '');
+        else node.setAttribute(key, String(val));
+      });
+    }
+    for (var i = 2; i < arguments.length; i++) {
+      var child = arguments[i];
+      if (child === null || child === undefined || child === false) continue;
+      if (Array.isArray(child)) {
+        child.forEach(function (c) {
+          if (c === null || c === undefined || c === false) return;
+          node.appendChild(typeof c === 'string' ? document.createTextNode(c) : c);
+        });
+      } else {
+        node.appendChild(typeof child === 'string' ? document.createTextNode(child) : child);
+      }
+    }
+    return node;
+  }
+
+  function clear(node) {
+    while (node.firstChild) node.removeChild(node.firstChild);
+    return node;
+  }
+
+  function toast(message, kind) {
+    toastEl.textContent = message;
+    toastEl.className = 'toast' + (kind ? ' ' + kind : '');
+    toastEl.hidden = false;
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { toastEl.hidden = true; }, 2600);
+  }
+
+  async function api(method, path, body) {
+    var opts = { method: method, credentials: 'same-origin', headers: {} };
+    if (method !== 'GET') {
+      opts.headers['Content-Type'] = 'application/json';
+      opts.headers['X-Hivepost-CSRF'] = state.csrf;
+      opts.body = JSON.stringify(body || {});
+    }
+    var res = await fetch(path, opts);
+    var data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (res.status === 401) {
+      location.replace('/login?next=' + encodeURIComponent('/console'));
+      throw new Error('未登录');
+    }
+    if (!res.ok) {
+      throw new Error((data && (data.error || data.message)) || ('请求失败（' + res.status + '）'));
+    }
+    return data;
+  }
+
+  /* -------------------- 亮/暗 -------------------- */
+
+  function currentScheme() {
+    return document.documentElement.getAttribute('data-color-scheme') || 'light';
+  }
+
+  function applyScheme(scheme) {
+    document.documentElement.setAttribute('data-color-scheme', scheme);
+    try { localStorage.setItem(SCHEME_KEY, scheme); } catch (_) {}
+  }
+
+  function initScheme() {
+    var saved = '';
+    try { saved = localStorage.getItem(SCHEME_KEY) || ''; } catch (_) {}
+    if (saved !== 'light' && saved !== 'dark') {
+      saved = window.matchMedia && window.matchMedia('(prefers-color-scheme: dark)').matches ? 'dark' : 'light';
+    }
+    applyScheme(saved);
+  }
+
+  function toggleScheme() {
+    applyScheme(currentScheme() === 'dark' ? 'light' : 'dark');
+    render();
+  }
+
+  /* -------------------- 路由与数据 -------------------- */
+
+  function parseHash() {
+    var raw = (location.hash || '').replace(/^#\/?/, '').split('?')[0];
+    var match = raw.match(/^section\/(.+)$/);
+    if (match) return { route: 'section', sectionId: decodeURIComponent(match[1]) };
+    return { route: VIEWS[raw] ? raw : 'overview', sectionId: null };
+  }
+
+  function activeSection() {
+    var list = (state.sections && state.sections.sections) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].pluginId === state.sectionId) return list[i];
+    }
+    return null;
+  }
+
+  async function loadOverview() { state.overview = await api('GET', '/api/console/overview'); }
+  async function loadThemes() { state.themes = await api('GET', '/api/themes'); }
+  async function loadApps() { state.apps = await api('GET', '/api/apps'); }
+  async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
+  async function loadFacts() { state.facts = await api('GET', '/api/facts?pageSize=50'); }
+  async function loadSettings() { state.settings = await api('GET', '/api/console/settings'); }
+  async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
+
+  async function ensureRouteData(route) {
+    state.routeError = '';
+    try {
+      if (route === 'overview') { await Promise.all([state.overview ? null : loadOverview(), loadThemes().catch(function () {})]); }
+      else if (route === 'appearance') { await loadThemes(); }
+      else if (route === 'extensions') { await Promise.all([loadKernel(), loadApps()]); }
+      else if (route === 'content') { await loadFacts(); }
+      else if (route === 'settings') { await loadSettings(); }
+      else if (route === 'section') { await loadSections(); }
+    } catch (err) {
+      state.routeError = err && err.message ? err.message : String(err);
+    }
+  }
+
+  function navigate(route, sectionId) {
+    if (route === 'section') {
+      if (!sectionId) route = 'overview';
+    } else if (!VIEWS[route]) {
+      route = 'overview';
+    }
+    if (state.palette.open) closePalette();
+    var nextHash = route === 'section' ? '#/section/' + encodeURIComponent(sectionId) : '#/' + route;
+    if (location.hash !== nextHash) history.replaceState(null, '', nextHash);
+    state.route = route;
+    state.sectionId = route === 'section' ? sectionId : null;
+    state.routeError = '';
+    render();
+    var expectedRoute = state.route;
+    var expectedSection = state.sectionId;
+    ensureRouteData(route).then(function () {
+      if (state.route === expectedRoute && state.sectionId === expectedSection) render();
+    });
+  }
+
+  /* -------------------- 渲染：外壳 -------------------- */
+
+  function render() {
+    clear(root);
+    root.appendChild(renderSide());
+    var main = h('div', { class: 'main' }, renderTopbar(), h('div', { class: 'content' }, renderView()));
+    root.appendChild(main);
+  }
+
+  function navGroups() {
+    var sections = (state.sections && state.sections.sections) || [];
+    var facts = [];
+    var users = [];
+    var others = [];
+    sections.forEach(function (sec) {
+      var item = { kind: 'section', section: sec };
+      if (sec.slot === 'facts') facts.push(item);
+      else if (sec.slot === 'users') users.push(item);
+      else others.push(item);
+    });
+    var groups = [
+      { label: '工作台', items: [{ kind: 'view', id: 'overview' }] },
+      {
+        label: '管理',
+        items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }].concat(facts)
+      },
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }].concat(users) }
+    ];
+    if (others.length) groups.push({ label: '插件', items: others });
+    return groups;
+  }
+
+  function renderSide() {
+    var brandName = (state.overview && state.overview.siteName) || BRAND;
+    var side = h('aside', { class: 'side' },
+      h('div', { class: 'side-brand' },
+        h('div', { class: 'brand-mark', text: (brandName || 'H').trim().charAt(0).toUpperCase() }),
+        h('div', { class: 'brand-text' }, h('strong', { text: brandName }), h('span', { text: '站点控制台' }))
+      )
+    );
+    var scroll = h('div', { class: 'nav-scroll' });
+    navGroups().forEach(function (group) {
+      scroll.appendChild(h('div', { class: 'nav-label', text: group.label }));
+      group.items.forEach(function (item) {
+        if (item.kind === 'section') {
+          var sec = item.section;
+          scroll.appendChild(h('button', {
+            class: 'nav-item' + (state.route === 'section' && state.sectionId === sec.pluginId ? ' is-active' : ''),
+            type: 'button',
+            title: '插件视图 · ' + sec.pluginId,
+            onclick: function () { navigate('section', sec.pluginId); }
+          }, svgIcon(sec.slot === 'users' ? 'users' : 'content'), h('span', { text: sec.title })));
+          return;
+        }
+        scroll.appendChild(h('button', {
+          class: 'nav-item' + (state.route === item.id ? ' is-active' : ''),
+          type: 'button',
+          onclick: function () { navigate(item.id); }
+        }, svgIcon(item.id), h('span', { text: VIEWS[item.id].title })));
+      });
+    });
+    side.appendChild(scroll);
+
+    var account = state.overview && state.overview.account;
+    var ws = state.overview && state.overview.workspace;
+    var userName = (account && account.username) || root.getAttribute('data-user') || '';
+    var foot = h('div', { class: 'side-foot' },
+      h('a', { class: 'side-link', href: '/app' }, svgIcon('external'), h('span', { text: '打开工作区' })),
+      h('div', { class: 'account' },
+        h('div', { class: 'avatar', text: (userName || '?').charAt(0).toUpperCase() }),
+        h('div', { class: 'account-text' },
+          h('strong', { text: (account && (account.displayName || account.username)) || userName }),
+          h('span', { text: (ws && ws.name) || root.getAttribute('data-workspace') || '' })
+        ),
+        h('button', {
+          class: 'icon-btn', type: 'button', title: '退出登录', 'aria-label': '退出登录',
+          onclick: logout
+        }, svgIcon('logout'))
+      )
+    );
+    side.appendChild(foot);
+    return side;
+  }
+
+  function viewMeta() {
+    if (state.route === 'section') {
+      var sec = activeSection();
+      return { section: '插件视图', title: sec ? sec.title : '插件视图' };
+    }
+    return VIEWS[state.route];
+  }
+
+  function renderTopbar() {
+    var meta = viewMeta();
+    return h('header', { class: 'topbar' },
+      h('div', { class: 'crumbs' }, h('span', { text: meta.section }), h('span', { text: '/' }), h('strong', { text: meta.title })),
+      h('div', { class: 'topbar-spacer' }),
+      h('button', { class: 'search-trigger', type: 'button', 'aria-label': '搜索与命令', onclick: openPalette },
+        svgIcon('search'), h('span', { class: 'search-label', text: '搜索与命令' }), h('kbd', { text: 'Ctrl K' })),
+      h('button', {
+        class: 'top-btn', type: 'button', title: currentScheme() === 'dark' ? '切换为浅色' : '切换为深色',
+        'aria-label': '切换亮/暗', onclick: toggleScheme
+      }, svgIcon(currentScheme() === 'dark' ? 'sun' : 'moon')),
+      h('a', { class: 'top-btn top-link', href: '/app' }, svgIcon('external'), h('span', { text: '工作区' }))
+    );
+  }
+
+  function pageHead(section, title, sub) {
+    return h('div', { class: 'page-head' },
+      h('p', { class: 'eyebrow', text: section }),
+      h('h1', { text: title }),
+      sub ? h('p', { class: 'page-sub', text: sub }) : null
+    );
+  }
+
+  function renderView() {
+    if (state.route === 'section') return viewSection();
+    if (state.route === 'content') return viewContent();
+    if (state.route === 'appearance') return viewAppearance();
+    if (state.route === 'extensions') return viewExtensions();
+    if (state.route === 'settings') return viewSettings();
+    return viewOverview();
+  }
+
+  function loadingCard(message) {
+    return h('div', { class: 'card empty', text: state.routeError || message });
+  }
+
+  /* -------------------- 视图：总览 -------------------- */
+
+  function statCard(label, value, note) {
+    return h('div', { class: 'card stat' },
+      h('div', { class: 'stat-label', text: label }),
+      h('div', { class: 'stat-value', text: value }),
+      h('div', { class: 'stat-note', text: note || '' })
+    );
+  }
+
+  function kvRow(label, value, badge) {
+    var dd = h('dd', null, h('span', { text: value || '—' }));
+    if (badge) {
+      dd.appendChild(document.createTextNode(' '));
+      dd.appendChild(h('span', { class: 'badge muted', text: badge }));
+    }
+    return h('div', { class: 'row' }, h('dt', { text: label }), dd);
+  }
+
+  function actionRow(title, desc, label, onclick) {
+    return h('div', { class: 'item' },
+      h('div', { class: 'item-body' }, h('div', { class: 'item-title-row' }, h('h3', { class: 'item-title', text: title })), h('p', { class: 'item-desc', text: desc })),
+      h('div', { class: 'item-actions' }, h('button', { class: 'btn ghost btn-sm', type: 'button', text: label, onclick: onclick }))
+    );
+  }
+
+  function roleLabel(role) {
+    return { workspace_owner: '所有者', workspace_admin: '管理员', workspace_editor: '编辑', workspace_viewer: '只读' }[role] || role || '';
+  }
+
+  function activeThemeObj() {
+    var data = state.themes;
+    if (!data || !Array.isArray(data.themes)) return null;
+    return data.themes.find(function (t) { return t.id === data.activeThemeId; }) || data.themes[0] || null;
+  }
+
+  function viewOverview() {
+    var wrap = h('div', null, pageHead('工作台', '总览', '站点概况与常用入口。'));
+    var o = state.overview;
+    if (!o) {
+      wrap.appendChild(loadingCard('正在读取站点概况…'));
+      return wrap;
+    }
+    var active = activeThemeObj();
+    wrap.appendChild(h('div', { class: 'grid stats' },
+      statCard('插件', o.stats.pluginsEnabled + ' / ' + o.stats.pluginsInstalled, '已启用 / 已安装'),
+      statCard('主题', String(o.stats.themes), active ? active.name : '—'),
+      statCard('应用', String(o.stats.apps), '应用目录'),
+      statCard('版本', o.version || '—', o.brand + ' 服务器')
+    ));
+
+    var dl = h('dl', { class: 'rows' },
+      kvRow('站点名称', o.siteName),
+      kvRow('产品', o.brand),
+      kvRow('工作区', (o.workspace && o.workspace.name) || '—', roleLabel(o.workspace && o.workspace.role)),
+      kvRow('账号', (o.account && o.account.username) || '—', o.account && o.account.instanceAdmin ? '实例管理员' : '成员')
+    );
+    var siteCard = h('section', { class: 'card' }, h('h2', { class: 'card-title', text: '站点' }), h('p', { class: 'card-desc', text: '当前站点与工作区信息。' }), dl);
+
+    var actions = h('div', { class: 'item-list' },
+      actionRow('选择主题', '切换站点外观，调整主题选项', '去外观', function () { navigate('appearance'); }),
+      actionRow('插件与应用', '启用、停用插件，查看应用目录', '去扩展', function () { navigate('extensions'); }),
+      actionRow('站点资料', '修改站点名称，查看账号信息', '去设置', function () { navigate('settings'); })
+    );
+    var quickCard = h('section', { class: 'card' }, h('h2', { class: 'card-title', text: '快捷操作' }), h('p', { class: 'card-desc', text: '常用入口，一步直达。' }), actions);
+
+    wrap.appendChild(h('div', { class: 'grid two-col' }, siteCard, quickCard));
+    return wrap;
+  }
+
+  /* -------------------- 视图：插件面板（console-section） -------------------- */
+
+  function viewSection() {
+    var sec = activeSection();
+    var wrap = h('div', null, pageHead(
+      '插件视图',
+      sec ? sec.title : '插件视图',
+      sec ? ('由「' + (sec.pluginName || sec.pluginId) + '」提供 · 槽位 ' + sec.slot + ' · 在沙箱内运行，只能通过宿主桥读取数据。') : ''
+    ));
+    if (!state.sections) {
+      wrap.appendChild(loadingCard('正在读取插件视图…'));
+      return wrap;
+    }
+    if (!sec) {
+      wrap.appendChild(h('section', { class: 'card' },
+        h('h2', { class: 'card-title', text: '视图不可用' }),
+        h('p', { class: 'card-desc', text: '这个视图来自插件声明，可能插件已停用或卸载。' }),
+        h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }),
+          h('button', { class: 'btn btn-sm', type: 'button', text: '去扩展查看插件', onclick: function () { navigate('extensions'); } }))
+      ));
+      return wrap;
+    }
+    var baseSrc = '/console/plugin/' + encodeURIComponent(sec.pluginId);
+    var frame = h('iframe', {
+      class: 'plugin-frame',
+      title: sec.title,
+      sandbox: 'allow-scripts',
+      referrerpolicy: 'no-referrer',
+      src: baseSrc,
+      'data-plugin': sec.pluginId
+    });
+    var meta = h('div', { class: 'plugin-frame-meta' },
+      h('span', { class: 'badge accent', text: (sec.pluginName || sec.pluginId) + ' · v' + (sec.version || '0') }),
+      h('span', { class: 'badge', text: '槽位 ' + sec.slot }),
+      h('span', { class: 'item-meta', text: '只读沙箱桥：' + (((sec.apis || []).join('、')) || '无接口') }),
+      h('span', { class: 'spacer' }),
+      h('button', {
+        class: 'btn btn-sm', type: 'button', text: '刷新',
+        onclick: function () { frame.src = baseSrc + '?t=' + Date.now(); }
+      })
+    );
+    wrap.appendChild(h('section', { class: 'card plugin-card' }, meta, h('div', { class: 'plugin-frame-wrap' }, frame)));
+    return wrap;
+  }
+
+  function respondRpc(source, payload) {
+    if (!source) return;
+    try {
+      var message = { type: 'tl-console-rpc-result', id: payload.id, ok: Boolean(payload.ok) };
+      if (payload.ok) message.data = payload.data;
+      else { message.error = payload.error || '宿主拒绝调用'; if (payload.code) message.code = payload.code; }
+      source.postMessage(message, '*');
+    } catch (_) { /* 忽略失效 iframe */ }
+  }
+
+  function handleSectionRpc(frame, data) {
+    var source = frame.contentWindow;
+    if (!source) return;
+    var pluginId = frame.getAttribute('data-plugin') || '';
+    var sec = null;
+    var list = (state.sections && state.sections.sections) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].pluginId === pluginId) { sec = list[i]; break; }
+    }
+    var apiName = String(data.api || '');
+    if (!sec || (sec.apis || []).indexOf(apiName) === -1) {
+      respondRpc(source, { id: data.id, ok: false, error: '插件未声明控制台接口：' + (apiName || '?'), code: 'console.rpc.denied' });
+      return;
+    }
+    if (apiName === 'facts.read') {
+      var params = data.params || {};
+      var query = new URLSearchParams();
+      if (params.search) query.set('search', String(params.search));
+      if (params.type) query.set('type', String(params.type));
+      query.set('page', String(params.page || 1));
+      query.set('pageSize', String(params.pageSize || 25));
+      api('GET', '/api/facts?' + query.toString()).then(function (res) {
+        respondRpc(source, { id: data.id, ok: true, data: res });
+      }).catch(function (err) {
+        respondRpc(source, { id: data.id, ok: false, error: err.message || String(err) });
+      });
+      return;
+    }
+    if (apiName === 'users.read') {
+      var account = state.overview && state.overview.account;
+      if (!account || !account.instanceAdmin) {
+        respondRpc(source, { id: data.id, ok: false, error: '仅实例管理员可查看账号列表', code: 'console.rpc.forbidden' });
+        return;
+      }
+      api('GET', '/api/platform/admin/accounts').then(function (res) {
+        var accounts = (res && res.accounts) || [];
+        var users = accounts.map(function (item) {
+          var copy = {};
+          Object.keys(item).forEach(function (key) { copy[key] = item[key]; });
+          if (!copy.capabilities) copy.capabilities = [];
+          return copy;
+        });
+        respondRpc(source, {
+          id: data.id, ok: true,
+          data: {
+            users: users,
+            roles: [{ id: 'instance_admin', label: '实例管理员' }, { id: 'user', label: '普通用户' }],
+            canManage: false,
+            me: account.username
+          }
+        });
+      }).catch(function (err) {
+        respondRpc(source, { id: data.id, ok: false, error: err.message || String(err) });
+      });
+      return;
+    }
+    respondRpc(source, {
+      id: data.id, ok: false,
+      error: '控制台只读桥暂不支持写操作（' + apiName + '）；账号变更请前往实例管理页',
+      code: 'console.rpc.readonly'
+    });
+  }
+
+  window.addEventListener('message', function (event) {
+    var data = event.data || {};
+    if (data.type !== 'tl-console-rpc') return;
+    var frames = document.querySelectorAll('iframe.plugin-frame');
+    for (var i = 0; i < frames.length; i++) {
+      if (frames[i].contentWindow === event.source) {
+        handleSectionRpc(frames[i], data);
+        return;
+      }
+    }
+  });
+
+  /* -------------------- 视图：内容 -------------------- */
+
+  function shortJson(value) {
+    var text = '';
+    try { text = JSON.stringify(value); } catch (_) { text = String(value); }
+    if (text === undefined) text = '';
+    return text.length > 160 ? text.slice(0, 160) + '…' : text;
+  }
+
+  function viewContent() {
+    var wrap = h('div', null, pageHead('管理', '内容', '工作区的事实记录（只读预览）。业务内容视图由插件向控制台注册。'));
+    if (!state.facts) {
+      wrap.appendChild(loadingCard('正在读取内容…'));
+      return wrap;
+    }
+    var items = state.facts.items || state.facts.facts || [];
+    var total = state.facts.total != null ? state.facts.total : items.length;
+    var card = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '事实记录' }),
+      h('p', { class: 'card-desc', text: items.length ? '最近 ' + items.length + ' 条（共 ' + total + ' 条）' : '工作区还没有记录。' })
+    );
+    if (!items.length) {
+      card.appendChild(h('div', { class: 'empty', text: '暂无内容' }));
+      wrap.appendChild(card);
+      return wrap;
+    }
+    var tbody = h('tbody');
+    items.forEach(function (f) {
+      tbody.appendChild(h('tr', null,
+        h('td', { class: 'mono', text: String(f.seq != null ? f.seq : '') }),
+        h('td', null, h('span', { class: 'badge', text: f.type || f.kind || '—' })),
+        h('td', { text: f.actor || '—' }),
+        h('td', { class: 'mono', text: shortJson(f.payload) })
+      ));
+    });
+    var table = h('table', { class: 'facts' },
+      h('thead', null, h('tr', null, h('th', { text: '#' }), h('th', { text: '类型' }), h('th', { text: '操作者' }), h('th', { text: '内容' }))),
+      tbody
+    );
+    card.appendChild(h('div', { class: 'table-wrap' }, table));
+    wrap.appendChild(card);
+    return wrap;
+  }
+
+  /* -------------------- 视图：外观 -------------------- */
+
+  function viewAppearance() {
+    var wrap = h('div', null, pageHead('管理', '外观', '主题决定前台的布局与样式；选择后立即生效。'));
+    var data = state.themes;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在读取主题…'));
+      return wrap;
+    }
+    var list = h('div', { class: 'item-list' });
+    (data.themes || []).forEach(function (theme) {
+      var active = theme.id === data.activeThemeId;
+      list.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-icon', text: (theme.name || theme.id).charAt(0) }),
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('h3', { class: 'item-title', text: theme.name || theme.id }),
+            h('span', { class: 'item-meta', text: 'v' + (theme.version || '0') }),
+            theme.default ? h('span', { class: 'badge', text: '默认' }) : null,
+            active ? h('span', { class: 'badge accent', text: '使用中' }) : null
+          ),
+          theme.description ? h('p', { class: 'item-desc', text: theme.description }) : null
+        ),
+        h('div', { class: 'item-actions' },
+          active
+            ? h('span', { class: 'badge ok', text: '当前主题' })
+            : h('button', { class: 'btn btn-sm', type: 'button', text: '启用', onclick: function () { activateTheme(theme.id); } })
+        )
+      ));
+    });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '主题' }),
+      h('p', { class: 'card-desc', text: '共 ' + (data.themes || []).length + ' 个主题，来自内置与站点 themes/ 目录。' }),
+      list
+    ));
+
+    var activeTheme = activeThemeObj();
+    if (activeTheme) {
+      var settings = activeTheme.settings || [];
+      var form = h('form', { class: 'card', onsubmit: function (event) { event.preventDefault(); saveThemeSettings(activeTheme, form); } });
+      form.appendChild(h('h2', { class: 'card-title', text: '「' + (activeTheme.name || activeTheme.id) + '」设置' }));
+      form.appendChild(h('p', { class: 'card-desc', text: '选项随站点保存，切换主题不会丢失。' }));
+      if (!settings.length) {
+        form.appendChild(h('div', { class: 'notice', text: '这个主题没有可调选项。' }));
+      }
+      settings.forEach(function (item) {
+        form.appendChild(themeField(item, (activeTheme.values || {})[item.key]));
+      });
+      if (settings.length) {
+        form.appendChild(h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '修改后点击保存生效' }),
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'btn primary', type: 'submit', text: '保存设置' })
+        ));
+      }
+      wrap.appendChild(form);
+    }
+    return wrap;
+  }
+
+  function themeField(item, value) {
+    var field = h('div', { class: 'field' });
+    var inputId = 'theme-' + item.key;
+    field.appendChild(h('label', { for: inputId, text: item.label || item.key }));
+    if (item.kind === 'select') {
+      var sel = h('select', { class: 'select', id: inputId, name: item.key });
+      (item.options || []).forEach(function (opt) {
+        var option = h('option', { value: opt.value, text: opt.label || opt.value });
+        if (String(value) === String(opt.value)) option.selected = true;
+        sel.appendChild(option);
+      });
+      field.appendChild(sel);
+    } else if (item.kind === 'boolean') {
+      var cb = h('input', { type: 'checkbox', id: inputId, name: item.key });
+      cb.checked = Boolean(value);
+      field.appendChild(h('label', { class: 'check', for: inputId }, cb, h('span', { text: '启用' })));
+    } else {
+      var input = h('input', { class: 'input', type: 'text', id: inputId, name: item.key, maxlength: 200 });
+      input.value = value == null ? '' : String(value);
+      field.appendChild(input);
+    }
+    if (item.help) field.appendChild(h('span', { class: 'help', text: item.help }));
+    return field;
+  }
+
+  function collectThemeValues(theme, form) {
+    var values = {};
+    (theme.settings || []).forEach(function (item) {
+      var input = form.querySelector('[name="' + item.key + '"]');
+      if (!input) return;
+      values[item.key] = item.kind === 'boolean' ? Boolean(input.checked) : input.value;
+    });
+    return values;
+  }
+
+  async function saveThemeSettings(theme, form) {
+    try {
+      state.themes = await api('POST', '/api/themes/settings', { themeId: theme.id, values: collectThemeValues(theme, form) });
+      if (state.overview) state.overview.stats.activeThemeId = state.themes.activeThemeId;
+      toast('主题设置已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function activateTheme(id) {
+    try {
+      state.themes = await api('POST', '/api/themes/active', { themeId: id });
+      if (state.overview) state.overview.stats.activeThemeId = state.themes.activeThemeId;
+      toast('已启用主题', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  /* -------------------- 视图：扩展 -------------------- */
+
+  function pluginRow(plugin, installed) {
+    var manifest = plugin.manifest || {};
+    var id = manifest.id || plugin.sourceId || '';
+    var enabled = Boolean(plugin.enabled);
+    var badge = installed
+      ? (enabled ? h('span', { class: 'badge ok', text: '已启用' }) : h('span', { class: 'badge muted', text: '已停用' }))
+      : null;
+    var action = null;
+    if (!installed) {
+      action = manifest
+        ? h('button', { class: 'btn btn-sm', type: 'button', text: '安装', onclick: function () { installPlugin(plugin.sourceId); } })
+        : null;
+    } else if (enabled) {
+      action = h('button', { class: 'btn btn-sm ghost', type: 'button', text: '停用', onclick: function () { pluginAction(id, 'disable'); } });
+    } else {
+      action = h('button', { class: 'btn btn-sm', type: 'button', text: '启用', onclick: function () { pluginAction(id, 'enable'); } });
+    }
+    return h('div', { class: 'item' },
+      h('div', { class: 'item-icon', text: (manifest.name || id || '?').charAt(0) }),
+      h('div', { class: 'item-body' },
+        h('div', { class: 'item-title-row' },
+          h('h3', { class: 'item-title', text: manifest.name || id || '（清单不可用）' }),
+          h('span', { class: 'item-meta', text: (id || '') + (manifest.version ? ' · v' + manifest.version : '') }),
+          badge
+        ),
+        manifest.description ? h('p', { class: 'item-desc', text: manifest.description }) : null,
+        plugin.error ? h('p', { class: 'item-desc', text: '清单读取失败：' + plugin.error }) : null
+      ),
+      h('div', { class: 'item-actions' }, action)
+    );
+  }
+
+  function viewExtensions() {
+    var wrap = h('div', null, pageHead('管理', '扩展', '插件向站点注册功能；启用或停用即时生效。'));
+    var kernel = state.kernel;
+    if (!kernel) {
+      wrap.appendChild(loadingCard('正在读取插件与状态…'));
+      return wrap;
+    }
+    var installed = kernel.installed || [];
+    var installedIds = {};
+    installed.forEach(function (p) { installedIds[(p.manifest && p.manifest.id) || ''] = true; });
+
+    var appList = (state.apps && state.apps.apps) || [];
+    var appsCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '应用' }),
+      h('p', { class: 'card-desc', text: '应用按清单组合主题与插件，来自站点 apps/ 目录。' })
+    );
+    if (!appList.length) {
+      appsCard.appendChild(h('div', { class: 'empty', text: '应用目录为空' }));
+    } else {
+      var appItems = h('div', { class: 'item-list' });
+      appList.forEach(function (app) {
+        appItems.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-icon', text: (app.icon || app.name || '?').charAt(0) }),
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: app.name || app.id }),
+              h('span', { class: 'item-meta', text: (app.id || '') + ' · v' + (app.version || '0') })
+            ),
+            app.description ? h('p', { class: 'item-desc', text: app.description }) : null,
+            h('p', { class: 'item-meta', text: '主题：' + (app.theme || '—') + (app.plugins && app.plugins.length ? ' · 插件：' + app.plugins.join('、') : '') })
+          )
+        ));
+      });
+      appsCard.appendChild(appItems);
+    }
+    wrap.appendChild(appsCard);
+
+    var installedList = h('div', { class: 'item-list' });
+    if (!installed.length) installedList.appendChild(h('div', { class: 'empty', text: '还没有安装插件' }));
+    installed.forEach(function (p) { installedList.appendChild(pluginRow(p, true)); });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '已安装插件' }),
+      h('p', { class: 'card-desc', text: '共 ' + installed.length + ' 个；启停只影响当前站点，随时可切换。' }),
+      installedList
+    ));
+
+    var available = (kernel.available || []).filter(function (p) {
+      var id = (p.manifest && p.manifest.id) || '';
+      return !installedIds[id] && (p.manifest || p.error);
+    });
+    var availList = h('div', { class: 'item-list' });
+    if (!available.length) availList.appendChild(h('div', { class: 'empty', text: '没有可安装的插件' }));
+    available.forEach(function (p) { availList.appendChild(pluginRow(p, false)); });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '可安装插件' }),
+      h('p', { class: 'card-desc', text: '来自站点 plugins/ 目录与内置来源。' }),
+      availList
+    ));
+
+    return wrap;
+  }
+
+  async function reloadAfterPluginChange() {
+    await loadKernel();
+    try { await loadOverview(); } catch (_) {}
+    try { await loadSections(); } catch (_) {}
+  }
+
+  async function pluginAction(id, verb) {
+    try {
+      await api('POST', '/api/plugins/' + encodeURIComponent(id) + '/' + verb, {});
+      await reloadAfterPluginChange();
+      toast(verb === 'enable' ? '插件已启用' : '插件已停用', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function installPlugin(sourceId) {
+    try {
+      await api('POST', '/api/plugins/install', { sourceId: sourceId });
+      await reloadAfterPluginChange();
+      toast('插件已安装', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  /* -------------------- 视图：设置 -------------------- */
+
+  function viewSettings() {
+    var wrap = h('div', null, pageHead('系统', '设置', '站点资料、账号与运行环境。'));
+    var labels = { site: '站点与品牌', account: '账号与安全', about: '关于' };
+    var cats = h('div', { class: 'settings-cats' });
+    ['site', 'account', 'about'].forEach(function (id) {
+      cats.appendChild(h('button', {
+        class: 'cat-btn' + (state.settingsCat === id ? ' is-active' : ''),
+        type: 'button',
+        text: labels[id],
+        onclick: function () { state.settingsCat = id; render(); }
+      }));
+    });
+    var panel = h('div', { class: 'settings-main' });
+    if (state.settingsCat === 'site') panel.appendChild(sectionSite());
+    else if (state.settingsCat === 'account') panel.appendChild(sectionAccount());
+    else panel.appendChild(sectionAbout());
+    wrap.appendChild(h('div', { class: 'settings-layout' }, cats, panel));
+    return wrap;
+  }
+
+  function sectionSite() {
+    var s = state.settings;
+    if (!s) return loadingCard('正在读取站点设置…');
+    var input = h('input', { class: 'input', id: 'site-name', type: 'text', maxlength: s.maxLength || 80 });
+    input.value = s.siteName || '';
+    var note = h('span', { class: 'saved-note', text: '当前设置已保存' });
+    input.addEventListener('input', function () {
+      note.textContent = '有未保存的更改';
+      note.className = 'saved-note is-dirty';
+    });
+    var form = h('form', { class: 'card', onsubmit: function (event) { event.preventDefault(); saveSiteName(input.value); } });
+    form.appendChild(h('h2', { class: 'card-title', text: '站点资料' }));
+    form.appendChild(h('p', { class: 'card-desc', text: '站点名称显示在控制台标题与浏览器标签上。' }));
+    form.appendChild(h('div', { class: 'field' },
+      h('label', { for: 'site-name', text: '站点名称' }),
+      input,
+      h('span', { class: 'help', text: '最多 ' + (s.maxLength || 80) + ' 个字符；留空并保存恢复默认（' + (s.defaultSiteName || BRAND) + '）。' })
+    ));
+    form.appendChild(h('div', { class: 'card-foot' },
+      note,
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost', type: 'button', text: '恢复默认', onclick: function () { input.value = ''; saveSiteName(''); } }),
+      h('button', { class: 'btn primary', type: 'submit', text: '保存设置' })
+    ));
+    return form;
+  }
+
+  async function saveSiteName(value) {
+    try {
+      state.settings = await api('POST', '/api/console/settings', { siteName: value });
+      if (state.overview) state.overview.siteName = state.settings.siteName;
+      toast('设置已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function sectionAccount() {
+    var o = state.overview || {};
+    var account = o.account || {};
+    var ws = o.workspace || {};
+    var links = o.links || {};
+    var dl = h('dl', { class: 'rows' },
+      kvRow('用户名', account.username || root.getAttribute('data-user') || '—'),
+      kvRow('显示名称', account.displayName || '—'),
+      kvRow('工作区', ws.name || '—', roleLabel(ws.role)),
+      kvRow('实例管理员', account.instanceAdmin ? '是' : '否')
+    );
+    var buttons = [];
+    if (account.instanceAdmin && links.instanceAdmin) {
+      buttons.push(h('a', { class: 'btn btn-sm', href: links.instanceAdmin }, '进入实例管理'));
+    }
+    buttons.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '退出登录', onclick: logout }));
+    return h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '账号与安全' }),
+      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；账号管理在实例管理页进行。' }),
+      dl,
+      h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), buttons)
+    );
+  }
+
+  function sectionAbout() {
+    var o = state.overview || {};
+    var dl = h('dl', { class: 'rows' },
+      kvRow('产品', o.brand || BRAND),
+      kvRow('版本', o.version || '—'),
+      kvRow('工作区 ID', (o.workspace && o.workspace.id) || '—'),
+      kvRow('控制台地址', '/console')
+    );
+    return h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '关于' }),
+      h('p', { class: 'card-desc', text: '站点控制台随服务器宿主提供；主题、插件与应用来自站点目录。' }),
+      dl
+    );
+  }
+
+  /* -------------------- 命令面板 -------------------- */
+
+  function commands() {
+    var list = [];
+    Object.keys(VIEWS).forEach(function (id) {
+      list.push({ label: '前往' + VIEWS[id].title, hint: VIEWS[id].section, run: function () { navigate(id); } });
+    });
+    list.push({
+      label: '切换为' + (currentScheme() === 'dark' ? '浅色' : '深色') + '外观',
+      hint: '外观',
+      run: toggleScheme
+    });
+    ((state.themes && state.themes.themes) || []).forEach(function (t) {
+      if (t.id === state.themes.activeThemeId) return;
+      list.push({ label: '使用主题：' + (t.name || t.id), hint: '主题', run: function () { activateTheme(t.id); } });
+    });
+    ((state.sections && state.sections.sections) || []).forEach(function (sec) {
+      list.push({ label: '打开插件视图：' + sec.title, hint: '插件', run: function () { navigate('section', sec.pluginId); } });
+    });
+    list.push({ label: '打开工作区', hint: '/app', run: function () { location.href = '/app'; } });
+    list.push({ label: '退出登录', hint: '账号', run: logout });
+    return list;
+  }
+
+  function filteredCommands() {
+    var q = state.palette.query.trim().toLowerCase();
+    var all = commands();
+    if (!q) return all;
+    return all.filter(function (c) { return (c.label + ' ' + (c.hint || '')).toLowerCase().indexOf(q) !== -1; });
+  }
+
+  function fillPaletteList(list) {
+    clear(list);
+    var items = filteredCommands();
+    if (!items.length) {
+      list.appendChild(h('div', { class: 'palette-empty', text: '没有匹配的结果' }));
+      return;
+    }
+    if (state.palette.index >= items.length) state.palette.index = items.length - 1;
+    items.forEach(function (item, idx) {
+      var btn = h('button', { class: 'palette-item' + (idx === state.palette.index ? ' is-active' : ''), type: 'button' },
+        svgIcon('command'), h('span', { text: item.label }), h('span', { class: 'hint', text: item.hint || '' }));
+      btn.addEventListener('click', function () { closePalette(); item.run(); });
+      list.appendChild(btn);
+    });
+  }
+
+  function openPalette() {
+    state.palette = { open: true, query: '', index: 0 };
+    paletteEl.hidden = false;
+    clear(paletteEl);
+    var input = h('input', {
+      class: 'palette-input', type: 'text', placeholder: '搜索页面与操作…',
+      'aria-label': '搜索与命令', autocomplete: 'off', spellcheck: 'false'
+    });
+    var list = h('div', { class: 'palette-list' });
+    var panel = h('div', { class: 'palette-panel' },
+      h('div', { class: 'palette-input-row' }, svgIcon('search'), input),
+      list
+    );
+    paletteEl.appendChild(panel);
+    paletteEl.onmousedown = function (event) { if (event.target === paletteEl) closePalette(); };
+    input.addEventListener('input', function () {
+      state.palette.query = input.value;
+      state.palette.index = 0;
+      fillPaletteList(list);
+    });
+    input.addEventListener('keydown', function (event) {
+      var items = filteredCommands();
+      if (event.key === 'ArrowDown') {
+        event.preventDefault();
+        state.palette.index = Math.min(state.palette.index + 1, Math.max(items.length - 1, 0));
+        fillPaletteList(list);
+      } else if (event.key === 'ArrowUp') {
+        event.preventDefault();
+        state.palette.index = Math.max(state.palette.index - 1, 0);
+        fillPaletteList(list);
+      } else if (event.key === 'Enter') {
+        event.preventDefault();
+        var item = items[state.palette.index];
+        if (item) { closePalette(); item.run(); }
+      }
+    });
+    fillPaletteList(list);
+    input.focus();
+  }
+
+  function closePalette() {
+    state.palette.open = false;
+    paletteEl.hidden = true;
+    paletteEl.onmousedown = null;
+    clear(paletteEl);
+  }
+
+  /* -------------------- 账号动作 -------------------- */
+
+  async function logout() {
+    try { await api('POST', '/api/auth/logout', {}); } catch (_) {}
+    location.href = '/login';
+  }
+
+  /* -------------------- 启动 -------------------- */
+
+  async function boot() {
+    initScheme();
+    try {
+      var res = await fetch('/api/auth/me', { credentials: 'same-origin' });
+      var me = await res.json();
+      if (!me || !me.authenticated) {
+        location.replace('/login?next=' + encodeURIComponent('/console'));
+        return;
+      }
+      state.csrf = me.csrfToken || '';
+      var initial = parseHash();
+      state.route = initial.route;
+      state.sectionId = initial.sectionId;
+      await Promise.all([ensureRouteData(state.route), loadSections().catch(function () {})]);
+      render();
+    } catch (err) {
+      clear(root);
+      root.appendChild(h('div', { class: 'console-boot', text: '控制台加载失败：' + (err && err.message ? err.message : String(err)) }));
+    }
+  }
+
+  window.addEventListener('hashchange', function () {
+    var next = parseHash();
+    if (next.route === state.route && next.sectionId === state.sectionId) return;
+    navigate(next.route, next.sectionId);
+  });
+
+  document.addEventListener('keydown', function (event) {
+    if ((event.ctrlKey || event.metaKey) && (event.key || '').toLowerCase() === 'k') {
+      event.preventDefault();
+      if (state.palette.open) closePalette(); else openPalette();
+    } else if (event.key === 'Escape' && state.palette.open) {
+      closePalette();
+    }
+  });
+
+  boot();
+})();

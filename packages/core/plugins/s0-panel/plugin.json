@@ -1,0 +1,17 @@
+{
+  "schema": 1,
+  "id": "s0-panel",
+  "name": "S0 非 Agent 只读面板样例",
+  "version": "0.1.0",
+  "runs": "local",
+  "hostVersion": ">=0.1",
+  "needs": {},
+  "data": {
+    "where": "local-vault",
+    "operator": null
+  },
+  "permissions": [],
+  "requires": [],
+  "keeps": ["settings"],
+  "panel": "ui/index.html"
+}

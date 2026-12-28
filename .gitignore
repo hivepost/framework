@@ -1,0 +1,21 @@
+node_modules/
+/target/
+.pnpm-store/
+release/artifacts/*
+!release/artifacts/.gitignore
+release/server/
+**/dist/
+**/build/
+**/coverage/
+.verify-shots/
+*.log
+.DS_Store
+# 各应用自己的打包输出
+apps/*/release/
+apps/*/release-*/
+# 工具/协作缓存（不属于产品源码，本机生成）
+.qoder/
+# 本地发布签名凭据（只放本机或 CI Secrets，禁止提交）
+**/.signing.env
+apps/desktop/.signing.env
+sbom/

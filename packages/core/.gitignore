@@ -1,0 +1,11 @@
+/.data/
+/.data-desktop/
+/.data-server/
+/.workbench*.png
+/.workbench.log
+/.chrome-profile/
+/.chrome*.log
+/.cargo-*.log
+/.package-release.log
+/.electron-run.log
+/.desktop-shot.png

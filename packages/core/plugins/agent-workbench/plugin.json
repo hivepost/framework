@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "agent-workbench",
+  "name": "Agent 工作台",
+  "version": "0.1.0",
+  "runs": "local",
+  "hostVersion": ">=0.3.0",
+  "needs": {
+    "js-runtime": "required",
+    "crypto-sha256": "required"
+  },
+  "data": {
+    "where": "local-vault",
+    "operator": null
+  },
+  "permissions": [
+    { "id": "read-local", "why": "只读动作：计算本次输入的长度与摘要并返回摘要预览，不访问外部网络、模型或文件系统。" },
+    { "id": "write-local-file", "why": "写动作：仅提出写入工作区备注文件的请求，必须经宿主人工确认后才执行；不会自动落盘。" }
+  ],
+  "requires": [],
+  "keeps": [],
+  "main": "app/index.js"
+}

@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "fact-log",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

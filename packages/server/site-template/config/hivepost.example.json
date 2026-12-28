@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "listen": "127.0.0.1:4318",
+  "databaseUrl": "postgres://hivepost:CHANGE_ME@127.0.0.1:5432/hivepost?sslmode=disable",
+  "siteName": "我的站点"
+}

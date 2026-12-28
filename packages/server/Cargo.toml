@@ -1,0 +1,130 @@
+[package]
+name = "hivepost-server"
+version = "0.3.0"
+edition = "2021"
+description = "HivePost server host: PostgreSQL platform foundation, auth/session, workspace API, backup/restore"
+publish = false
+
+[lib]
+name = "hivepost_server"
+path = "src/lib.rs"
+
+[[bin]]
+name = "hivepost-server"
+path = "src/main.rs"
+
+[[bin]]
+name = "hivepost-server-ops"
+path = "src/bin/hivepost-server-ops.rs"
+required-features = ["platform"]
+
+[features]
+# 平台底座（PostgreSQL 多用户/多租户/应用平台）。单用户最小构建：
+# `cargo build -p hivepost-server --no-default-features --bin hivepost-server`
+default = ["platform"]
+platform = ["dep:tokio-postgres"]
+
+[dependencies]
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+rand = "0.8"
+hex = "0.4"
+base64 = "0.22"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+async-trait = "0.1"
+futures-util = "0.3"
+sha2 = "0.10"
+argon2 = "0.5"
+aes-gcm = "0.10"
+hkdf = "0.12"
+hmac = "0.12"
+unicode-normalization = "0.1"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"], optional = true }
+hivepost-core = { path = "../core", version = "=0.3.0" }
+hivepost-host = { path = "../host", version = "=0.3.0" }
+tower = { version = "0.5", features = ["util"] }
+
+[target.'cfg(unix)'.dependencies]
+libc = "0.2"
+
+[dev-dependencies]
+serde_json = "1"
+tokio-postgres = { version = "0.7", features = ["with-serde_json-1"] }
+tempfile = "3"
+tower = { version = "0.5", features = ["util"] }
+
+[[test]]
+name = "platform_auth_s0"
+path = "tests/platform_auth_s0.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_multi_instance"
+path = "tests/platform_multi_instance.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_rls"
+path = "tests/platform_rls.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_s0"
+path = "tests/platform_s0.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_s3_auth"
+path = "tests/platform_s3_auth.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_s3_install_profile"
+path = "tests/platform_s3_install_profile.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_s3_web_governance"
+path = "tests/platform_s3_web_governance.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_s3_web_write"
+path = "tests/platform_s3_web_write.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_server_apps_s2b"
+path = "tests/platform_server_apps_s2b.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_server_apps_s2c"
+path = "tests/platform_server_apps_s2c.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_server_apps_s2d"
+path = "tests/platform_server_apps_s2d.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_server_apps_s2e"
+path = "tests/platform_server_apps_s2e.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "platform_workspace_e2ee"
+path = "tests/platform_workspace_e2ee.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "site_install"
+path = "tests/site_install.rs"
+required-features = ["platform"]
+
+[[test]]
+name = "site_upgrade"
+path = "tests/site_upgrade.rs"
+required-features = ["platform"]

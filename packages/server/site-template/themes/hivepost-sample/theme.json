@@ -1,0 +1,66 @@
+{
+  "schema": 1,
+  "id": "hivepost-sample",
+  "name": "示例主题 · 便签台",
+  "version": "0.1.0",
+  "description": "HivePost 发行包示例主题：标题 + 说明 + 便签插件的首屏，演示主题布局、可调设置与插件槽位；可在控制台「外观」里启用或修改设置。",
+  "form": "desktop",
+  "default": false,
+  "layout": {
+    "schema": 1,
+    "id": "hivepost-sample-desktop",
+    "name": "示例主题 · 便签台",
+    "form": "desktop",
+    "root": {
+      "type": "stack",
+      "props": { "gap": "lg" },
+      "children": [
+        {
+          "type": "heading",
+          "props": { "text": "{{settings.title}}", "level": 1 }
+        },
+        {
+          "type": "text",
+          "props": { "text": "{{settings.subtitle}}", "tone": "muted" }
+        },
+        {
+          "type": "plugin-run",
+          "props": {
+            "pluginId": "notes",
+            "kind": "app",
+            "title": "便签摘要",
+            "label": "便签内容",
+            "button": "生成摘要"
+          }
+        }
+      ]
+    }
+  },
+  "settings": [
+    {
+      "key": "title",
+      "label": "首屏标题",
+      "kind": "text",
+      "default": "便签台",
+      "help": "显示在页面顶部；不超过 200 字"
+    },
+    {
+      "key": "subtitle",
+      "label": "首屏说明",
+      "kind": "text",
+      "default": "示例主题随发行包提供：可直接改这里的 theme.json，或在控制台「外观」里保存设置覆盖。",
+      "help": "显示在标题下方；可留空"
+    },
+    {
+      "key": "density",
+      "label": "界面密度",
+      "kind": "select",
+      "default": "comfortable",
+      "options": [
+        { "value": "comfortable", "label": "舒适" },
+        { "value": "compact", "label": "紧凑" }
+      ]
+    }
+  ],
+  "tokens": {}
+}

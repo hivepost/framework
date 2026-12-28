@@ -1,0 +1,595 @@
+//! 主题服务（HivePost 壳/宿主层）：主题 = 布局 + 样式 token + 可调设置 schema + 用户覆盖。
+//!
+//! - 内置通用主题 `hivepost-default`（`workbench/themes/<id>/theme.json`）；
+//! - 外部主题根：应用目录自带 `themes/` 与 `HIVEPOST_THEMES_DIR`（每子目录一个 `<id>/theme.json`）；
+//! - 用户选择与设置覆盖持久化到 `<data-dir>/themes/state.json`；
+//! - 优先级：用户已保存且仍存在的主题 → `HIVEPOST_APP_DIR` 清单声明的主题 → 主题默认。
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use hivepost_core::error::KernelError;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+
+use crate::app_manifest::AppManifest;
+
+const THEME_STATE_SCHEMA: u32 = 1;
+/// 额外主题根目录（每个子目录是一个 `<id>/theme.json` 主题包）。
+pub const THEMES_DIR_ENV: &str = "HIVEPOST_THEMES_DIR";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeSettingOption {
+    pub value: String,
+    pub label: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeSetting {
+    pub key: String,
+    pub label: String,
+    pub kind: String,
+    #[serde(rename = "default")]
+    pub default_value: Value,
+    #[serde(default)]
+    pub options: Vec<ThemeSettingOption>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub help: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ThemeManifest {
+    pub schema: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    #[serde(default)]
+    pub description: String,
+    pub form: String,
+    #[serde(default)]
+    pub default: bool,
+    pub layout: Value,
+    #[serde(default)]
+    pub settings: Vec<ThemeSetting>,
+    #[serde(default)]
+    pub tokens: BTreeMap<String, String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ThemeStateFile {
+    #[serde(default = "default_state_schema")]
+    schema: u32,
+    #[serde(default)]
+    active_theme_id: Option<String>,
+    #[serde(default)]
+    settings: BTreeMap<String, BTreeMap<String, Value>>,
+}
+
+impl Default for ThemeStateFile {
+    fn default() -> Self {
+        Self {
+            schema: THEME_STATE_SCHEMA,
+            active_theme_id: None,
+            settings: BTreeMap::new(),
+        }
+    }
+}
+
+fn default_state_schema() -> u32 {
+    THEME_STATE_SCHEMA
+}
+
+const BUILTIN_THEME_JSON: &[(&str, &str)] = &[(
+    "hivepost-default",
+    include_str!("../workbench/themes/hivepost-default/theme.json"),
+)];
+
+/// 产品官方内置主题覆盖位（产品宿主启动时注册；未注册时使用通用默认主题）。
+static BUILTIN_THEME_OVERRIDE: std::sync::OnceLock<(&'static str, &'static str)> =
+    std::sync::OnceLock::new();
+
+/// 用产品官方内置主题替换通用内置默认主题（同一进程只可注册一次）。
+pub fn register_default_builtin_theme(
+    id: &'static str,
+    raw: &'static str,
+) -> Result<(), KernelError> {
+    let theme = parse_theme(raw, id)?;
+    if theme.id != id {
+        return Err(KernelError::coded(
+            "theme.shape",
+            format!("注册的内置主题 id 与主题内容不一致：{id}"),
+        ));
+    }
+    BUILTIN_THEME_OVERRIDE
+        .set((id, raw))
+        .map_err(|_| KernelError::coded("theme.shape", "内置默认主题已注册，不能重复替换"))
+}
+
+fn is_valid_theme_id(raw: &str) -> bool {
+    !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '-')
+}
+
+fn parse_theme(raw: &str, label: &str) -> Result<ThemeManifest, KernelError> {
+    let theme: ThemeManifest = serde_json::from_str(raw).map_err(|e| {
+        KernelError::coded(
+            "theme.shape",
+            format!("主题 {label} 不是合法 theme.json：{e}"),
+        )
+    })?;
+    if theme.schema != 1 || theme.form != "desktop" || !is_valid_theme_id(&theme.id) {
+        return Err(KernelError::coded(
+            "theme.shape",
+            format!("主题 {label} 的 schema/id/form 不符合约定"),
+        ));
+    }
+    Ok(theme)
+}
+
+/// 内置主题清单（产品注册了官方内置主题时以它替换通用默认主题）。
+pub fn builtin_themes() -> Result<Vec<ThemeManifest>, KernelError> {
+    let mut out = Vec::new();
+    let entries: &[(&str, &str)] = match BUILTIN_THEME_OVERRIDE.get() {
+        Some(entry) => std::slice::from_ref(entry),
+        None => BUILTIN_THEME_JSON,
+    };
+    for (id, raw) in entries {
+        let theme = parse_theme(raw, id)?;
+        if theme.id != *id {
+            return Err(KernelError::coded(
+                "theme.shape",
+                format!("内置主题 {id} 的 id 与登记不一致"),
+            ));
+        }
+        out.push(theme);
+    }
+    Ok(out)
+}
+
+/// 外部主题根目录：应用目录自带 `themes/` 与 `HIVEPOST_THEMES_DIR`。
+pub fn external_theme_roots() -> Vec<PathBuf> {
+    let mut roots = Vec::new();
+    if let Ok(apps) = crate::app_manifest::apps_catalog() {
+        for app in apps {
+            let themes = app.dir.join("themes");
+            if themes.is_dir() && !roots.contains(&themes) {
+                roots.push(themes);
+            }
+        }
+    }
+    if let Ok(raw) = std::env::var(THEMES_DIR_ENV) {
+        for path in std::env::split_paths(&raw) {
+            if path.is_dir() && !roots.contains(&path) {
+                roots.push(path);
+            }
+        }
+    }
+    roots
+}
+
+/// 装配主题：内置主题 + 各根目录下的 `<id>/theme.json`（目录名与 id 一致，id 不得重复）。
+pub fn assemble_themes(roots: &[PathBuf]) -> Result<Vec<ThemeManifest>, KernelError> {
+    let mut themes = builtin_themes()?;
+    for root in roots {
+        if !root.is_dir() {
+            continue;
+        }
+        let entries = fs::read_dir(root).map_err(|e| {
+            KernelError::coded(
+                "theme.io",
+                format!("读取主题目录失败（{}）：{e}", root.display()),
+            )
+        })?;
+        let mut dirs: Vec<PathBuf> = entries
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.is_dir())
+            .collect();
+        dirs.sort();
+        for dir in dirs {
+            let file = dir.join("theme.json");
+            if !file.is_file() {
+                continue;
+            }
+            let dir_id = dir
+                .file_name()
+                .and_then(|name| name.to_str())
+                .unwrap_or_default()
+                .to_string();
+            let raw = fs::read_to_string(&file).map_err(|e| {
+                KernelError::coded(
+                    "theme.io",
+                    format!("读取主题失败（{}）：{e}", file.display()),
+                )
+            })?;
+            let theme = parse_theme(&raw, &dir_id)?;
+            if theme.id != dir_id {
+                return Err(KernelError::coded(
+                    "theme.shape",
+                    format!(
+                        "主题目录 {dir_id} 与 theme.json 的 id（{}）不一致",
+                        theme.id
+                    ),
+                ));
+            }
+            if themes.iter().any(|existing| existing.id == theme.id) {
+                return Err(KernelError::coded(
+                    "theme.shape",
+                    format!("主题 id 重复：{}", theme.id),
+                ));
+            }
+            themes.push(theme);
+        }
+    }
+    Ok(themes)
+}
+
+fn env_themes() -> Result<Vec<ThemeManifest>, KernelError> {
+    assemble_themes(&external_theme_roots())
+}
+
+fn state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join("themes").join("state.json")
+}
+
+fn load_state(data_dir: &Path) -> ThemeStateFile {
+    let Ok(raw) = fs::read_to_string(state_path(data_dir)) else {
+        return ThemeStateFile::default();
+    };
+    match serde_json::from_str::<ThemeStateFile>(&raw) {
+        Ok(state) if state.schema == THEME_STATE_SCHEMA => state,
+        // 主题偏好属于 UI 设置：损坏或未来 schema 时回退默认，不阻塞站点打开。
+        _ => ThemeStateFile::default(),
+    }
+}
+
+fn save_state(data_dir: &Path, state: &ThemeStateFile) -> Result<(), KernelError> {
+    let dir = data_dir.join("themes");
+    fs::create_dir_all(&dir)
+        .map_err(|e| KernelError::coded("theme.io", format!("创建主题状态目录失败：{e}")))?;
+    let raw = serde_json::to_string_pretty(state)
+        .map_err(|e| KernelError::coded("theme.io", format!("序列化主题状态失败：{e}")))?;
+    let path = state_path(data_dir);
+    let tmp = dir.join("state.json.tmp");
+    fs::write(&tmp, raw)
+        .map_err(|e| KernelError::coded("theme.io", format!("写入主题状态失败：{e}")))?;
+    if path.exists() {
+        let _ = fs::remove_file(&path);
+    }
+    fs::rename(&tmp, &path)
+        .map_err(|e| KernelError::coded("theme.io", format!("替换主题状态失败：{e}")))
+}
+
+fn default_theme_id(themes: &[ThemeManifest]) -> Option<String> {
+    themes
+        .iter()
+        .find(|t| t.default)
+        .or_else(|| themes.first())
+        .map(|t| t.id.clone())
+}
+
+fn validate_setting(setting: &ThemeSetting, value: &Value) -> Result<Value, KernelError> {
+    match setting.kind.as_str() {
+        "select" => {
+            let raw = value.as_str().ok_or_else(|| {
+                KernelError::coded(
+                    "theme.settings",
+                    format!("设置 {} 必须是字符串", setting.key),
+                )
+            })?;
+            if !setting.options.iter().any(|opt| opt.value == raw) {
+                return Err(KernelError::coded(
+                    "theme.settings",
+                    format!("设置 {} 的值不在允许选项内", setting.key),
+                ));
+            }
+            Ok(Value::String(raw.to_string()))
+        }
+        "text" => {
+            let raw = value.as_str().ok_or_else(|| {
+                KernelError::coded(
+                    "theme.settings",
+                    format!("设置 {} 必须是字符串", setting.key),
+                )
+            })?;
+            if raw.chars().count() > 200 {
+                return Err(KernelError::coded(
+                    "theme.settings",
+                    format!("设置 {} 超过 200 字上限", setting.key),
+                ));
+            }
+            Ok(Value::String(raw.to_string()))
+        }
+        "boolean" => {
+            let raw = value.as_bool().ok_or_else(|| {
+                KernelError::coded(
+                    "theme.settings",
+                    format!("设置 {} 必须是布尔值", setting.key),
+                )
+            })?;
+            Ok(Value::Bool(raw))
+        }
+        other => Err(KernelError::coded(
+            "theme.shape",
+            format!("主题设置 {} 的类型 {other} 不受支持", setting.key),
+        )),
+    }
+}
+
+fn effective_values(
+    theme: &ThemeManifest,
+    overrides: Option<&BTreeMap<String, Value>>,
+) -> Map<String, Value> {
+    let mut values = Map::new();
+    for setting in &theme.settings {
+        let value = overrides
+            .and_then(|map| map.get(&setting.key))
+            .and_then(|candidate| validate_setting(setting, candidate).ok())
+            .unwrap_or_else(|| setting.default_value.clone());
+        values.insert(setting.key.clone(), value);
+    }
+    values
+}
+
+/// 当前主题视图：`{ activeThemeId, themes: [...], app? }`。
+pub fn theme_view(data_dir: &Path) -> Result<Value, KernelError> {
+    let app_dir = crate::app_manifest::app_dir_from_env();
+    let app = match &app_dir {
+        Some(dir) => Some(crate::app_manifest::load_app_manifest(dir)?),
+        None => None,
+    };
+    let roots = external_theme_roots();
+    let mut view = theme_view_assembled(data_dir, app.as_ref(), &roots)?;
+    if app.is_none() {
+        let active = view
+            .get("activeThemeId")
+            .and_then(Value::as_str)
+            .unwrap_or_default()
+            .to_string();
+        if let Ok(apps) = crate::app_manifest::apps_catalog() {
+            if let Some(found) = apps.iter().find(|item| item.manifest.theme == active) {
+                view["app"] = found.manifest.view();
+            }
+        }
+    }
+    Ok(view)
+}
+
+/// 显式装配版（测试/嵌入用）。
+pub fn theme_view_assembled(
+    data_dir: &Path,
+    app: Option<&AppManifest>,
+    theme_roots: &[PathBuf],
+) -> Result<Value, KernelError> {
+    let themes = assemble_themes(theme_roots)?;
+    let state = load_state(data_dir);
+    let active_id = state
+        .active_theme_id
+        .clone()
+        .filter(|id| themes.iter().any(|t| &t.id == id))
+        .or_else(|| {
+            app.map(|manifest| manifest.theme.clone())
+                .filter(|id| themes.iter().any(|t| &t.id == id))
+        })
+        .or_else(|| default_theme_id(&themes));
+    let list: Vec<Value> = themes
+        .iter()
+        .map(|theme| {
+            let values = effective_values(theme, state.settings.get(&theme.id));
+            json!({
+                "schema": theme.schema,
+                "id": theme.id,
+                "name": theme.name,
+                "version": theme.version,
+                "description": theme.description,
+                "form": theme.form,
+                "default": theme.default,
+                "layout": theme.layout,
+                "settings": theme.settings,
+                "tokens": theme.tokens,
+                "values": values,
+            })
+        })
+        .collect();
+    let mut view = json!({ "activeThemeId": active_id, "themes": list });
+    if let Some(manifest) = app {
+        view["app"] = manifest.view();
+    }
+    Ok(view)
+}
+
+/// 切换当前主题（校验主题存在；含内置与外部装配的主题）。
+pub fn set_active_theme(data_dir: &Path, theme_id: &str) -> Result<Value, KernelError> {
+    let themes = env_themes()?;
+    if !themes.iter().any(|t| t.id == theme_id) {
+        return Err(KernelError::coded(
+            "theme.not-found",
+            format!("找不到主题：{theme_id}"),
+        ));
+    }
+    let mut state = load_state(data_dir);
+    state.active_theme_id = Some(theme_id.to_string());
+    save_state(data_dir, &state)?;
+    theme_view(data_dir)
+}
+
+/// 保存某个主题的用户设置覆盖（按 schema 校验，只保留主题声明的键）。
+pub fn set_theme_settings(
+    data_dir: &Path,
+    theme_id: &str,
+    values: &Map<String, Value>,
+) -> Result<Value, KernelError> {
+    let themes = env_themes()?;
+    let theme = themes
+        .iter()
+        .find(|t| t.id == theme_id)
+        .ok_or_else(|| KernelError::coded("theme.not-found", format!("找不到主题：{theme_id}")))?;
+    let mut next = load_state(data_dir);
+    for key in values.keys() {
+        if !theme.settings.iter().any(|s| &s.key == key) {
+            return Err(KernelError::coded(
+                "theme.settings",
+                format!("主题 {theme_id} 没有设置项 {key}"),
+            ));
+        }
+    }
+    let entry = next.settings.entry(theme_id.to_string()).or_default();
+    for setting in &theme.settings {
+        if let Some(value) = values.get(&setting.key) {
+            entry.insert(setting.key.clone(), validate_setting(setting, value)?);
+        }
+    }
+    next.active_theme_id = Some(theme_id.to_string());
+    save_state(data_dir, &next)?;
+    theme_view(data_dir)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::tempdir;
+
+    fn write_theme(root: &Path, dir_id: &str, manifest: &Value) {
+        let dir = root.join(dir_id);
+        fs::create_dir_all(&dir).unwrap();
+        fs::write(dir.join("theme.json"), manifest.to_string()).unwrap();
+    }
+
+    #[test]
+    fn default_theme_is_builtin_generic_workbench() {
+        let tmp = tempdir().unwrap();
+        let view = theme_view_assembled(tmp.path(), None, &[]).unwrap();
+        assert_eq!(view["activeThemeId"], "hivepost-default");
+        let theme = &view["themes"][0];
+        assert_eq!(theme["id"], "hivepost-default");
+        assert_eq!(theme["values"]["title"], "HivePost 工作台");
+        assert_eq!(theme["values"]["density"], "comfortable");
+        assert!(view.get("app").is_none());
+    }
+
+    #[test]
+    fn external_theme_dir_is_assembled_and_app_theme_becomes_default() {
+        let tmp = tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        let themes_root = tmp.path().join("themes");
+        write_theme(
+            &themes_root,
+            "ext-theme",
+            &json!({
+                "schema": 1,
+                "id": "ext-theme",
+                "name": "外部装配主题",
+                "version": "0.1.0",
+                "form": "desktop",
+                "default": false,
+                "layout": { "root": { "type": "heading", "props": { "text": "外装" } } },
+                "settings": [],
+                "tokens": {}
+            }),
+        );
+        let app = AppManifest {
+            schema: 1,
+            id: "demo-app".into(),
+            name: "示例应用".into(),
+            version: "0.1.0".into(),
+            description: String::new(),
+            icon: String::new(),
+            theme: "ext-theme".into(),
+            scene: None,
+            plugins: vec![],
+            open: None,
+        };
+        let roots = std::slice::from_ref(&themes_root);
+        let view = theme_view_assembled(&data_dir, Some(&app), roots).unwrap();
+        assert_eq!(view["activeThemeId"], "ext-theme");
+        assert_eq!(view["themes"].as_array().unwrap().len(), 2);
+        assert_eq!(view["themes"][0]["id"], "hivepost-default");
+        assert_eq!(view["themes"][1]["id"], "ext-theme");
+        assert_eq!(view["app"]["id"], "demo-app");
+
+        let plain = theme_view_assembled(&data_dir, None, roots).unwrap();
+        assert_eq!(plain["activeThemeId"], "hivepost-default");
+
+        let state = ThemeStateFile {
+            active_theme_id: Some("hivepost-default".into()),
+            ..ThemeStateFile::default()
+        };
+        save_state(&data_dir, &state).unwrap();
+        let pinned = theme_view_assembled(&data_dir, Some(&app), roots).unwrap();
+        assert_eq!(pinned["activeThemeId"], "hivepost-default");
+    }
+
+    #[test]
+    fn settings_overrides_persist_and_invalid_values_are_rejected() {
+        let tmp = tempdir().unwrap();
+        let mut values = Map::new();
+        values.insert("title".into(), json!("我的工作台"));
+        values.insert("density".into(), json!("compact"));
+        let view = set_theme_settings(tmp.path(), "hivepost-default", &values).unwrap();
+        assert_eq!(view["themes"][0]["values"]["title"], "我的工作台");
+        assert!(state_path(tmp.path()).is_file());
+        let reloaded = theme_view_assembled(tmp.path(), None, &[]).unwrap();
+        assert_eq!(reloaded["themes"][0]["values"]["density"], "compact");
+
+        let mut bad = Map::new();
+        bad.insert("density".into(), json!("ultra"));
+        assert_eq!(
+            set_theme_settings(tmp.path(), "hivepost-default", &bad)
+                .unwrap_err()
+                .code(),
+            Some("theme.settings")
+        );
+        let mut unknown = Map::new();
+        unknown.insert("nope".into(), json!("x"));
+        assert_eq!(
+            set_theme_settings(tmp.path(), "hivepost-default", &unknown)
+                .unwrap_err()
+                .code(),
+            Some("theme.settings")
+        );
+    }
+
+    #[test]
+    fn duplicate_or_mismatched_external_theme_is_rejected() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("themes");
+        write_theme(
+            &root,
+            "hivepost-default",
+            &json!({
+                "schema": 1,
+                "id": "hivepost-default",
+                "name": "同名主题",
+                "version": "0.1.0",
+                "form": "desktop",
+                "layout": { "root": { "type": "heading", "props": { "text": "x" } } }
+            }),
+        );
+        assert_eq!(
+            assemble_themes(&[root]).unwrap_err().code(),
+            Some("theme.shape")
+        );
+
+        let other = tmp.path().join("mismatch");
+        write_theme(
+            &other,
+            "foo",
+            &json!({
+                "schema": 1,
+                "id": "bar",
+                "name": "目录与 id 不一致",
+                "version": "0.1.0",
+                "form": "desktop",
+                "layout": { "root": { "type": "heading", "props": { "text": "x" } } }
+            }),
+        );
+        assert_eq!(
+            assemble_themes(&[other]).unwrap_err().code(),
+            Some("theme.shape")
+        );
+    }
+}

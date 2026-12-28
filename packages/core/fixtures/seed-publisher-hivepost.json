@@ -1,0 +1,7 @@
+{
+  "publisherId": "hivepost",
+  "namespace": "hivepost",
+  "publicKeySpki": "MCowBQYDK2VwAyEAyZpGny3Fr7Kem8LGFIQ9bURFugiIw9kJ2DwW3a-gow0",
+  "secretKeyB64": "gM_YYtkw3KFfSlv-36r5iFduOU2rNM2zf8vdvw9Z_q0",
+  "note": "开发/种子密钥（非生产）：仅用于仓库内种子资产签名与测试，严禁用于真实发布。"
+}

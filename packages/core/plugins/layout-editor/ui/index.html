@@ -1,0 +1,179 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>官方布局器 · 插件面板</title>
+<style>
+  :root { --paper:#fff; --bg:#f6f7f7; --ink:#1d2327; --muted:#646970; --line:#c3c4c7; --accent:#2f5d50; --red:#b32d2e; }
+  * { box-sizing: border-box; }
+  html, body { height: 100%; }
+  body {
+    margin: 0; padding: 12px; display: flex; flex-direction: column; gap: 8px;
+    background: var(--bg); color: var(--ink);
+    font: 12px/1.5 -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", system-ui, sans-serif;
+  }
+  .head h1 { margin: 0; font-size: 15px; font-weight: 600; }
+  .head .sub { margin: 2px 0 0; color: var(--muted); font-size: 11px; }
+  .head code { font-family: var(--mono, Consolas, monospace); background: #fff; border: 1px solid var(--line); border-radius: 2px; padding: 0 4px; }
+  .palette { display: flex; flex-wrap: wrap; gap: 5px; }
+  .palette button {
+    border: 1px solid var(--line); background: var(--paper); color: var(--ink);
+    border-radius: 2px; padding: 3px 7px; font: inherit; font-size: 11px; cursor: pointer;
+  }
+  .palette button:hover { border-color: var(--accent); color: var(--accent); }
+  textarea {
+    flex: 1; min-height: 160px; width: 100%; resize: none;
+    border: 1px solid #8c8f94; border-radius: 2px; background: #fff; color: var(--ink);
+    padding: 8px 9px; font: 11.5px/1.5 Consolas, "Cascadia Code", monospace; outline: none;
+  }
+  textarea:focus { border-color: var(--accent); box-shadow: 0 0 0 1px var(--accent); }
+  .actions { display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+  .actions .primary {
+    border: 1px solid var(--accent); background: var(--accent); color: #fff;
+    border-radius: 2px; padding: 4px 10px; font: inherit; cursor: pointer;
+  }
+  .actions .primary:hover { background: #264a40; }
+  .status { color: var(--muted); font-size: 11px; flex: 1; min-width: 0; overflow-wrap: anywhere; }
+  .status.ok { color: var(--accent); }
+  .status.err { color: var(--red); }
+  .local-error {
+    color: var(--red); background: #fcf0f1; border: 1px solid #e6b8b8;
+    padding: 5px 8px; font-size: 11px; overflow-wrap: anywhere;
+  }
+</style>
+</head>
+<body>
+  <header class="head">
+    <h1>官方布局器</h1>
+    <p class="sub">普通插件 <code>layout-editor</code> · 沙箱 iframe · 无网络 / 文件 / 宿主 DOM 权限 · 草稿经 postMessage 交宿主</p>
+  </header>
+  <div class="palette" id="palette" role="group" aria-label="向根容器添加组件">
+    <button type="button" data-add="heading">＋ 标题</button>
+    <button type="button" data-add="text">＋ 文本</button>
+    <button type="button" data-add="row">＋ 行容器</button>
+    <button type="button" data-add="plugin-panel">＋ 插件面板</button>
+    <button type="button" data-add="plugin-run">＋ 插件运行</button>
+  </div>
+  <textarea id="editor" spellcheck="false" aria-label="布局 JSON 草稿"></textarea>
+  <div class="local-error" id="local-error" hidden></div>
+  <div class="actions">
+    <button type="button" class="primary" id="send">发送草稿到宿主</button>
+    <span class="status" id="status" role="status">等待宿主载入当前布局…</span>
+  </div>
+  <script>
+    (function () {
+      var TEMPLATES = {
+        heading: { type: 'heading', props: { text: '新标题', level: 2 } },
+        text: { type: 'text', props: { text: '新文本', tone: 'default' } },
+        row: { type: 'row', props: { gap: 'md' }, children: [] },
+        'plugin-panel': { type: 'plugin-panel', props: { pluginId: 'notes', title: '插件面板' } },
+        'plugin-run': { type: 'plugin-run', props: { pluginId: 'notes', kind: 'app', title: '运行插件', input: '', button: '运行' } }
+      };
+      var editor = document.getElementById('editor');
+      var statusEl = document.getElementById('status');
+      var errorEl = document.getElementById('local-error');
+      var sendTimer = null;
+
+      function setStatus(text, cls) {
+        statusEl.textContent = text;
+        statusEl.className = 'status' + (cls ? ' ' + cls : '');
+      }
+      function showError(text) {
+        errorEl.textContent = text;
+        errorEl.hidden = false;
+      }
+      function hideError() {
+        errorEl.hidden = true;
+        errorEl.textContent = '';
+      }
+      function parseEditor() {
+        var value;
+        try {
+          value = JSON.parse(editor.value);
+        } catch (err) {
+          return { ok: false, error: err && err.message ? err.message : String(err) };
+        }
+        if (!value || typeof value !== 'object' || Array.isArray(value)) {
+          return { ok: false, error: '顶层必须是 JSON 对象' };
+        }
+        return { ok: true, value: value };
+      }
+      function sendDraft() {
+        var parsed = parseEditor();
+        if (!parsed.ok) {
+          showError('JSON 语法错误：' + parsed.error);
+          setStatus('草稿未发送（JSON 语法错误）', 'err');
+          return;
+        }
+        hideError();
+        var layout = parsed.value;
+        parent.postMessage({ type: 'tl-layout-draft', layout: layout }, '*');
+        var bytes = JSON.stringify(layout).length;
+        setStatus('草稿已发送到宿主（' + bytes + ' 字节），等待内核校验…', '');
+      }
+      function scheduleSend(delay) {
+        if (sendTimer) clearTimeout(sendTimer);
+        sendTimer = setTimeout(sendDraft, delay);
+      }
+      function loadLayout(layout) {
+        editor.value = JSON.stringify(layout, null, 2);
+        hideError();
+        setStatus('已从宿主载入当前布局；修改后草稿会自动发送，也可点「发送草稿到宿主」', '');
+      }
+      function appendNode(kind) {
+        var template = TEMPLATES[kind];
+        if (!template) return;
+        var parsed = parseEditor();
+        if (!parsed.ok) {
+          showError('先修正 JSON 语法：' + parsed.error);
+          return;
+        }
+        var layout = parsed.value;
+        if (!layout.root || (layout.root.type !== 'stack' && layout.root.type !== 'row')) {
+          showError('根节点必须是 stack 或 row 才能添加子组件');
+          return;
+        }
+        if (!Array.isArray(layout.root.children)) layout.root.children = [];
+        layout.root.children.push(JSON.parse(JSON.stringify(template)));
+        editor.value = JSON.stringify(layout, null, 2);
+        hideError();
+        scheduleSend(0);
+      }
+
+      document.getElementById('palette').addEventListener('click', function (event) {
+        var button = event.target.closest('button[data-add]');
+        if (!button) return;
+        appendNode(button.getAttribute('data-add'));
+      });
+      document.getElementById('send').addEventListener('click', function () {
+        if (sendTimer) clearTimeout(sendTimer);
+        sendDraft();
+      });
+      editor.addEventListener('input', function () {
+        scheduleSend(450);
+      });
+      window.addEventListener('message', function (event) {
+        if (event.source !== window.parent) return;
+        var data = event.data || {};
+        if (data.type === 'tl-editor-layout' && data.layout && typeof data.layout === 'object') {
+          loadLayout(data.layout);
+        } else if (data.type === 'tl-editor-status') {
+          if (data.saved) {
+            hideError();
+            setStatus('宿主已保存布局（layout.committed）', 'ok');
+          } else if (data.valid) {
+            hideError();
+            setStatus('宿主内核校验通过：草稿可保存', 'ok');
+          } else if (data.error) {
+            showError('内核校验未通过：' + data.error);
+            setStatus('内核校验未通过', 'err');
+          }
+        }
+      });
+
+      parent.postMessage({ type: 'tl-editor-ready' }, '*');
+    })();
+  </script>
+</body>
+</html>

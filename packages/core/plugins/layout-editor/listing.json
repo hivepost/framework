@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "layout-editor",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

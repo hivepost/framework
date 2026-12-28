@@ -1,0 +1,20 @@
+[package]
+name = "hivepost-host"
+version = "0.3.0"
+edition = "2021"
+description = "HivePost host/shell foundation: site layout, app manifest catalog, theme assembly (no product domain code)"
+publish = false
+
+[lib]
+name = "hivepost_host"
+path = "src/lib.rs"
+
+[dependencies]
+hivepost-core = { path = "../core", version = "=0.3.0" }
+axum = "0.8"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "net", "time", "sync"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[dev-dependencies]
+tempfile = "3"

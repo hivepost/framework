@@ -1,0 +1,308 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>官方事实日志 · 插件面板</title>
+</head>
+<body class="tl-panel">
+<div class="tl-app">
+  <div class="tl-toolbar" role="search">
+    <input id="search" class="tl-input" type="search" placeholder="搜索类型 / 序号 / 操作者 / payload 内容…" autocomplete="off" aria-label="搜索事实" />
+    <select id="type" class="tl-select" aria-label="按事实类型筛选"><option value="">全部类型</option></select>
+    <select id="page-size" class="tl-select" aria-label="每页条数">
+      <option value="25" selected>25 条 / 页</option>
+      <option value="10">10 条 / 页</option>
+      <option value="50">50 条 / 页</option>
+      <option value="100">100 条 / 页</option>
+    </select>
+    <button id="refresh" class="tl-btn" type="button">刷新</button>
+  </div>
+  <div id="notice" class="tl-notice-slot" hidden></div>
+  <div class="tl-split">
+    <section class="tl-list-pane" aria-label="事实列表">
+      <div id="table-host"></div>
+      <div id="empty" class="tl-empty" hidden>
+        <span class="tl-empty-mark" aria-hidden="true">≡</span>
+        <strong id="empty-title">还没有事实</strong>
+        <p id="empty-text"></p>
+      </div>
+    </section>
+    <aside class="tl-detail-pane" id="detail" aria-label="事实详情">
+      <div class="tl-detail-empty">选择左侧一条事实查看证据详情</div>
+    </aside>
+  </div>
+  <div class="tl-footer">
+    <span class="tl-summary-text" id="summary">正在读取事实日志…</span>
+    <div id="pager-host"></div>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var Panel = window.TimeloamPanel;
+  var PERMISSION_LABELS = {
+    'read-local': '读本机数据', 'write-local-file': '写本机文件', 'write-public-ledger': '写公账',
+    'export-external': '导出到外部位置', 'network': '联网', 'device-hardware': '调本机硬件'
+  };
+  var TIER_LABELS = { permanent: '永久', once: '仅这一次' };
+  var state = {
+    page: 1, pageSize: 25, search: '', kind: '', types: [],
+    facts: [], total: 0, filtered: 0, totalPages: 1, selectedSeq: null,
+    loading: false, reqSeq: 0, typesInitialized: false
+  };
+  var searchTimer = null;
+
+  var $ = function (id) { return document.getElementById(id); };
+  var tableHost = $('table-host');
+  var emptyEl = $('empty');
+  var noticeEl = $('notice');
+  var detailEl = $('detail');
+  var summaryEl = $('summary');
+  var pagerHost = $('pager-host');
+  var searchEl = $('search');
+  var typeEl = $('type');
+  var pageSizeEl = $('page-size');
+  var esc = Panel.esc;
+
+  function shortHash(value) {
+    var s = String(value || '');
+    return s.length > 20 ? s.slice(0, 12) + '…' + s.slice(-6) : s;
+  }
+  function factSummary(fact) {
+    var p = fact.payload || {};
+    switch (fact.type) {
+      case 'plugin.installed': {
+        var m = p.manifest || {};
+        return '安装 ' + (m.name || p.pluginId || '插件') + ' v' + (m.version || '?') + '（来源 ' + (p.source || '?') + '）';
+      }
+      case 'plugin.enabled': return '启用插件 ' + p.pluginId;
+      case 'plugin.disabled':
+        return '停用插件 ' + p.pluginId
+          + (p.reason === 'permission-revoked' ? '（权限被撤销）' : p.reason === 'uninstalled' ? '（卸载）' : '（用户操作）');
+      case 'plugin.uninstalled': {
+        var keeps = (p.keeps || []).join('、') || '无';
+        var dataDir = p.dataDir ? ' · 数据目录 ' + p.dataDir + (p.dataRetained ? '（已保留）' : '（不存在，未创建）') : ' · 不落本机';
+        return '卸载插件 ' + p.pluginId + ' · 保留数据 ' + keeps + dataDir;
+      }
+      case 'host.defaults.bootstrapped': {
+        var defaults = (p.defaultPlugins || []).join('、') || '无';
+        var installed = (p.installed || []).length ? ' · 已装 ' + p.installed.join('、') : '';
+        var enabled = (p.enabled || []).length ? ' · 已启用 ' + p.enabled.join('、') : '';
+        var skipped = (p.skipped || []).length ? ' · 跳过 ' + p.skipped.length + ' 项' : '';
+        return '首次启动默认插件引导：' + defaults + installed + enabled + skipped;
+      }
+      case 'permission.granted':
+        return '授予 ' + p.pluginId + ' · ' + (PERMISSION_LABELS[p.permission] || p.permission)
+          + '（' + (TIER_LABELS[p.tier] || '永久') + '）';
+      case 'permission.revoked':
+        return '撤销 ' + p.pluginId + ' · ' + (PERMISSION_LABELS[p.permission] || p.permission)
+          + (p.reason === 'uninstalled' ? '（卸载）' : '');
+      case 'permission.denied':
+        return '拒绝 ' + p.pluginId + ' · ' + (PERMISSION_LABELS[p.permission] || p.permission) + '（此后插件不能主动再问）';
+      case 'permission.requested':
+        return '请求权限 ' + p.pluginId + ' · ' + (PERMISSION_LABELS[p.permission] || p.permission)
+          + '（' + (p.initiatedBy === 'user' ? '用户发起' : '插件发起') + '）';
+      case 'permission.used':
+        return '权限使用 ' + [p.pluginId || '?', PERMISSION_LABELS[p.permission] || p.permission || '?',
+          p.action || '?', p.tier ? '档位 ' + (TIER_LABELS[p.tier] || p.tier) : '',
+          p.target ? '目标 ' + p.target : '', p.file ? '文件 ' + p.file : ''].filter(Boolean).join(' · ');
+      case 'permission.consumed':
+        return '一次性授权已用完 ' + p.pluginId + ' · ' + (PERMISSION_LABELS[p.permission] || p.permission) + '（' + p.action + '）';
+      case 'panel.opened':
+        return '打开面板 ' + p.pluginId + (p.runs === 'remote-entry'
+          ? '（远程入口 · 数据 ' + p.dataWhere + ' · 联网 ' + (p.remoteEndpoint || '未声明') + '）' : '');
+      case 'engine.ran':
+        return '运行 ' + p.pluginId + ' 引擎 · ' + p.bytes + ' 字节 · ' + (p.verified ? '校验通过' : '未通过')
+          + ' · ' + String(p.digest || '').slice(0, 12) + '…';
+      case 'app.ran': {
+        var out = p.output || {};
+        var label = out.title ? out.title + ' · ' + (out.preview || '') : JSON.stringify(out).slice(0, 36);
+        return '运行 ' + p.pluginId + ' 应用插件 · ' + label;
+      }
+      case 'profile.created': return '新建组合「' + p.name + '」(' + p.profileId + ')';
+      case 'profile.plugin.added': return '把 ' + p.pluginId + ' 加入组合 ' + p.profileId;
+      case 'profile.plugin.removed': return '把 ' + p.pluginId + ' 移出组合 ' + p.profileId;
+      case 'bundle.applied': return '应用产品包「' + p.name + '」v' + p.version + ' → 组合 ' + p.profileId;
+      case 'patch.applied':
+        return '补丁层「' + p.label + '」(' + p.patchId + ') → ' + p.profileId + ' · ' + Object.keys(p.rows || {}).length + ' 行';
+      case 'vault.initialized': return '初始化保险柜 · 阈值 ' + p.threshold + ' · 份额 ' + (p.shares || []).join(' / ');
+      case 'escrow.keeper-set':
+        return p.result === 'ok' ? '设置保管人份额 · 托管版本 v' + p.version
+          : '设置保管人失败 · 托管版本 v' + p.version + ' · ' + (p.errorCode || '未知错误');
+      case 'escrow.keeper-confirmed': return '确认保管人仍在 · 距上次 ' + p.monthsSincePrevious + ' 个月';
+      case 'layout.committed': return '提交布局「' + p.name + '」(' + p.layoutId + ') · form=' + p.form + ' → 组合 ' + p.profileId;
+      case 'user.created': return '新建用户 ' + p.username + '（角色 ' + p.role + '）';
+      case 'user.role-changed': return '修改用户 ' + p.username + ' 的角色为 ' + p.role;
+      case 'user.password-reset': return '重置用户 ' + p.username + ' 的口令（现存会话已失效）';
+      case 'user.disabled': return '禁用用户 ' + p.username;
+      case 'user.enabled': return '重新启用用户 ' + p.username;
+      case 'user.deleted': return '删除用户 ' + p.username + '（原角色 ' + p.role + '）';
+      default: return fact.type + ' ' + JSON.stringify(p);
+    }
+  }
+  function renderTypeOptions(types) {
+    var current = state.kind;
+    typeEl.innerHTML = '<option value="">全部类型</option>' + types.map(function (type) {
+      return '<option value="' + esc(type) + '">' + esc(type) + '</option>';
+    }).join('');
+    typeEl.value = types.indexOf(current) >= 0 ? current : '';
+    state.kind = typeEl.value;
+  }
+  function selectedFact() {
+    for (var i = 0; i < state.facts.length; i += 1) {
+      if (state.facts[i].seq === state.selectedSeq) return state.facts[i];
+    }
+    return null;
+  }
+  function renderDetail() {
+    var f = selectedFact();
+    if (!f) {
+      detailEl.innerHTML = '<div class="tl-detail-empty">选择左侧一条事实查看证据详情</div>';
+      return;
+    }
+    detailEl.innerHTML =
+      '<div class="tl-detail-head"><h3>' + esc(factSummary(f)) + '</h3><span class="tl-badge">#' + esc(f.seq) + '</span></div>' +
+      '<p class="tl-note" style="margin:0 0 10px"><code>' + esc(f.type) + '</code></p>' +
+      '<div class="tl-meta-grid">' +
+        '<div class="tl-meta-cell"><small>序号 seq</small><strong>#' + esc(f.seq) + '</strong></div>' +
+        '<div class="tl-meta-cell"><small>操作者 actor</small><strong>' + esc(f.actor) + '</strong></div>' +
+        '<div class="tl-meta-cell wide"><small>时间 timeMs</small><strong>' + esc(Panel.formatTime(f.timeMs, false)) + ' · ' + esc(f.timeMs) + '</strong></div>' +
+        '<div class="tl-meta-cell"><small>事实 id</small><code>' + esc(f.id) + '</code></div>' +
+        '<div class="tl-meta-cell"><small>hash（sha256）</small><code>' + esc(shortHash(f.hash)) + '</code></div>' +
+        '<div class="tl-meta-cell wide"><small>prev（前一条事实 hash）</small><code>' + esc(shortHash(f.prev)) + '</code></div>' +
+      '</div>' +
+      '<div class="tl-note" style="margin:0 0 4px;font-weight:600">payload（只读原始数据）</div>' +
+      '<pre class="tl-payload">' + esc(JSON.stringify(f.payload, null, 2)) + '</pre>' +
+      '<p class="tl-note">事实日志只追加，包含完整 hash / prev；此面板通过宿主桥 facts.read 只读查询，不写任何事实、不联网、不接触宿主 DOM。</p>';
+  }
+  function renderTable() {
+    var facts = state.facts;
+    if (!facts.length) {
+      tableHost.innerHTML = '';
+      tableHost.hidden = true;
+      emptyEl.hidden = false;
+      var noAny = state.total === 0;
+      $('empty-title').textContent = noAny ? '还没有事实' : '没有匹配的事实';
+      $('empty-text').textContent = noAny
+        ? '内核事实日志为空；安装插件、账号变更、授权、启用、提交布局等操作都会记录在这里。'
+        : '试试清空搜索词或切换事实类型；左侧筛选不会修改日志。';
+      return;
+    }
+    tableHost.hidden = false;
+    emptyEl.hidden = true;
+    Panel.table(tableHost, {
+      columns: [
+        { label: '#', className: 'tl-col-seq' },
+        { label: '类型 / 摘要' },
+        { label: '操作者', className: 'tl-col-narrow' },
+        { label: '时间', className: 'tl-col-time' }
+      ],
+      rows: facts,
+      getKey: function (f) { return f.seq; },
+      isSelected: function (f) { return f.seq === state.selectedSeq; },
+      onSelect: function (f) {
+        state.selectedSeq = f.seq;
+        renderTable();
+        renderDetail();
+      },
+      renderCells: function (f) {
+        return [
+          '#' + esc(f.seq),
+          '<code>' + esc(f.type) + '</code><div class="tl-summary">' + esc(factSummary(f)) + '</div>',
+          esc(f.actor),
+          esc(Panel.formatTime(f.timeMs, true))
+        ];
+      }
+    });
+  }
+  function renderFooter() {
+    var count = state.facts.length;
+    var start = count ? (state.page - 1) * state.pageSize + 1 : 0;
+    var end = count ? start + count - 1 : 0;
+    summaryEl.textContent = state.loading
+      ? '正在读取事实日志…'
+      : (start ? '第 ' + start + '–' + end + ' 条 / 匹配 ' + state.filtered + ' 条（全部 ' + state.total + ' 条）'
+              : '匹配 ' + state.filtered + ' 条（全部 ' + state.total + ' 条）');
+    Panel.pager(pagerHost, {
+      page: state.page,
+      totalPages: state.totalPages,
+      disabled: state.loading,
+      onPage: function (nextPage) {
+        state.page = nextPage;
+        loadFacts(true);
+      }
+    });
+    $('refresh').disabled = state.loading;
+  }
+  function loadFacts(keepSelection) {
+    if (state.loading) state.reqSeq += 1;
+    var reqId = ++state.reqSeq;
+    state.loading = true;
+    renderFooter();
+    Panel.clearNotice(noticeEl);
+    Panel.rpc('facts.read', {
+      search: state.search,
+      type: state.kind,
+      page: state.page,
+      pageSize: state.pageSize
+    }).then(function (data) {
+      if (reqId !== state.reqSeq) return;
+      state.loading = false;
+      state.facts = Array.isArray(data.facts) ? data.facts : [];
+      state.total = Number(data.total) || 0;
+      state.filtered = Number(data.filtered) || 0;
+      state.page = Number(data.page) || 1;
+      state.pageSize = Number(data.pageSize) || state.pageSize;
+      state.totalPages = Number(data.totalPages) || 1;
+      state.types = Array.isArray(data.types) ? data.types : [];
+      if (!state.typesInitialized || !state.types.length || state.types.indexOf(state.kind) < 0) {
+        renderTypeOptions(state.types);
+        state.typesInitialized = true;
+      }
+      if (!keepSelection || !selectedFact()) {
+        state.selectedSeq = state.facts.length ? state.facts[0].seq : null;
+      }
+      renderTable();
+      renderDetail();
+      renderFooter();
+    }).catch(function (err) {
+      if (reqId !== state.reqSeq) return;
+      state.loading = false;
+      state.facts = [];
+      state.filtered = 0;
+      renderTable();
+      renderDetail();
+      renderFooter();
+      Panel.notice(noticeEl, 'error', '读取事实日志失败：' + (err && err.message ? err.message : String(err)));
+    });
+  }
+
+  function onSearchChange() {
+    if (searchTimer) clearTimeout(searchTimer);
+    searchTimer = setTimeout(function () {
+      state.search = searchEl.value || '';
+      state.page = 1;
+      loadFacts(false);
+    }, 260);
+  }
+  searchEl.addEventListener('input', onSearchChange);
+  typeEl.addEventListener('change', function () {
+    state.kind = typeEl.value || '';
+    state.page = 1;
+    loadFacts(false);
+  });
+  pageSizeEl.addEventListener('change', function () {
+    state.pageSize = Number(pageSizeEl.value) || 25;
+    state.page = 1;
+    loadFacts(false);
+  });
+  $('refresh').addEventListener('click', function () {
+    loadFacts(true);
+  });
+
+  loadFacts(false);
+})();
+</script>
+</body>
+</html>

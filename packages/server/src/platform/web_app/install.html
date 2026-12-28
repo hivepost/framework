@@ -1,0 +1,52 @@
+<!doctype html>
+<html lang="zh-CN" data-brand="__BRAND__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>安装 · __BRAND__</title>
+<link rel="stylesheet" href="/install.css">
+</head>
+<body>
+<main class="box">
+  <header class="head">
+    <p class="brand">__BRAND__</p>
+    <h1>站点安装向导</h1>
+    <p class="sub">填好数据库和第一位管理员，剩下的交给我们：连库、迁移、建账号、写配置一次完成。你的数据、主题、插件和备份都会放在站点目录里。</p>
+  </header>
+  <form id="install-form" autocomplete="off" novalidate>
+    <fieldset>
+      <legend>数据库（PostgreSQL）</legend>
+      <label for="database-url">数据库连接串</label>
+      <input id="database-url" name="database-url" type="text" spellcheck="false"
+        placeholder="postgres://hivepost:密码@127.0.0.1:5432/hivepost?sslmode=disable" required>
+      <p class="hint">必须显式带 <code>sslmode=disable</code>，应用账号不能是超级用户。先在服务器上建好空库和账号，再把连接串填到这里。</p>
+      <div class="row">
+        <button type="button" id="test-db" class="btn ghost">测试数据库连接</button>
+        <span id="db-status" class="status" role="status" aria-live="polite"></span>
+      </div>
+    </fieldset>
+    <fieldset>
+      <legend>站点与管理员</legend>
+      <label for="site-name">站点名称</label>
+      <input id="site-name" name="site-name" type="text" maxlength="80" placeholder="例如：我的工作台" required>
+      <label for="admin-username">用户名</label>
+      <input id="admin-username" name="admin-username" type="text" autocomplete="username" required>
+      <label for="admin-email">电子邮箱</label>
+      <input id="admin-email" name="admin-email" type="email" autocomplete="email" spellcheck="false" placeholder="you@example.com" required>
+      <p class="hint">找不到密码时用来找回账号；之后也可以用邮箱登录。</p>
+      <label for="admin-password">密码</label>
+      <input id="admin-password" name="admin-password" type="password" autocomplete="new-password" required>
+      <p class="hint">至少 12 位，建议使用长密码或密码短语，不要用常见词。</p>
+      <label for="admin-password-confirm">确认密码</label>
+      <input id="admin-password-confirm" name="admin-password-confirm" type="password" autocomplete="new-password" required>
+    </fieldset>
+    <p id="form-error" class="error" role="alert" hidden></p>
+    <button type="submit" id="submit" class="btn primary">安装并启动站点</button>
+  </form>
+  <footer class="foot">
+    <p>安装完成后会生成 <code>config/hivepost.json</code>。以后升级只替换程序，这个配置和站点数据目录保持原样。</p>
+  </footer>
+</main>
+<script src="/install.js"></script>
+</body>
+</html>

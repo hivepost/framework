@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "notes",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

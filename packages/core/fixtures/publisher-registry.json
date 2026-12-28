@@ -1,0 +1,37 @@
+{
+  "format": "hivepost-publisher-registry",
+  "schema": 1,
+  "publishers": {
+    "hivepost": {
+      "id": "hivepost",
+      "name": "HivePost",
+      "namespace": "hivepost",
+      "status": "active",
+      "keys": [
+        {
+          "publicKeySpki": "MCowBQYDK2VwAyEAyZpGny3Fr7Kem8LGFIQ9bURFugiIw9kJ2DwW3a-gow0",
+          "fingerprint": "69c52576e1054d497a53812c3be7574050af2feb7b0f8be98d91331cfceb524d",
+          "status": "active",
+          "addedAt": "2026-12-27T12:00:00Z"
+        }
+      ],
+      "controlEpoch": 1
+    }
+  },
+  "namespaces": {
+    "hivepost": "hivepost"
+  },
+  "events": [
+    {
+      "seq": 1,
+      "kind": "publisher.registered",
+      "publisherId": "hivepost",
+      "at": "2026-12-27T12:00:00Z",
+      "detail": {
+        "fingerprint": "69c52576e1054d497a53812c3be7574050af2feb7b0f8be98d91331cfceb524d",
+        "name": "HivePost",
+        "namespace": "hivepost"
+      }
+    }
+  ]
+}

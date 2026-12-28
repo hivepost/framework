@@ -1,0 +1,31 @@
+/* HivePost 登录后首页样式（ADR 0110 S3-A 外置资产；严格 CSP 无内联样式）。 */
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: #f5f4f0;
+  color: #1f2933;
+  margin: 0;
+  padding: 48px 20px;
+}
+main {
+  max-width: 720px;
+  margin: 0 auto;
+  background: #fff;
+  border: 1px solid #e2dfd7;
+  border-radius: 12px;
+  padding: 28px;
+}
+h1 {
+  margin-top: 0;
+  font-size: 22px;
+}
+p {
+  line-height: 1.7;
+  color: #475569;
+}
+button {
+  padding: 8px 14px;
+  border: 1px solid #cbd5e1;
+  background: #fff;
+  border-radius: 8px;
+  cursor: pointer;
+}

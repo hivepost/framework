@@ -1,0 +1,183 @@
+/* HivePost 登录/初始化页样式（ADR 0110 S3-A 外置资产 / S3-C 安装档位与无障碍）。 */
+body {
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  background: #f5f4f0;
+  color: #1f2933;
+  margin: 0;
+  min-height: 100vh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px 16px;
+  box-sizing: border-box;
+}
+.box {
+  width: 100%;
+  max-width: 460px;
+  background: #fff;
+  border: 1px solid #d8d4c9;
+  border-radius: 14px;
+  padding: 28px;
+  box-shadow: 0 8px 30px rgba(15, 23, 42, 0.06);
+}
+h1 {
+  font-size: 22px;
+  margin: 0 0 6px;
+}
+.sub {
+  color: #475569;
+  margin: 0 0 20px;
+  font-size: 14px;
+  line-height: 1.6;
+}
+label {
+  display: block;
+  font-size: 13px;
+  color: #334155;
+  margin: 14px 0 6px;
+}
+input[type="text"],
+input[type="password"] {
+  width: 100%;
+  box-sizing: border-box;
+  min-height: 40px;
+  padding: 10px 12px;
+  border: 1px solid #94a3b8;
+  border-radius: 8px;
+  font-size: 15px;
+  color: #0f172a;
+  background: #fff;
+}
+input[type="radio"],
+input[type="checkbox"] {
+  width: 24px;
+  height: 24px;
+  min-width: 24px;
+  margin: 0;
+  accent-color: #1f5f52;
+}
+fieldset {
+  border: 0;
+  padding: 0;
+  margin: 16px 0 0;
+  min-width: 0;
+}
+legend {
+  font-size: 13px;
+  color: #334155;
+  padding: 0;
+  margin-bottom: 8px;
+}
+.profiles {
+  display: grid;
+  gap: 8px;
+}
+.profile-card {
+  display: grid;
+  grid-template-columns: auto 1fr;
+  column-gap: 10px;
+  align-items: start;
+  margin: 0;
+  padding: 10px 12px;
+  min-height: 48px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+  cursor: pointer;
+}
+.profile-card:has(input:checked) {
+  border-color: #1f5f52;
+  background: #eef6f3;
+}
+.profile-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: #0f172a;
+}
+.profile-desc {
+  grid-column: 2;
+  font-size: 12px;
+  line-height: 1.5;
+  color: #475569;
+}
+.check {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border: 1px solid #cbd5e1;
+  border-radius: 10px;
+  background: #f8fafc;
+}
+.check label {
+  display: inline;
+  margin: 0 0 0 8px;
+  color: #0f172a;
+  font-size: 14px;
+}
+.hint {
+  margin: 6px 0 0;
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.6;
+}
+button {
+  width: 100%;
+  min-height: 44px;
+  margin-top: 20px;
+  padding: 11px 14px;
+  border: 0;
+  border-radius: 8px;
+  background: #1f5f52;
+  color: #fff;
+  font-size: 15px;
+  cursor: pointer;
+}
+button:hover {
+  background: #184c42;
+}
+button:disabled {
+  opacity: 0.7;
+  cursor: default;
+}
+button:focus-visible,
+input:focus-visible,
+.profile-card:focus-within {
+  outline: 3px solid #0f766e;
+  outline-offset: 2px;
+}
+.error {
+  margin-top: 14px;
+  padding: 10px 12px;
+  border-radius: 8px;
+  background: #fef2f2;
+  color: #991b1b;
+  font-size: 13px;
+  border: 1px solid #fecaca;
+}
+.progress {
+  margin: 10px 0 0;
+  min-height: 1.2em;
+  color: #334155;
+  font-size: 13px;
+}
+.note {
+  margin-top: 16px;
+  color: #475569;
+  font-size: 12px;
+  line-height: 1.6;
+}
+.hidden,
+[hidden] {
+  display: none !important;
+}
+@media (max-width: 420px) {
+  .box {
+    padding: 20px 16px;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  * {
+    animation: none !important;
+    transition: none !important;
+    scroll-behavior: auto !important;
+  }
+}

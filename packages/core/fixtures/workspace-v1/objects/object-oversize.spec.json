@@ -1,0 +1,1 @@
+{"activeKeyEpoch":2,"cryptoSuite":"aes-256-gcm-v1","expectedError":"workspace.object-too-large","format":"hivepost-workspace-object-spec","keyEpoch":2,"kind":"oversize","nonce":"040404040404040404040404","objectKey":"version/max-boundary-01","objectType":"version_body","plaintextBytes":16776963,"plaintextPattern":"index-mod-251","schema":1,"workspaceId":"ws_fixture_e2ee"}

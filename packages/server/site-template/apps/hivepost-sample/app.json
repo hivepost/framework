@@ -1,0 +1,16 @@
+{
+  "schema": 1,
+  "id": "hivepost-sample",
+  "name": "示例应用 · 便签",
+  "version": "0.1.0",
+  "description": "HivePost 发行包示例应用：装配示例主题「示例主题 · 便签台」与官方「便签」插件，打开时预填一段便签内容。",
+  "icon": "签",
+  "theme": "hivepost-sample",
+  "plugins": ["notes"],
+  "open": {
+    "plugin": "notes",
+    "payload": {
+      "text": "这是一条来自示例应用的便签：在「便签」插件里点「生成摘要」即可看到摘要与内容哈希。"
+    }
+  }
+}

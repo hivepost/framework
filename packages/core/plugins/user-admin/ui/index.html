@@ -1,0 +1,375 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1" />
+<title>官方用户管理 · 插件面板</title>
+<style>
+  .users-split { grid-template-columns: minmax(0, 1.2fr) minmax(300px, .95fr); }
+  .users-split .tl-detail-pane { padding: 10px 12px; }
+  .users-split .tl-section { padding-bottom: 8px; margin-bottom: 8px; }
+  .users-split .tl-form-row { flex-wrap: nowrap; }
+  .users-split .tl-form-row .tl-input { flex: 1; min-width: 0; }
+  .users-split .tl-form-row .tl-select { flex: 1; min-width: 0; max-width: none; }
+  .create-fields { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 6px; }
+  .users-split .tl-form { gap: 6px; }
+  .user-cap-chip { font-family: var(--tl-mono); font-size: 10px; }
+  @media (max-width: 720px) {
+    .users-split { grid-template-columns: minmax(0, 1fr); grid-template-rows: minmax(180px, 1fr) minmax(220px, 1.2fr); }
+    .users-split .tl-form-row { flex-wrap: wrap; }
+    .create-fields { grid-template-columns: minmax(0, 1fr); }
+  }
+</style>
+</head>
+<body class="tl-panel">
+<div class="tl-app">
+  <div class="tl-toolbar" role="search">
+    <input id="search" class="tl-input" type="search" placeholder="搜索用户名 / 角色 / 能力…" autocomplete="off" aria-label="搜索用户" />
+    <button id="refresh" class="tl-btn" type="button">刷新</button>
+  </div>
+  <div id="notice" class="tl-notice-slot" hidden></div>
+  <div class="tl-split users-split">
+    <section class="tl-list-pane" aria-label="用户列表">
+      <div id="table-host"></div>
+      <div id="empty" class="tl-empty" hidden>
+        <span class="tl-empty-mark" aria-hidden="true">◍</span>
+        <strong id="empty-title">还没有用户</strong>
+        <p id="empty-text"></p>
+      </div>
+    </section>
+    <aside class="tl-detail-pane" id="side" aria-label="用户详情与操作">
+      <section class="tl-section" id="create-section" hidden>
+        <h4>添加用户</h4>
+        <form id="create-form" class="tl-form" autocomplete="off">
+          <div class="create-fields">
+            <div class="tl-field">
+              <label for="create-username">用户名（3–32 位小写字母/数字/-/_）</label>
+              <input id="create-username" name="username" class="tl-input" type="text" maxlength="32" autocomplete="off" placeholder="例如：alice" />
+            </div>
+            <div class="tl-field">
+              <label for="create-password">初始口令（8–128 字符）</label>
+              <input id="create-password" name="password" class="tl-input" type="password" maxlength="128" autocomplete="new-password" placeholder="至少 8 位" />
+            </div>
+          </div>
+          <div class="tl-form-actions">
+            <select id="create-role" name="role" class="tl-select" aria-label="新用户角色"></select>
+            <button id="create-submit" class="tl-btn tl-btn-primary" type="button">添加用户</button>
+          </div>
+        </form>
+      </section>
+      <section id="selected-section">
+        <div id="selected-empty" class="tl-detail-empty">选择左侧用户查看详情与操作</div>
+        <div id="selected-body" hidden>
+          <div class="tl-detail-head">
+            <h3 id="sel-name"></h3>
+            <div class="tl-actions">
+              <span id="sel-role-badge" class="tl-badge"></span>
+              <span id="sel-status-badge" class="tl-badge"></span>
+            </div>
+          </div>
+          <div class="tl-meta-grid">
+            <div class="tl-meta-cell"><small>用户名</small><strong id="sel-username"></strong></div>
+            <div class="tl-meta-cell"><small>创建时间</small><strong id="sel-created"></strong></div>
+            <div class="tl-meta-cell wide"><small>能力 capabilities</small><div class="tl-actions" id="sel-caps"></div></div>
+          </div>
+          <div class="tl-section" id="role-section">
+            <h4>修改角色</h4>
+            <div class="tl-form-row">
+              <select id="role-select" class="tl-select" aria-label="用户角色"></select>
+              <button id="role-save" class="tl-btn" type="button">保存角色</button>
+            </div>
+          </div>
+          <div class="tl-section" id="password-section">
+            <h4>重置口令</h4>
+            <div class="tl-form-row">
+              <input id="new-password" class="tl-input" type="password" maxlength="128" autocomplete="new-password" placeholder="新口令（8–128 字符）" aria-label="新口令" />
+              <button id="password-save" class="tl-btn" type="button">重置口令</button>
+            </div>
+            <p class="tl-note">重置后该账号现有会话立即失效，需要重新登录。</p>
+          </div>
+          <div class="tl-section" id="danger-section">
+            <h4>账号状态</h4>
+            <div class="tl-form-row">
+              <button id="toggle-disabled" class="tl-btn" type="button">禁用账号</button>
+              <button id="delete-user" class="tl-btn tl-btn-danger" type="button">删除账号</button>
+            </div>
+            <p class="tl-note">禁用/删除会立即失效该账号会话；不能操作当前登录账号或最后一个可用管理员。所有写操作都由宿主弹出确认框并写入事实日志。</p>
+          </div>
+          <p class="tl-note" id="readonly-note" hidden>当前账号只有 view_users 只读能力：可以查看列表与资料，不能修改。</p>
+        </div>
+      </section>
+    </aside>
+  </div>
+  <div class="tl-footer">
+    <span class="tl-summary-text" id="summary">正在读取用户列表…</span>
+    <span class="tl-summary-text" id="footer-note"></span>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var Panel = window.TimeloamPanel;
+  var $ = function (id) { return document.getElementById(id); };
+  var esc = Panel.esc;
+  var ROLE_LABEL_FALLBACK = { admin: '管理员', operator: '运维操作员', viewer: '只读访客' };
+  var state = {
+    users: [], roles: [], me: null, canManage: false,
+    selected: null, search: '', loading: false, reqSeq: 0
+  };
+  var tableHost = $('table-host');
+  var emptyEl = $('empty');
+  var noticeEl = $('notice');
+  var searchEl = $('search');
+
+  function roleLabel(id) {
+    for (var i = 0; i < state.roles.length; i += 1) {
+      if (state.roles[i].id === id) return state.roles[i].label || id;
+    }
+    return ROLE_LABEL_FALLBACK[id] || id;
+  }
+  function selectedUser() {
+    for (var i = 0; i < state.users.length; i += 1) {
+      if (state.users[i].username === state.selected) return state.users[i];
+    }
+    return null;
+  }
+  function filteredUsers() {
+    var q = String(state.search || '').trim().toLowerCase();
+    if (!q) return state.users;
+    return state.users.filter(function (u) {
+      var hay = [u.username, u.role, u.roleLabel || roleLabel(u.role), u.disabled ? 'disabled 已禁用' : 'enabled 正常']
+        .concat(u.capabilities || []).join(' ').toLowerCase();
+      return hay.indexOf(q) >= 0;
+    });
+  }
+  function setRoleOptions(select, value) {
+    if (!select) return;
+    select.innerHTML = state.roles.map(function (r) {
+      return '<option value="' + esc(r.id) + '">' + esc(r.label || r.id) + '（' + esc(r.id) + '）</option>';
+    }).join('');
+    if (value && state.roles.some(function (r) { return r.id === value; })) select.value = value;
+  }
+  function renderTable() {
+    var rows = filteredUsers();
+    if (!rows.length) {
+      tableHost.innerHTML = '';
+      tableHost.hidden = true;
+      emptyEl.hidden = false;
+      var noAny = state.users.length === 0;
+      $('empty-title').textContent = noAny ? '还没有用户' : '没有匹配的用户';
+      $('empty-text').textContent = noAny ? '在右侧添加第一个账号；至少保留一个管理员。' : '试试清空搜索词；搜索只影响当前视图，不改变账号数据。';
+      return;
+    }
+    tableHost.hidden = false;
+    emptyEl.hidden = true;
+    Panel.table(tableHost, {
+      columns: [
+        { label: '用户名' },
+        { label: '角色' },
+        { label: '状态' },
+        { label: '创建时间', className: 'tl-col-time' }
+      ],
+      rows: rows,
+      getKey: function (u) { return u.username; },
+      isSelected: function (u) { return u.username === state.selected; },
+      onSelect: function (u) {
+        state.selected = u.username;
+        render();
+      },
+      renderCells: function (u) {
+        var name = '<strong>' + esc(u.username) + '</strong>';
+        if (u.username === state.me) name += ' <span class="tl-badge tl-badge-ok">当前账号</span>';
+        var role = esc(u.roleLabel || roleLabel(u.role)) + ' <span class="tl-row-note" style="display:inline">(' + esc(u.role) + ')</span>';
+        var status = u.disabled
+          ? '<span class="tl-badge tl-badge-danger">已禁用</span>'
+          : '<span class="tl-badge tl-badge-ok">正常</span>';
+        return [name, role, status, esc(Panel.formatTime(u.createdAtMs, true))];
+      }
+    });
+  }
+  function renderCreate() {
+    var section = $('create-section');
+    section.hidden = !state.canManage;
+    setRoleOptions($('create-role'), $('create-role').value);
+    $('create-submit').disabled = state.loading;
+    $('refresh').disabled = state.loading;
+  }
+  function renderSelected() {
+    var u = selectedUser();
+    $('selected-empty').hidden = Boolean(u);
+    $('selected-body').hidden = !u;
+    if (!u) return;
+    $('sel-name').textContent = u.username;
+    $('sel-username').textContent = u.username;
+    $('sel-role-badge').textContent = u.roleLabel || roleLabel(u.role);
+    var statusBadge = $('sel-status-badge');
+    statusBadge.textContent = u.disabled ? '已禁用' : '正常';
+    statusBadge.className = 'tl-badge ' + (u.disabled ? 'tl-badge-danger' : 'tl-badge-ok');
+    $('sel-created').textContent = Panel.formatTime(u.createdAtMs, false);
+    $('sel-caps').innerHTML = (u.capabilities || []).map(function (c) {
+      return '<span class="tl-badge user-cap-chip">' + esc(c) + '</span>';
+    }).join('') || '<span class="tl-note" style="margin:0">无</span>';
+    var canManage = state.canManage;
+    $('role-section').hidden = !canManage;
+    $('password-section').hidden = !canManage;
+    $('danger-section').hidden = !canManage;
+    $('readonly-note').hidden = canManage;
+    if (!canManage) return;
+    setRoleOptions($('role-select'), u.role);
+    $('role-save').disabled = state.loading;
+    $('password-save').disabled = state.loading;
+    $('new-password').disabled = state.loading;
+    var isSelf = u.username === state.me;
+    $('toggle-disabled').textContent = u.disabled ? '启用账号' : '禁用账号';
+    $('toggle-disabled').disabled = state.loading || (isSelf && !u.disabled);
+    $('toggle-disabled').title = (isSelf && !u.disabled) ? '不能禁用当前登录账号' : '';
+    $('delete-user').disabled = state.loading || isSelf;
+    $('delete-user').title = isSelf ? '不能删除当前登录账号' : '';
+  }
+  function renderFooter() {
+    var shown = filteredUsers().length;
+    $('summary').textContent = state.loading
+      ? '正在读取用户列表…'
+      : '共 ' + state.users.length + ' 个账号 · 当前显示 ' + shown + ' 个';
+    $('footer-note').textContent = state.canManage ? '写操作每次由宿主确认 · 变更落事实日志' : '只读：当前账号没有 manage_users 能力';
+  }
+  function render() {
+    renderTable();
+    renderCreate();
+    renderSelected();
+    renderFooter();
+  }
+  function applyData(data, selectedUsername) {
+    state.users = Array.isArray(data.users) ? data.users : [];
+    state.roles = Array.isArray(data.roles) ? data.roles : [];
+    if (typeof data.canManage === 'boolean') state.canManage = data.canManage;
+    if ('me' in data) state.me = data.me;
+    if (selectedUsername) state.selected = selectedUsername;
+    if (!state.selected || !state.users.some(function (u) { return u.username === state.selected; })) {
+      state.selected = state.users.length ? state.users[0].username : null;
+    }
+  }
+  function loadUsers(keepNotice) {
+    if (state.loading) state.reqSeq += 1;
+    var reqId = ++state.reqSeq;
+    state.loading = true;
+    render();
+    if (!keepNotice) Panel.clearNotice(noticeEl);
+    Panel.rpc('users.read', {}).then(function (data) {
+      if (reqId !== state.reqSeq) return;
+      state.loading = false;
+      applyData(data);
+      render();
+    }).catch(function (err) {
+      if (reqId !== state.reqSeq) return;
+      state.loading = false;
+      render();
+      Panel.notice(noticeEl, 'error', '读取用户列表失败：' + (err && err.message ? err.message : String(err)));
+    });
+  }
+  function runManage(params, options) {
+    options = options || {};
+    if (state.loading) return;
+    state.loading = true;
+    render();
+    Panel.rpc('users.manage', params).then(function (data) {
+      state.loading = false;
+      applyData(data, options.selectUsername || null);
+      render();
+      if (options.after) options.after();
+      Panel.notice(noticeEl, 'success', options.success || '操作完成');
+    }).catch(function (err) {
+      state.loading = false;
+      render();
+      if (err && err.code === 'user.cancelled') {
+        Panel.notice(noticeEl, 'info', '已取消：未做任何变更');
+        return;
+      }
+      Panel.notice(noticeEl, 'error', '操作失败：' + (err && err.message ? err.message : String(err)));
+    });
+  }
+
+  // 沙箱 iframe 没有 allow-forms：不依赖原生 form submit，按钮点击与回车都直接走宿主桥。
+  function submitCreate() {
+    var form = $('create-form');
+    var values = Panel.formValues(form);
+    var username = String(values.username || '').trim();
+    var password = String(values.password || '');
+    var role = String(values.role || '');
+    if (!username || !password || !role) {
+      Panel.notice(noticeEl, 'warning', '请填写用户名、初始口令并选择角色');
+      return;
+    }
+    runManage({ action: 'create', username: username, password: password, role: role }, {
+      selectUsername: username,
+      success: '已创建用户 ' + username + '；该账号现在可以用新口令登录。',
+      after: function () {
+        $('create-username').value = '';
+        $('create-password').value = '';
+      }
+    });
+  }
+  $('create-submit').addEventListener('click', submitCreate);
+  ['create-username', 'create-password', 'create-role'].forEach(function (id) {
+    $(id).addEventListener('keydown', function (event) {
+      if (event.key !== 'Enter') return;
+      event.preventDefault();
+      submitCreate();
+    });
+  });
+  $('role-save').addEventListener('click', function () {
+    var u = selectedUser();
+    if (!u) return;
+    var role = $('role-select').value || '';
+    if (role === u.role) {
+      Panel.notice(noticeEl, 'warning', '角色没有变化');
+      return;
+    }
+    runManage({ action: 'set-role', username: u.username, role: role }, {
+      selectUsername: u.username,
+      success: '已修改 ' + u.username + ' 的角色为 ' + roleLabel(role) + '。'
+    });
+  });
+  $('password-save').addEventListener('click', function () {
+    var u = selectedUser();
+    if (!u) return;
+    var pw = $('new-password').value || '';
+    if (pw.length < 8) {
+      Panel.notice(noticeEl, 'warning', '新口令至少 8 个字符');
+      return;
+    }
+    runManage({ action: 'set-password', username: u.username, password: pw }, {
+      selectUsername: u.username,
+      success: '已重置 ' + u.username + ' 的口令；该账号需要重新登录。',
+      after: function () { $('new-password').value = ''; }
+    });
+  });
+  $('toggle-disabled').addEventListener('click', function () {
+    var u = selectedUser();
+    if (!u) return;
+    var next = !u.disabled;
+    runManage({ action: 'set-disabled', username: u.username, disabled: next }, {
+      selectUsername: u.username,
+      success: next ? '已禁用 ' + u.username + '；其会话已失效。' : '已重新启用 ' + u.username + '。'
+    });
+  });
+  $('delete-user').addEventListener('click', function () {
+    var u = selectedUser();
+    if (!u) return;
+    runManage({ action: 'delete', username: u.username }, {
+      success: '已删除 ' + u.username + '。'
+    });
+  });
+  searchEl.addEventListener('input', function () {
+    state.search = searchEl.value || '';
+    render();
+  });
+  $('refresh').addEventListener('click', function () {
+    loadUsers(false);
+  });
+
+  loadUsers(false);
+})();
+</script>
+</body>
+</html>

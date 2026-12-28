@@ -1,0 +1,23 @@
+{
+  "schema": 1,
+  "id": "s0-agent",
+  "name": "S0 最小 Agent 样例",
+  "version": "0.1.0",
+  "runs": "local",
+  "hostVersion": ">=0.1",
+  "needs": {
+    "js-runtime": "required",
+    "crypto-sha256": "required"
+  },
+  "data": {
+    "where": "local-vault",
+    "operator": null
+  },
+  "permissions": [
+    { "id": "read-local", "why": "只读动作：读取本次输入并计算摘要，不访问其他文件或网络。" },
+    { "id": "write-local-file", "why": "写动作：仅提出写入工作区备注文件的请求，必须经宿主人工确认后才执行。" }
+  ],
+  "requires": [],
+  "keeps": [],
+  "main": "app/index.js"
+}

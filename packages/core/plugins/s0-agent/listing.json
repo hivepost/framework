@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "s0-agent",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

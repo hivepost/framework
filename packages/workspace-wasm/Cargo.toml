@@ -1,0 +1,19 @@
+[package]
+name = "hivepost-workspace-wasm"
+version = "0.3.0"
+edition = "2021"
+description = "HivePost 工作区 E2EE 浏览器 WASM ABI（ADR 0107 切片 A/D）：复用 workspace-core 单一密码学/格式实现"
+publish = false
+
+[lib]
+name = "hivepost_workspace_wasm"
+crate-type = ["cdylib", "rlib"]
+path = "src/lib.rs"
+
+[dependencies]
+hivepost-workspace-core = { path = "../workspace-core" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+base64 = "0.22"
+hex = "0.4"
+getrandom = { version = "0.2", features = ["custom"] }

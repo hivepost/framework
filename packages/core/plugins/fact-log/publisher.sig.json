@@ -1,0 +1,7 @@
+{
+  "schema": 1,
+  "alg": "ed25519",
+  "keyFingerprint": "69c52576e1054d497a53812c3be7574050af2feb7b0f8be98d91331cfceb524d",
+  "signedAt": "2026-12-27T12:00:00Z",
+  "signature": "yzf81l0JBE3LGGIbBtfFoY2QoWqXW1z11drZFuKCSkpV_T8xSzvvCDzgvzs-CGxSaPfXv8ewzn8CIYxNBTAQDA"
+}

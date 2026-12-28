@@ -1,0 +1,47 @@
+# HivePost 开发进度账（journal）
+
+> 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
+> 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
+
+## 2026-12-29 · 1D-3 服务器 zip 发行包与覆盖升级自动迁移
+- 做了什么：`xtask`（确定性 zip + 模板校验，产出 `release/server/hivepost-server-<版本>-<平台>.zip` + `.sha256`）；`packages/server/site-template/`（示例 config / 主题 / 应用 / README.txt）；`hivepost_host::site_upgrade`（`data/site-state.json`、版本化站点迁移链、降级/超前/损坏 fail-closed）；启动自动迁移（站点状态 → 数据库 schema → 内核状态）；exe 目录含 `config/` + `plugins/` 时自动作为站点根。
+- 验证：`cargo test --workspace`（真实 PG）343 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；release zip 15.35 MiB / 42 条目，解压实跑安装 + 模拟覆盖升级（0.2.0 → 0.3.0、v9 → v10 库）自动迁移通过。
+- 提交：hivepost `8cedd16`（main）。
+- 下一步：CI 打包/发布工作流、跨平台交叉打包、站点配置 schema 迁移、覆盖后的陈旧文件清理；或 1D-2 设置区扩项（发件 / 2FA / 备份 / 维护模式）。
+
+## 2026-12-29 · 1D-2b 插件接入控制台视图
+- 做了什么：`GET /api/console/sections`（已启用 console-section 插件）+ `GET /console/plugin/{id}` 只读沙箱面板页（注入面板 SDK，严格 CSP + SAMEORIGIN）；`console.js` 左栏动态分组 + iframe 桥（`facts.read` / `users.read` 只读，`users.manage` 拒绝并指引实例管理页）；`panel-sdk.js` 导出 `runtime`。
+- 验证：真实 PG `cargo test --workspace` 325 passed；实机站点控制台左栏出现「事实日志」「用户管理」并渲染真实数据。
+- 提交：hivepost `4e0007c`（main）。
+- 下一步：`users.manage` 写桥（人工确认 + 审计）、设置区扩项、发行包与覆盖升级（1D-3）。
+
+## 2026-12-29 · 1D-2a 站点控制台最小骨架 + 实机验证
+- 做了什么：`/console`（左栏固定槽位 + 面包屑 + `Ctrl/⌘ K` 命令面板 + 亮/暗切换）；控制台 API（总览 / 站点设置 / 主题 / 应用；写入需工作区写权限 + CSRF + 平台审计）；视图：总览 / 内容 / 外观 / 扩展 / 设置。
+- 修复：`workspace_access` 改为按会话绑定工作区 + 成员角色授权（不再写死 `ws_default`），新装站点不再 403。
+- 验证：真实 PG 全套 325 passed；便携 PostgreSQL 17 实机跑通安装向导 + 控制台 `/console`。
+- 提交：hivepost `36b8d94`、`3684d1c`（main）。
+- 下一步：插件接入控制台视图（1D-2b）。
+
+## 2026-12-29 · 安装向导按反馈收敛 + 平台迁移 10
+- 做了什么：向导字段对齐「数据库连接串（测试连接）→ 站点名称 → 用户名 → 电子邮箱 → 密码 → 确认密码」；去掉安装档位 / 工作区名称（固定 personal、默认工作区名=站点名、Agent 工作台不启用）；迁移 10 `platform_account_email`（`accounts.email` + 大小写不敏感唯一部分索引）；登录支持用户名或邮箱；文案统一「密码」。
+- 验证：hivepost 319 passed、fmt / clippy 绿；`site_install` 4 项（含邮箱与必填校验）。
+- 提交：hivepost `14b856a` + CSS 修复（main）。
+- 下一步：控制台骨架（1D-2a）。
+
+## 2026-12-29 · 1D-1 WordPress 式站点目录模式与安装向导
+- 做了什么：`hivepost-server --site-dir <dir>`（或 `HIVEPOST_SITE_ROOT`）一个目录即站点（`config/hivepost.json` + `data/`、`themes/`、`plugins/`、`apps/`、`backups/`、`logs/`）；未安装只暴露安装向导（`/`、`/install.css|js`、`/healthz` 200、`/readyz` 503）与 `/api/install/test-db`、`/api/install/run`（回环或 `HIVEPOST_SETUP_TOKEN`；互斥 409；advisory lock 内建首位管理员与默认工作区后原子写配置；库已有账号 409 不写配置）；安装完成同进程热切换为已安装平台路由。
+- 验证：`tests/site_install.rs` 4 项（真实 PG 全流程）；hivepost 319 passed、fmt / clippy 绿。
+- 提交：hivepost `ca30d34`（main）。
+- 下一步：控制台最小骨架（1D-2a）。
+
+## 2026-12-29 · 历史测试欠账清理
+- 做了什么：修正迁入 `packages/server` 后 `CARGO_MANIFEST_DIR/../core` 夹具路径；schema v10 断言与迁移列表更新；TOTP 测试辅助改 `snapshot_totp` / `register_totp` 按端口登记，消除并行串扰。
+- 验证：真实 PG `cargo test --workspace` 323 passed / 0 failed。
+- 提交：hivepost `24a7823`（main）。
+- 下一步：1D-2b。
+
+## 2026-12-29 · 服务器与平台底座归属收口
+- 做了什么：服务器宿主与平台底座唯一归属 `hivepost/packages/server`（`platform` feature 可选，`--no-default-features` 不编译平台、不链接 PostgreSQL）；`ServerProduct` 扩展点 + `HIVEPOST_*` 环境变量统一；移除过渡包装；模块边界门禁断言服务器只在 hivepost 且零产品名。
+- 验证：hivepost 319 passed；边界门禁通过；仓内零产品名残留。
+- 提交：hivepost `8b067f1`（main）。
+- 下一步：1D-1 站点目录模式。

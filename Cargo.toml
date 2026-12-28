@@ -1,0 +1,13 @@
+[workspace]
+members = ["packages/core", "packages/host", "packages/server", "packages/workspace-core", "packages/workspace-wasm", "xtask"]
+resolver = "2"
+
+[profile.dev]
+# 开发/测试构建不生成调试符号：避免测试可执行文件与依赖占满磁盘
+debug = 0
+
+[profile.dev.package.argon2]
+opt-level = 3
+
+[profile.dev.package.blake2]
+opt-level = 3

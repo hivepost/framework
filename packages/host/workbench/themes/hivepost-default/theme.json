@@ -1,0 +1,56 @@
+{
+  "schema": 1,
+  "id": "hivepost-default",
+  "name": "HivePost 默认工作台",
+  "version": "0.1.0",
+  "description": "HivePost 通用默认主题：标题 + 说明的首屏，产品主题与应用主题在站点 themes/ 或应用目录里装配。",
+  "form": "desktop",
+  "default": true,
+  "layout": {
+    "schema": 1,
+    "id": "hivepost-default-desktop",
+    "name": "HivePost 默认工作台",
+    "form": "desktop",
+    "root": {
+      "type": "stack",
+      "props": { "gap": "md" },
+      "children": [
+        {
+          "type": "heading",
+          "props": { "text": "{{settings.title}}", "level": 1 }
+        },
+        {
+          "type": "text",
+          "props": { "text": "{{settings.subtitle}}", "tone": "muted" }
+        }
+      ]
+    }
+  },
+  "settings": [
+    {
+      "key": "title",
+      "label": "首屏标题",
+      "kind": "text",
+      "default": "HivePost 工作台",
+      "help": "显示在工作台顶部；不超过 200 字"
+    },
+    {
+      "key": "subtitle",
+      "label": "首屏说明",
+      "kind": "text",
+      "default": "内核、壳与主题/插件/应用已就绪；到「应用中心」启用应用或到「主题与场景」换主题。",
+      "help": "显示在标题下方；可留空"
+    },
+    {
+      "key": "density",
+      "label": "界面密度",
+      "kind": "select",
+      "default": "comfortable",
+      "options": [
+        { "value": "comfortable", "label": "舒适" },
+        { "value": "compact", "label": "紧凑" }
+      ]
+    }
+  ],
+  "tokens": {}
+}

@@ -1,0 +1,242 @@
+{
+  "device": {
+    "credentialEditor": "device-credential-editor.json",
+    "credentialOwner": "device-credential-owner.json",
+    "fingerprint": "414e6303c1ec5dd06da4f664e29e85bab471a65fbc463e3709b17a748ab438f4",
+    "fingerprintOwner": "device-fingerprint-owner.json",
+    "safetyCode": "414e 6303 c1ec 5dd0 6da4 f664 e29e 85ba b471 a65f"
+  },
+  "directories": [
+    {
+      "directorySha256": "f7f25c45fb0bbda2dbf5cce69a9ed3c823e7f96fe024e798266c56c8c63e5988",
+      "expected": "ok",
+      "file": "directories/directory-v1.json",
+      "keyEpoch": 1,
+      "rotationState": "steady",
+      "sha256": "f7f25c45fb0bbda2dbf5cce69a9ed3c823e7f96fe024e798266c56c8c63e5988",
+      "version": 1
+    },
+    {
+      "directorySha256": "bb0852a4a0289644b454a3e5da0058829f8a9b41b9036fefed206c1a36e9eccd",
+      "expected": "ok",
+      "file": "directories/directory-v2.json",
+      "keyEpoch": 1,
+      "rotationState": "steady",
+      "sha256": "bb0852a4a0289644b454a3e5da0058829f8a9b41b9036fefed206c1a36e9eccd",
+      "version": 2
+    },
+    {
+      "directorySha256": "6f0aeaadeba9d755d737b8c23e116eca31529e4bfdf8cdb15aa1c00afa7324e3",
+      "expected": "ok",
+      "file": "directories/directory-pending.json",
+      "keyEpoch": 1,
+      "rotationState": "pending",
+      "sha256": "6f0aeaadeba9d755d737b8c23e116eca31529e4bfdf8cdb15aa1c00afa7324e3",
+      "version": 3
+    },
+    {
+      "directorySha256": "0408ccae0c397aead4c6ddf3ca8da35e26f92ecdc94fbc1eae150a98a485b6e3",
+      "expected": "ok",
+      "file": "directories/directory-completed.json",
+      "keyEpoch": 2,
+      "rotationState": "steady",
+      "sha256": "0408ccae0c397aead4c6ddf3ca8da35e26f92ecdc94fbc1eae150a98a485b6e3",
+      "version": 4
+    }
+  ],
+  "envelopes": [
+    {
+      "expected": "ok",
+      "expectedError": null,
+      "expectedWkHex": "b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2",
+      "file": "envelopes/envelope-valid.json",
+      "sha256": "6a65d2cb41b16966ae962708b8b6509d2c5037beb9acd6c304b93f01860cdc2a"
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.key-envelope",
+      "expectedWkHex": null,
+      "file": "envelopes/envelope-tampered-field.json",
+      "sha256": "6d3fa831abd69121d6ca308ebc04feb3ddf75d504a8f6e8dfe6496c3d1597deb"
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.key-envelope",
+      "expectedWkHex": null,
+      "file": "envelopes/envelope-wrong-recipient.json",
+      "sha256": "324c67475cef647d3afccdf7e5980243424589f6d3bfeb3db3d3b30e5078e96c"
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.key-envelope",
+      "expectedWkHex": null,
+      "file": "envelopes/envelope-wrong-epoch.json",
+      "sha256": "bff2a6be982a1a82c55c71c01b89026de1fb7a1847d57799eb7f69dd825f0d41"
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.key-envelope",
+      "expectedWkHex": null,
+      "file": "envelopes/envelope-bad-signature.json",
+      "sha256": "3dc32539164e8887f7c2dd989eb2b06e554b9dbf845188970c341433ee729e87"
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.unsupported",
+      "expectedWkHex": null,
+      "file": "envelopes/envelope-unknown-suite.json",
+      "sha256": "5e2cc3827ef9fc45506392ac870a33e788b219635d34a7b5a27e0470d8bdf486"
+    }
+  ],
+  "files": {
+    "device-credential-editor.json": "a77525893a64b63f6a16144b5edcc3d5371a71c382cdc39b73889cbb54c54c86",
+    "device-credential-owner.json": "b8b02aea7ca7d7810a55b42389fb6c319b8f3468ff38fb8f5d85cca490ba35c6",
+    "device-fingerprint-owner.json": "5e2a60b8475b9ff22aa6c37776bf6f38852d679d8c6c9e3c70e42a5ceaa9d250",
+    "directories/directory-completed.json": "0408ccae0c397aead4c6ddf3ca8da35e26f92ecdc94fbc1eae150a98a485b6e3",
+    "directories/directory-pending.json": "6f0aeaadeba9d755d737b8c23e116eca31529e4bfdf8cdb15aa1c00afa7324e3",
+    "directories/directory-v1.json": "f7f25c45fb0bbda2dbf5cce69a9ed3c823e7f96fe024e798266c56c8c63e5988",
+    "directories/directory-v2.json": "bb0852a4a0289644b454a3e5da0058829f8a9b41b9036fefed206c1a36e9eccd",
+    "envelopes/envelope-bad-signature.json": "3dc32539164e8887f7c2dd989eb2b06e554b9dbf845188970c341433ee729e87",
+    "envelopes/envelope-tampered-field.json": "6d3fa831abd69121d6ca308ebc04feb3ddf75d504a8f6e8dfe6496c3d1597deb",
+    "envelopes/envelope-unknown-suite.json": "5e2cc3827ef9fc45506392ac870a33e788b219635d34a7b5a27e0470d8bdf486",
+    "envelopes/envelope-valid.json": "6a65d2cb41b16966ae962708b8b6509d2c5037beb9acd6c304b93f01860cdc2a",
+    "envelopes/envelope-wrong-epoch.json": "bff2a6be982a1a82c55c71c01b89026de1fb7a1847d57799eb7f69dd825f0d41",
+    "envelopes/envelope-wrong-recipient.json": "324c67475cef647d3afccdf7e5980243424589f6d3bfeb3db3d3b30e5078e96c",
+    "keys.synthetic.json": "1cf4d23b857ade3632e9dd4224165e4e3be98d02057fd26c94d97f37807620b2",
+    "keystore/workspace-device-keys.sealed.json": "f671abf67f0d212cb4b2616114b43e5d6c4af5584e13d4fe95ffd3561516eef8",
+    "objects/object-appended.hpwobj": "0cbd4f7dd62a218a9b9e3de3f4ea0c8d54b097505d14b0e0a69c73f17e82c37d",
+    "objects/object-asset.hpwobj": "8b5a3d9d4dff815d754b4f68331017e77b0723bc804f2fea291b6de729a9f9b8",
+    "objects/object-empty.hpwobj": "c3ea746f4f349660438ec8f115f9407f04d929cf24825c2f965ad8f675572eb1",
+    "objects/object-header-tampered.hpwobj": "5dd6d7d69babcb9efc1a0f4fbea0dbc1ca69663d75789dfae790a8a489593c22",
+    "objects/object-max-boundary.spec.json": "96acde3f28623178e41bd9989fd23f542672cc6c5ca270d1ee81014efd7d7b39",
+    "objects/object-oversize.spec.json": "e00b894dd9c166db7a866189111dc23386ba6ff1ab7a13774d3720610f9343ab",
+    "objects/object-short-text.hpwobj": "ecd2bf8ea773d1413e6a9c4cfa9840ce389f6be64b0ba1ce03bb8dc376adadda",
+    "objects/object-truncated.hpwobj": "b846c5cb268007c495dbfea1d04ada44d46466f4bc992d13321c83b2fe73ca34",
+    "recovery/recovery-2of2.json": "6313b582bae6c8978ef618f4bd605eb7b92d6dd8acb81ce8f11367b4078036b3",
+    "recovery/recovery-2of3.json": "8ab5f560766ba3a69fed63e4f8035d3c3939bb34ad9321ab82b52a7b30553260",
+    "recovery/recovery-unknown-suite.json": "8e9cdcd5e654cd16302750522ba8e7456e5cfadfc72a587c71bbb97320869480"
+  },
+  "format": "hivepost-workspace-v1-fixtures",
+  "generation": "cargo test -p hivepost-core --test workspace_vault_fixtures regenerate_workspace_v1_fixtures -- --ignored --nocapture",
+  "keystore": [
+    {
+      "expected": "ok",
+      "file": "keystore/workspace-device-keys.sealed.json",
+      "sha256": "f671abf67f0d212cb4b2616114b43e5d6c4af5584e13d4fe95ffd3561516eef8",
+      "wrongPassError": "workspace.keystore-unseal"
+    }
+  ],
+  "note": "全部密钥/恢复码/正文均为合成测试数据；JSON 夹具为 JCS 规范字节（无尾随换行），sha256 按文件字节计算",
+  "objects": [
+    {
+      "containerDigest": "21facd482e0e509c0a7bfa9803d903d8460101251f973a366cf45116d19490a4",
+      "expected": "ok",
+      "expectedError": null,
+      "file": "objects/object-short-text.hpwobj",
+      "plaintextBytes": 63,
+      "plaintextSha256": "64fed02aee9b2f9fc7fb2d7aeeeab4ac9dec63fe0b0bc57ce60f81db31ff0477",
+      "sha256": "ecd2bf8ea773d1413e6a9c4cfa9840ce389f6be64b0ba1ce03bb8dc376adadda"
+    },
+    {
+      "containerDigest": "0f7792124e95fd85182486dc06f6bd885ba46702273fcf98da252aab783f1a38",
+      "expected": "ok",
+      "expectedError": null,
+      "file": "objects/object-asset.hpwobj",
+      "plaintextBytes": 512,
+      "plaintextSha256": "d86e386278a71782a283f96aae4f4e7437471abef71136bd2811f98245488d89",
+      "sha256": "8b5a3d9d4dff815d754b4f68331017e77b0723bc804f2fea291b6de729a9f9b8"
+    },
+    {
+      "containerDigest": "d7daab82e51e32b10a131914d65aafa9a80465fe15169e17be40f826c6cd39a2",
+      "expected": "ok",
+      "expectedError": null,
+      "file": "objects/object-empty.hpwobj",
+      "plaintextBytes": 0,
+      "plaintextSha256": "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855",
+      "sha256": "c3ea746f4f349660438ec8f115f9407f04d929cf24825c2f965ad8f675572eb1"
+    },
+    {
+      "containerDigest": "21facd482e0e509c0a7bfa9803d903d8460101251f973a366cf45116d19490a4",
+      "expected": "error",
+      "expectedError": "workspace.object",
+      "file": "objects/object-header-tampered.hpwobj",
+      "plaintextBytes": 63,
+      "plaintextSha256": "64fed02aee9b2f9fc7fb2d7aeeeab4ac9dec63fe0b0bc57ce60f81db31ff0477",
+      "sha256": "5dd6d7d69babcb9efc1a0f4fbea0dbc1ca69663d75789dfae790a8a489593c22"
+    },
+    {
+      "containerDigest": "1b0c239f96619d7ded93f194bf51554d42fa531a167a9444645df0c795c38cc5",
+      "expected": "error",
+      "expectedError": "workspace.object",
+      "file": "objects/object-truncated.hpwobj",
+      "plaintextBytes": 63,
+      "plaintextSha256": "64fed02aee9b2f9fc7fb2d7aeeeab4ac9dec63fe0b0bc57ce60f81db31ff0477",
+      "sha256": "b846c5cb268007c495dbfea1d04ada44d46466f4bc992d13321c83b2fe73ca34"
+    },
+    {
+      "containerDigest": "342a3a6df7d5581bcf88a586e4be2e9dcdc3a63f85e0c5c8ae6fa651c065aaaf",
+      "expected": "error",
+      "expectedError": "workspace.object",
+      "file": "objects/object-appended.hpwobj",
+      "plaintextBytes": 63,
+      "plaintextSha256": "64fed02aee9b2f9fc7fb2d7aeeeab4ac9dec63fe0b0bc57ce60f81db31ff0477",
+      "sha256": "0cbd4f7dd62a218a9b9e3de3f4ea0c8d54b097505d14b0e0a69c73f17e82c37d"
+    },
+    {
+      "expected": "ok",
+      "expectedError": null,
+      "file": "objects/object-max-boundary.spec.json",
+      "kind": "max-boundary-spec",
+      "sha256": "96acde3f28623178e41bd9989fd23f542672cc6c5ca270d1ee81014efd7d7b39"
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.object-too-large",
+      "file": "objects/object-oversize.spec.json",
+      "kind": "oversize-spec",
+      "sha256": "e00b894dd9c166db7a866189111dc23386ba6ff1ab7a13774d3720610f9343ab"
+    }
+  ],
+  "recovery": [
+    {
+      "expected": "ok",
+      "expectedError": null,
+      "file": "recovery/recovery-2of2.json",
+      "keyEpochs": [
+        1
+      ],
+      "recoveryVersion": 1,
+      "sha256": "6313b582bae6c8978ef618f4bd605eb7b92d6dd8acb81ce8f11367b4078036b3",
+      "sharesTotal": 2,
+      "threshold": 2
+    },
+    {
+      "expected": "ok",
+      "expectedError": null,
+      "file": "recovery/recovery-2of3.json",
+      "keyEpochs": [
+        1,
+        2
+      ],
+      "recoveryVersion": 2,
+      "sha256": "8ab5f560766ba3a69fed63e4f8035d3c3939bb34ad9321ab82b52a7b30553260",
+      "sharesTotal": 3,
+      "threshold": 2
+    },
+    {
+      "expected": "error",
+      "expectedError": "workspace.unsupported",
+      "file": "recovery/recovery-unknown-suite.json",
+      "keyEpochs": [
+        1
+      ],
+      "recoveryVersion": 1,
+      "sha256": "8e9cdcd5e654cd16302750522ba8e7456e5cfadfc72a587c71bbb97320869480",
+      "sharesTotal": 2,
+      "threshold": 2
+    }
+  ],
+  "schema": 1,
+  "syntheticOnly": true,
+  "workspaceId": "ws_fixture_e2ee"
+}

@@ -1,0 +1,18 @@
+package hivepost:engine-plugin@0.1.0;
+
+/// WASM 引擎插件契约。
+///
+/// 宿主只提供这里显式导入的能力；插件拿不到文件系统、网络、进程或密钥。
+/// 第一刀引擎只做“校验标签 + 计算 SHA-256 + 返回是否在大小上限内”。
+world engine-plugin {
+    /// 由宿主提供的能力（插件清单必须声明 wasm-engine / crypto-sha256）
+    import host: interface {
+        log: func(level: string, message: string);
+        sha256: func(data: list<u8>) -> string;
+        /// 当前组合里该插件的生效配置（JSON 对象里取顶层键，返回字符串值）
+        config: func(key: string) -> option<string>;
+    }
+
+    /// 插件导出：返回 (字节数, sha256 摘要, 是否通过校验)
+    export run: func(label: string, payload: list<u8>) -> tuple<u32, string, bool>;
+}
