@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-4 发行包 CI 工作流
+- 做了什么：`.github/workflows/ci.yml`（push main / PR：fmt 检查、clippy `-D warnings`、`cargo test --workspace` 接 PostgreSQL 17 service 注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`、`xtask verify-template`）；`.github/workflows/release.yml`（tag `v*` 或手动触发：Linux / Windows / macOS 三平台矩阵构建 + `xtask package-server`，上传 zip + `.sha256`；tag 时 `gh release create` 发布 GitHub Release）。
+- 验证：两份 YAML 解析校验通过；Release 打包步骤本地实跑 `cargo run --release -p xtask -- package-server --profile release --skip-build` 复现同一 SHA-256（`943338ef…b0cb1`，确定性打包）；Actions 首轮真跑需推到远端后用 tag / 手动触发确认。
+- 提交：hivepost（main）。
+- 下一步：推首个 `v0.3.0` tag 实测 Release 流水线；或 1D-2 设置区扩项（维护模式 / 备份状态与下载 / 账号安全 2FA 入口）。
+
 ## 2026-12-29 · 1D-3 服务器 zip 发行包与覆盖升级自动迁移
 - 做了什么：`xtask`（确定性 zip + 模板校验，产出 `release/server/hivepost-server-<版本>-<平台>.zip` + `.sha256`）；`packages/server/site-template/`（示例 config / 主题 / 应用 / README.txt）；`hivepost_host::site_upgrade`（`data/site-state.json`、版本化站点迁移链、降级/超前/损坏 fail-closed）；启动自动迁移（站点状态 → 数据库 schema → 内核状态）；exe 目录含 `config/` + `plugins/` 时自动作为站点根。
 - 验证：`cargo test --workspace`（真实 PG）343 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；release zip 15.35 MiB / 42 条目，解压实跑安装 + 模拟覆盖升级（0.2.0 → 0.3.0、v9 → v10 库）自动迁移通过。

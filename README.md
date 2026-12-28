@@ -109,6 +109,16 @@ site migrations, fail-closed on downgrade `site.version-ahead` / ahead data `sit
 database schema (pending platform migrations run while connecting, checksummed and locked) and
 kernel state (`align_state`).
 
+### CI and releases
+
+- `.github/workflows/ci.yml` (push to `main` / pull request): `cargo fmt --all -- --check`,
+  `cargo clippy --workspace --all-targets -- -D warnings`, `cargo test --workspace` against a
+  PostgreSQL 17 service (the real-PG integration tests run instead of being skipped), and
+  `xtask verify-template`.
+- `.github/workflows/release.yml`: builds the server zip on Linux, Windows and macOS. Manual
+  dispatch uploads the artifacts; pushing a tag such as `v0.3.0` additionally publishes a GitHub
+  Release with `hivepost-server-<version>-<platform>.zip` and its `.sha256` for every platform.
+
 ## License
 
 Licensed under the [Apache License, Version 2.0](LICENSE).
@@ -178,6 +188,11 @@ cargo run -p xtask -- package-server --profile release
 zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops`、`VERSION`、`README.txt`、内置官方 `plugins/`、示例配置 `config/hivepost.example.json`、示例主题 `themes/hivepost-sample/`、示例应用 `apps/hivepost-sample/`，以及空的 `data/`、`backups/`、`logs/`。前端页面与默认主题编译在程序内，随程序升级。
 
 在解压目录里直接运行 `hivepost-server`（无需参数）：exe 所在目录含 `config/` 与 `plugins/` 时自动作为站点根。覆盖升级：停服 → 把新 zip 解压覆盖到同一目录（覆盖程序、`VERSION`、`README.txt`、`config/hivepost.example.json`、内置 `plugins/` 与示例主题/应用）→ 重新启动。`config/hivepost.json`、`data/`、`backups/`、`logs/` 与用户新增的主题/插件/应用不在 zip 里，原样保留。启动自动迁移：站点状态（`data/site-state.json`，`hivepost_host::site_upgrade` 版本化站点迁移；降级启动 `site.version-ahead` 与数据超前 `site.state-ahead` 均 fail-closed）、数据库 schema（连接时自动应用待执行迁移，带校验和与锁）、内核状态（`align_state`）。
+
+### CI 与发布
+
+- `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
+- `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
 
 登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置，`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。
 
