@@ -3,6 +3,13 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-4 实测：首发 v0.3.0 GitHub Release（三平台 zip）
+- CI：修复 `clippy::single_element_loop` 并钉 Rust 1.96.0 后 main CI 全绿（fmt / clippy / 接真实 PostgreSQL 17 service 的 `cargo test --workspace` / `xtask verify-template`，约 6 分钟）。
+- Release：tag `v0.3.0`（指向 `69dcd02`）三平台矩阵全部构建成功（windows-x64 / linux-x64 / macos-arm64，各含 zip + `.sha256`）；首跑 publish job 因未 checkout 仓库，`gh release create --verify-tag` 报 `fatal: not a git repository`；已给 publish job 补 `actions/checkout@v5`（`fetch-depth: 0`）、两 workflow checkout 升 v5，macOS 臂标 `optional`（`continue-on-error`，runner 容量不足排队超时不再阻塞发布），publish 条件为 `!cancelled() && startsWith(ref,'refs/tags/v')`。
+- 本轮 v0.3.0：从成功构建的 run 52373539614 下载三平台产物并用 `sha256sum -c` 全部校验 OK 后，`gh release create v0.3.0 ... --generate-notes --verify-tag` 发布（6 个资产：3 zip + 3 sha256；https://github.com/hivepost/framework/releases/tag/v0.3.0 ）；后续 tag 由修好的 workflow 自动发布。
+- 验证：YAML 解析通过；产物校验 OK；新 main CI 由本次推送触发。
+- 下一步：`users.manage` 写桥（宿主确认 + 审计）；备份一键导出/下载；站点名接入登录/首页标题。
+
 ## 2026-12-29 · 1D-2c 控制台设置区扩项（维护模式 / 备份状态 / 2FA 状态）
 - 做了什么：控制台设置文件增 `maintenanceEnabled` / `maintenanceMessage`（schema 1 兼容旧文件，缺失/损坏回退关闭）；`POST /api/console/maintenance`（仅实例管理员 + CSRF + 审计 `console.maintenance.update`，文案 1–200 字符且禁控制字符）；`protected_guard` 维护模式拦截非实例管理员（`/api/auth/*` 与实例管理员豁免）：`/api/*` → 503 JSON `site.maintenance` + `Retry-After: 120`，页面 → 503 极简维护提示页（无脚本、仅内联样式 CSP、文案 HTML 转义）；`security_guard` 保留处理器已设置的更严格 CSP；总览 `account.totpEnabled`。console.js 设置区新增「维护模式」「备份」分类：「维护模式」卡片（开关 + 提示文案保存，非管理员只读）；「备份」卡片（只读调度摘要，复用 `GET /api/platform/admin/ops/backup-status`，仅实例管理员可见）；「账号与安全」加 TOTP 状态行。
 - 顺带修 CI：Actions 首次 CI 失败——新版 stable clippy 报 `clippy::single_element_loop`（`packages/core/src/kernel.rs` 单元素循环改直写）；两 workflow 的 Rust 工具链钉到 `dtolnay/rust-toolchain@1.96.0`（与本地一致，避免 stable 漂移）。
