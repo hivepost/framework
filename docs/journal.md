@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2d 站点名统一（登录/首页/控制台标题）+ 登录页维护公告
+- 做了什么：站点名三级来源 `console::effective_site_name`：控制台设置覆盖 → 站点配置 `config/hivepost.json` 的 `siteName`（安装向导写入）→ 产品品牌；`WebAppAssets` 五个页面渲染函数接收站点名（HTML 转义）替换 `__BRAND__`（登录 / 工作区首页 / `/app` / 实例管理 / 控制台标题与抬头、`data-brand`）；登录页新增 `__MAINTENANCE_NOTICE__` 槽，维护开启时显示「维护模式已开启」+ 转义后的提示文案（login.css 新增 `.notice`），关闭不渲染；维护提示页标题/抬头改用站点名；`/api/console/overview` 与设置 `defaultSiteName` 改取站点配置（安装后总览不再停留在品牌名）。
+- 测试：web.rs 单测 `pages_render_effective_site_name_and_maintenance_notice_safely`；console.rs 单测 `site_name_falls_back_to_site_config_then_console_override`；`site_install.rs` 总览/重置断言改为安装站点名；`console_settings.rs` 增登录页标题、维护公告转义与关闭隐藏、控制台改名覆盖到登录/控制台/工作区/总览、留空回落站点配置。`cargo test --workspace`（真实 PG）347 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿。
+- 提交：hivepost（main）。
+- 下一步：`users.manage` 写桥（宿主确认 + 审计）；备份一键导出/下载；品牌位（安装向导/邮件等）统一检查。
+
 ## 2026-12-29 · 1D-4 实测：首发 v0.3.0 GitHub Release（三平台 zip）
 - CI：修复 `clippy::single_element_loop` 并钉 Rust 1.96.0 后 main CI 全绿（fmt / clippy / 接真实 PostgreSQL 17 service 的 `cargo test --workspace` / `xtask verify-template`，约 6 分钟）。
 - Release：tag `v0.3.0`（指向 `69dcd02`）三平台矩阵全部构建成功（windows-x64 / linux-x64 / macos-arm64，各含 zip + `.sha256`）；首跑 publish job 因未 checkout 仓库，`gh release create --verify-tag` 报 `fatal: not a git repository`；已给 publish job 补 `actions/checkout@v5`（`fetch-depth: 0`）、两 workflow checkout 升 v5，macOS 臂标 `optional`（`continue-on-error`，runner 容量不足排队超时不再阻塞发布），publish 条件为 `!cancelled() && startsWith(ref,'refs/tags/v')`。

@@ -150,6 +150,16 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
     assert_eq!(status, 200, "安装失败：{body}");
 
+    // 安装向导写入的站点名进入登录页标题与抬头（不再固定显示产品品牌名）。
+    let (status, _, body) = http(port, "GET", "/login", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("<title>登录 · 设置测试站</title>"),
+        "登录页标题应使用站点名：{body}"
+    );
+    assert!(body.contains("登录 设置测试站"), "{body}");
+    assert!(!body.contains("维护模式已开启"));
+
     // 2) 管理员登录并绑定 TOTP（安装后 API 要求）。
     let login_body = json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }).to_string();
     let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&login_body), &[]);
@@ -203,6 +213,15 @@ async fn console_maintenance_backup_status_and_totp_state() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["maintenance"]["enabled"], true);
     assert_eq!(json_body(&body)["maintenance"]["message"], message);
+    // 维护模式提示出现在登录页公告（同样做 HTML 转义）。
+    let (status, _, body) = http(port, "GET", "/login", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("维护模式已开启"), "{body}");
+    assert!(
+        body.contains("系统升级中 &lt;b&gt;&amp;&quot;注意&quot;&lt;/b&gt;"),
+        "登录页维护公告必须转义：{body}"
+    );
+    assert!(!body.contains("<b>"), "不得出现未转义文案：{body}");
     // 缺 CSRF 被拒。
     let (status, _, body) = http(
         port,
@@ -386,6 +405,77 @@ async fn console_maintenance_backup_status_and_totp_state() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["maintenance"]["enabled"], false);
+    // 关闭后登录页不再显示维护公告。
+    let (status, _, body) = http(port, "GET", "/login", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("维护模式已开启"), "{body}");
+
+    // 11) 站点名统一：默认取安装配置；控制台改名覆盖到页面标题/总览；留空回落到站点配置。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/settings",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["siteName"], "设置测试站");
+    assert_eq!(json_body(&body)["defaultSiteName"], "设置测试站");
+    let rename = json!({ "siteName": "发布站点" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/settings",
+        Some(&rename),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["siteName"], "发布站点");
+    assert_eq!(json_body(&body)["defaultSiteName"], "设置测试站");
+    let (status, _, body) = http(port, "GET", "/login", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<title>登录 · 发布站点</title>"), "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/console",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("<title>发布站点 控制台</title>"), "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/app",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 200);
+    assert!(body.contains("<title>发布站点 工作区</title>"), "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["siteName"], "发布站点");
+    let reset = json!({ "siteName": "" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/settings",
+        Some(&reset),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["siteName"], "设置测试站");
+    assert_eq!(json_body(&body)["custom"], false);
+    let (status, _, body) = http(port, "GET", "/login", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<title>登录 · 设置测试站</title>"), "{body}");
 
     // 10) 备份状态卡片数据源：管理员可读（未配置 → 写入状态文件 → 已配置），普通成员 403。
     let (status, _, body) = http(

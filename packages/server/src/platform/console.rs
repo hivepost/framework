@@ -109,20 +109,43 @@ fn save_settings(data_dir: &Path, settings: &ConsoleSettingsFile) -> Result<(), 
     Ok(())
 }
 
-fn effective_site_name(data_dir: &Path) -> String {
+/// 站点配置（`<site>/config/hivepost.json`）里的站点名称（安装向导/手工配置写入）。
+/// `data_dir` 位于站点目录的 `data/` 子目录下时才读取站点配置；环境变量模式下无站点配置。
+fn config_site_name(data_dir: &Path) -> Option<String> {
+    if data_dir.file_name().and_then(|name| name.to_str()) != Some("data") {
+        return None;
+    }
+    let root = data_dir.parent()?;
+    let layout = hivepost_host::site::SiteLayout::new(root);
+    match hivepost_host::site::SiteConfig::load(&layout) {
+        Ok(Some(config)) => config
+            .site_name
+            .map(|name| name.trim().to_string())
+            .filter(|name| !name.is_empty()),
+        _ => None,
+    }
+}
+
+/// 站点默认名称：站点配置的 `siteName` 优先，其次产品品牌名。
+pub fn default_site_name(data_dir: &Path) -> String {
+    config_site_name(data_dir).unwrap_or_else(|| crate::ext::product().brand().to_string())
+}
+
+/// 站点生效名称：控制台设置覆盖优先，其次站点配置，最后产品品牌名。
+pub fn effective_site_name(data_dir: &Path) -> String {
     load_settings(data_dir)
         .site_name
-        .unwrap_or_else(|| crate::ext::product().brand().to_string())
+        .unwrap_or_else(|| default_site_name(data_dir))
 }
 
 fn settings_view(data_dir: &Path) -> Value {
-    let brand = crate::ext::product().brand();
+    let default_name = default_site_name(data_dir);
     let file = load_settings(data_dir);
     let custom = file.site_name.clone();
     json!({
-        "siteName": custom.clone().unwrap_or_else(|| brand.to_string()),
+        "siteName": custom.clone().unwrap_or(default_name.clone()),
         "custom": custom.is_some(),
-        "defaultSiteName": brand,
+        "defaultSiteName": default_name,
         "maxLength": SITE_NAME_MAX_CHARS,
         "maintenance": {
             "enabled": file.maintenance_enabled,
@@ -163,9 +186,10 @@ pub async fn console_page(
     Extension(session): Extension<PlatformSession>,
 ) -> Response {
     let workspace = session.workspace_name.as_deref().unwrap_or("");
+    let site_name = effective_site_name(&state.data_dir);
     let html = state
         .web_app
-        .render_console_page(&session.username, workspace);
+        .render_console_page(&session.username, workspace, &site_name);
     let mut response = Html(html).into_response();
     response.headers_mut().insert(
         axum::http::header::CACHE_CONTROL,
@@ -644,6 +668,53 @@ mod tests {
         assert_eq!(legacy.site_name.as_deref(), Some("旧站点"));
         assert!(!legacy.maintenance_enabled);
         assert!(legacy.maintenance_message.is_none());
+    }
+
+    #[test]
+    fn site_name_falls_back_to_site_config_then_console_override() {
+        let tmp = tempdir().unwrap();
+        let site_root = tmp.path().join("site");
+        let data_dir = site_root.join("data");
+        fs::create_dir_all(site_root.join("config")).unwrap();
+        fs::create_dir_all(&data_dir).unwrap();
+        // 非 data/ 目录（环境变量模式）：只认控制台覆盖或品牌名。
+        let brand = crate::ext::product().brand();
+        assert_eq!(default_site_name(tmp.path()), brand);
+        assert_eq!(effective_site_name(tmp.path()), brand);
+
+        // 站点配置写入了安装时的站点名：作为默认名称（无需控制台覆盖）。
+        fs::write(
+            site_root.join("config/hivepost.json"),
+            r#"{"schema":1,"listen":"127.0.0.1:4318","databaseUrl":"postgres://a:b@127.0.0.1:5432/db?sslmode=disable","siteName":"安装时站点名"}"#,
+        )
+        .unwrap();
+        assert_eq!(default_site_name(&data_dir), "安装时站点名");
+        assert_eq!(effective_site_name(&data_dir), "安装时站点名");
+        let view = settings_view(&data_dir);
+        assert_eq!(view["siteName"], "安装时站点名");
+        assert_eq!(view["defaultSiteName"], "安装时站点名");
+        assert_eq!(view["custom"], false);
+
+        // 控制台设置覆盖优先；清空覆盖后回到站点配置的名称。
+        let mut file = load_settings(&data_dir);
+        file.schema = CONSOLE_SETTINGS_SCHEMA;
+        file.site_name = Some("控制台改名".into());
+        save_settings(&data_dir, &file).unwrap();
+        assert_eq!(effective_site_name(&data_dir), "控制台改名");
+        assert_eq!(default_site_name(&data_dir), "安装时站点名");
+        file.site_name = None;
+        save_settings(&data_dir, &file).unwrap();
+        assert_eq!(effective_site_name(&data_dir), "安装时站点名");
+
+        // 配置无 siteName → 回到品牌名；配置损坏同样安全回退。
+        fs::write(
+            site_root.join("config/hivepost.json"),
+            r#"{"schema":1,"listen":"127.0.0.1:4318","databaseUrl":"postgres://a:b@127.0.0.1:5432/db?sslmode=disable"}"#,
+        )
+        .unwrap();
+        assert_eq!(default_site_name(&data_dir), brand);
+        fs::write(site_root.join("config/hivepost.json"), "{broken").unwrap();
+        assert_eq!(default_site_name(&data_dir), brand);
     }
 
     #[test]

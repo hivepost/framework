@@ -113,7 +113,7 @@ impl WebAppAssets {
         format!("/app/assets/{name}")
     }
 
-    pub fn render_page(&self) -> String {
+    pub fn render_page(&self, site_name: &str) -> String {
         let wasm_attr = self
             .wasm_path
             .as_ref()
@@ -123,41 +123,54 @@ impl WebAppAssets {
             .replace("__APP_JS__", &Self::asset_url(&self.app_js_path))
             .replace("__APP_CSS__", &Self::asset_url(&self.app_css_path))
             .replace("__APP_WASM__", &wasm_attr)
-            .replace("__BRAND__", crate::ext::product().brand())
+            .replace("__BRAND__", &escape_html(site_name))
     }
 
-    pub fn render_login_page(&self, allowed_next_json: &str) -> String {
+    pub fn render_login_page(
+        &self,
+        allowed_next_json: &str,
+        site_name: &str,
+        maintenance_notice: Option<&str>,
+    ) -> String {
+        let notice = match maintenance_notice {
+            Some(message) => format!(
+                "<div class=\"notice\" role=\"status\"><strong>维护模式已开启</strong><span>{}</span></div>",
+                escape_html(message)
+            ),
+            None => String::new(),
+        };
         LOGIN_HTML
             .replace("__LOGIN_CSS__", &Self::asset_url(&self.login_css_path))
             .replace("__LOGIN_JS__", &Self::asset_url(&self.login_js_path))
             .replace("__ALLOWED_NEXT__", &escape_html(allowed_next_json))
-            .replace("__BRAND__", crate::ext::product().brand())
+            .replace("__MAINTENANCE_NOTICE__", &notice)
+            .replace("__BRAND__", &escape_html(site_name))
     }
 
-    pub fn render_admin_page(&self, username: &str) -> String {
+    pub fn render_admin_page(&self, username: &str, site_name: &str) -> String {
         ADMIN_HTML
             .replace("__ADMIN_CSS__", &Self::asset_url(&self.admin_css_path))
             .replace("__ADMIN_JS__", &Self::asset_url(&self.admin_js_path))
             .replace("__USERNAME__", &escape_html(username))
-            .replace("__BRAND__", crate::ext::product().brand())
+            .replace("__BRAND__", &escape_html(site_name))
     }
 
-    pub fn render_home_page(&self, username: &str, workspace: &str) -> String {
+    pub fn render_home_page(&self, username: &str, workspace: &str, site_name: &str) -> String {
         HOME_HTML
             .replace("__HOME_CSS__", &Self::asset_url(&self.home_css_path))
             .replace("__HOME_JS__", &Self::asset_url(&self.home_js_path))
             .replace("__USERNAME__", &escape_html(username))
             .replace("__WORKSPACE__", &escape_html(workspace))
-            .replace("__BRAND__", crate::ext::product().brand())
+            .replace("__BRAND__", &escape_html(site_name))
     }
 
-    pub fn render_console_page(&self, username: &str, workspace: &str) -> String {
+    pub fn render_console_page(&self, username: &str, workspace: &str, site_name: &str) -> String {
         CONSOLE_HTML
             .replace("__CONSOLE_CSS__", &Self::asset_url(&self.console_css_path))
             .replace("__CONSOLE_JS__", &Self::asset_url(&self.console_js_path))
             .replace("__USERNAME__", &escape_html(username))
             .replace("__WORKSPACE__", &escape_html(workspace))
-            .replace("__BRAND__", &escape_html(crate::ext::product().brand()))
+            .replace("__BRAND__", &escape_html(site_name))
     }
 
     fn asset(&self, path: &str) -> Option<(&'static str, &[u8])> {
@@ -445,7 +458,8 @@ async fn protected_guard(
     if !session.instance_admin && !path.starts_with("/api/auth/") {
         let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
         if maintenance {
-            return maintenance_response(&path, message.as_deref());
+            let site_name = super::console::effective_site_name(&state.data_dir);
+            return maintenance_response(&path, &site_name, message.as_deref());
         }
     }
     // 认证加固有限会话（ADR 0110 §4.2/§5.5）：既有管理员需先改密/绑定 TOTP，
@@ -494,7 +508,7 @@ async fn protected_guard(
 
 /// 维护模式响应：`/api/*` 返回 503 JSON（`site.maintenance`），页面返回 503 极简提示页
 /// （严格 CSP：无脚本；仅允许内联样式；文案做 HTML 转义）。
-fn maintenance_response(path: &str, message: Option<&str>) -> Response {
+fn maintenance_response(path: &str, site_name: &str, message: Option<&str>) -> Response {
     let message = message
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -510,7 +524,7 @@ fn maintenance_response(path: &str, message: Option<&str>) -> Response {
         )
             .into_response();
     }
-    let brand = escape_html(crate::ext::product().brand());
+    let brand = escape_html(site_name);
     let text = escape_html(message);
     let html = format!(
         "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><title>{brand} · 维护中</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f6f3;color:#1b1b1f;font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}}main{{max-width:440px;padding:40px 28px;text-align:center}}h1{{margin:0 0 10px;font-size:20px;font-weight:650}}p{{margin:0;color:#52525b;line-height:1.6;white-space:pre-line}}.brand{{display:inline-block;margin-bottom:18px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#8a8a93}}</style></head><body><main><div class=\"brand\">{brand}</div><h1>站点维护中</h1><p>{text}</p></main></body></html>"
@@ -731,12 +745,30 @@ fn escape_html(raw: &str) -> String {
 
 async fn login_page(State(state): State<PlatformWebState>) -> Response {
     let allowed = serde_json::to_string(&allowed_login_next_paths(&state.admin_path))
-        .unwrap_or_else(|_| "[\"/app\",\"/app/\"]".to_string());
-    html_response_owned(state.web_app.render_login_page(&allowed))
+        .unwrap_or_else(|_| "[\"/app\",\"/app\"]".to_string());
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
+    let notice = if maintenance {
+        Some(
+            message
+                .as_deref()
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+                .unwrap_or(super::console::DEFAULT_MAINTENANCE_MESSAGE),
+        )
+    } else {
+        None
+    };
+    html_response_owned(
+        state
+            .web_app
+            .render_login_page(&allowed, &site_name, notice),
+    )
 }
 
 async fn web_app_page(State(state): State<PlatformWebState>) -> Response {
-    html_response_owned(state.web_app.render_page())
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    html_response_owned(state.web_app.render_page(&site_name))
 }
 
 async fn web_app_asset(
@@ -781,14 +813,24 @@ async fn home_page(
         .workspace_name
         .as_deref()
         .unwrap_or("尚未加入工作区");
-    html_response_owned(state.web_app.render_home_page(&session.username, workspace))
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    html_response_owned(
+        state
+            .web_app
+            .render_home_page(&session.username, workspace, &site_name),
+    )
 }
 
 async fn admin_page(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
 ) -> Response {
-    html_response_owned(state.web_app.render_admin_page(&session.username))
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    html_response_owned(
+        state
+            .web_app
+            .render_admin_page(&session.username, &site_name),
+    )
 }
 
 // -------------------- 认证 API --------------------
@@ -1640,6 +1682,7 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 <main class="box">
   <h1 id="title">登录 __BRAND__</h1>
   <p class="sub" id="sub">请输入账号与密码。</p>
+  __MAINTENANCE_NOTICE__
   <form id="auth-form" autocomplete="off" aria-busy="false">
     <div id="setup-token-row" class="hidden">
       <label for="setup-token">初始化令牌（部署配置了 HIVEPOST_SETUP_TOKEN 时填写）</label>
@@ -1824,7 +1867,7 @@ mod tests {
             vec!["/app".to_string(), "/app/".to_string()]
         );
         let assets = WebAppAssets::new(None);
-        let html = assets.render_login_page("[\"/app\",\"/app/\",\"/admin\"]");
+        let html = assets.render_login_page("[\"/app\",\"/app/\",\"/admin\"]", "HivePost", None);
         assert!(html.contains(
             "data-allowed-next=\"[&quot;/app&quot;,&quot;/app/&quot;,&quot;/admin&quot;]\""
         ));
@@ -1841,9 +1884,56 @@ mod tests {
     }
 
     #[test]
+    fn pages_render_effective_site_name_and_maintenance_notice_safely() {
+        let assets = WebAppAssets::new(None);
+        let login =
+            assets.render_login_page("[\"/app\"]", "我的 <站点>", Some("升级中 & <b>稍候</b>"));
+        assert!(
+            login.contains("<title>登录 · 我的 &lt;站点&gt;</title>"),
+            "{login}"
+        );
+        assert!(login.contains("登录 我的 &lt;站点&gt;"), "{login}");
+        assert!(login.contains("维护模式已开启"), "{login}");
+        assert!(
+            login.contains("升级中 &amp; &lt;b&gt;稍候&lt;/b&gt;"),
+            "{login}"
+        );
+        assert!(!login.contains("<b>稍候"), "维护提示文案必须转义：{login}");
+        assert!(!login.contains("__MAINTENANCE_NOTICE__"));
+        // 未开启维护时不留公告占位。
+        let plain = assets.render_login_page("[\"/app\"]", "HivePost", None);
+        assert!(!plain.contains("维护模式已开启"));
+        assert!(!plain.contains("class=\"notice\""));
+        assert!(!plain.contains("__MAINTENANCE_NOTICE__"));
+
+        let app = assets.render_page("我的站点");
+        assert!(app.contains("<title>我的站点 工作区</title>"), "{app}");
+        let admin = assets.render_admin_page("owner", "我的站点");
+        assert!(
+            admin.contains("<title>我的站点 实例管理后台</title>"),
+            "{admin}"
+        );
+        let home = assets.render_home_page("owner", "默认工作区", "我的站点");
+        assert!(home.contains("<title>我的站点 工作区</title>"), "{home}");
+        assert!(home.contains("<h1>我的站点 工作区</h1>"), "{home}");
+        let console = assets.render_console_page("owner", "默认工作区", "我的站点");
+        assert!(
+            console.contains("<title>我的站点 控制台</title>"),
+            "{console}"
+        );
+        assert!(console.contains("data-brand=\"我的站点\""), "{console}");
+
+        // 维护提示响应：API 为 503 JSON，页面为 503 提示页。
+        let json_resp = maintenance_response("/api/state", "我的站点", Some("升级 & <结束>"));
+        assert_eq!(json_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+        let html_resp = maintenance_response("/app", "我的 <站点>", Some("升级 & <结束>"));
+        assert_eq!(html_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[test]
     fn web_app_assets_are_content_addressed_and_whitelisted() {
         let assets = WebAppAssets::new(Some(b"\0asm\x01\0\0\0synthetic".to_vec()));
-        let page = assets.render_page();
+        let page = assets.render_page("HivePost");
         assert!(page.contains("/app/assets/app."));
         assert!(page.contains("/app/assets/hivepost_workspace_wasm."));
         let js_name = assets.app_js_path.clone();
@@ -1908,15 +1998,17 @@ mod tests {
         assert!(assets.asset("unknown.js").is_none());
         let empty = WebAppAssets::new(None);
         assert!(empty.wasm_path.is_none());
-        assert!(!empty.render_page().contains("hivepost_workspace_wasm"));
+        assert!(!empty
+            .render_page("HivePost")
+            .contains("hivepost_workspace_wasm"));
 
-        let admin_html = assets.render_admin_page("<admin>");
+        let admin_html = assets.render_admin_page("<admin>", "HivePost");
         assert!(admin_html.contains("/app/assets/admin."));
         assert!(admin_html.contains("&lt;admin&gt;"));
         assert!(!admin_html.contains("<style"));
         assert!(!admin_html.contains("<script>"));
         assert!(!admin_html.contains("style="));
-        let home_html = assets.render_home_page("alice", "ws_demo");
+        let home_html = assets.render_home_page("alice", "ws_demo", "HivePost");
         assert!(home_html.contains("/app/assets/home."));
         assert!(home_html.contains("alice"));
         assert!(!home_html.contains("<style"));

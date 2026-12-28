@@ -107,7 +107,10 @@ user-added themes/plugins/apps are not in the zip and stay untouched. Startup mi
 automatically: site state (`data/site-state.json` via `hivepost_host::site_upgrade`, versioned
 site migrations, fail-closed on downgrade `site.version-ahead` / ahead data `site.state-ahead`),
 database schema (pending platform migrations run while connecting, checksummed and locked) and
-kernel state (`align_state`).
+kernel state (`align_state`). The site name (written to `config/hivepost.json` by the install wizard,
+overridable in console settings) is shown on the login page, workspace home, instance admin page and
+console titles; enabling maintenance mode adds a notice to the login page and returns 503 to
+non-instance-admins.
 
 ### CI and releases
 
@@ -194,7 +197,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
 - `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
 
-登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置；设置含站点资料、维护模式、备份状态、账号与安全（2FA 状态）；`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`（仅实例管理员可切换）。
+登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置；设置含站点资料、维护模式、备份状态、账号与安全（2FA 状态）；`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区首页、实例管理与控制台标题。
 
 ### 状态
 

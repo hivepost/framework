@@ -643,7 +643,7 @@ async fn console_apis_manage_theme_and_site_settings() {
         ("X-Hivepost-CSRF", csrf.as_str()),
     ];
 
-    // 总览：品牌、站点名默认取品牌、主题数含站点目录里的外部主题。
+    // 总览：品牌保持产品名；站点名默认取站点配置（安装向导写入的站点名）；主题数含站点目录里的外部主题。
     let (status, _, body) = http(
         port,
         "GET",
@@ -654,7 +654,7 @@ async fn console_apis_manage_theme_and_site_settings() {
     assert_eq!(status, 200, "{body}");
     let overview: Value = serde_json::from_str(&body).unwrap();
     assert_eq!(overview["brand"], "HivePost");
-    assert_eq!(overview["siteName"], "HivePost");
+    assert_eq!(overview["siteName"], "我的站点");
     assert_eq!(overview["stats"]["themes"], 2);
     assert_eq!(overview["stats"]["activeThemeId"], "hivepost-default");
 
@@ -830,7 +830,7 @@ async fn console_apis_manage_theme_and_site_settings() {
         &auth_headers,
     );
     assert_eq!(status, 200, "{body}");
-    assert_eq!(json_body(&body)["siteName"], "HivePost");
+    assert_eq!(json_body(&body)["siteName"], "我的站点");
 
     // 应用目录可用（站点 apps/ 为空时仍返回空数组）。
     let (status, _, body) = http(
