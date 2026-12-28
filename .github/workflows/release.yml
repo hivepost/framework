@@ -23,9 +23,13 @@ jobs:
             target: linux-x64
           - os: windows-latest
             target: windows-x64
+          # macOS arm64 托管 runner 偶发容量不足（排队超时会被取消）；标记为可选，
+          # 不阻塞 Windows/Linux 产物与 GitHub Release 发布。
           - os: macos-latest
             target: macos-arm64
+            optional: true
     runs-on: ${{ matrix.os }}
+    continue-on-error: ${{ matrix.optional == true }}
     steps:
       - name: Checkout
         uses: actions/checkout@v4
@@ -58,7 +62,8 @@ jobs:
   publish:
     name: Publish GitHub Release
     needs: build
-    if: startsWith(github.ref, 'refs/tags/v')
+    # 可选矩阵失败（continue-on-error）时 build 结果可能不是 success；只要运行未被取消就发布已有产物。
+    if: ${{ !cancelled() && startsWith(github.ref, 'refs/tags/v') }}
     runs-on: ubuntu-latest
     steps:
       - name: Download all distribution artifacts
