@@ -378,18 +378,21 @@ async fn security_guard(
             "DENY"
         }),
     );
-    headers.insert(
-        header::CONTENT_SECURITY_POLICY,
-        header::HeaderValue::from_static(if is_console_plugin_page {
-            super::console::PANEL_PAGE_CSP
-        } else if is_platform_app_path {
-            PLATFORM_APP_CSP
-        } else if is_web_app_page {
-            APP_CSP
-        } else {
-            DEFAULT_CSP
-        }),
-    );
+    // 处理器已显式给出更严格 CSP（如维护提示页：无脚本、仅内联样式）时保留它，其余落默认严格 CSP。
+    if !headers.contains_key(header::CONTENT_SECURITY_POLICY) {
+        headers.insert(
+            header::CONTENT_SECURITY_POLICY,
+            header::HeaderValue::from_static(if is_console_plugin_page {
+                super::console::PANEL_PAGE_CSP
+            } else if is_platform_app_path {
+                PLATFORM_APP_CSP
+            } else if is_web_app_page {
+                APP_CSP
+            } else {
+                DEFAULT_CSP
+            }),
+        );
+    }
     headers.insert(
         header::HeaderName::from_static("permissions-policy"),
         header::HeaderValue::from_static(
@@ -437,6 +440,14 @@ async fn protected_guard(
         log_ctx.set_actor(&session.username);
         log_ctx.set_workspace(session.workspace_id.as_deref().unwrap_or("none"));
     }
+    // 维护模式：非实例管理员访问受保护页面/接口一律 503（认证自助接口与实例管理员不受限，
+    // 管理员可随时进控制台关闭维护模式）。
+    if !session.instance_admin && !path.starts_with("/api/auth/") {
+        let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
+        if maintenance {
+            return maintenance_response(&path, message.as_deref());
+        }
+    }
     // 认证加固有限会话（ADR 0110 §4.2/§5.5）：既有管理员需先改密/绑定 TOTP，
     // 仅允许 me/password/totp setup-confirm/logout 与页面壳。
     if !restriction_allowed_path(&method, &path, &state.admin_path) {
@@ -479,6 +490,45 @@ async fn protected_guard(
     }
     request.extensions_mut().insert(session);
     next.run(request).await
+}
+
+/// 维护模式响应：`/api/*` 返回 503 JSON（`site.maintenance`），页面返回 503 极简提示页
+/// （严格 CSP：无脚本；仅允许内联样式；文案做 HTML 转义）。
+fn maintenance_response(path: &str, message: Option<&str>) -> Response {
+    let message = message
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(super::console::DEFAULT_MAINTENANCE_MESSAGE);
+    if path.starts_with("/api/") {
+        return (
+            StatusCode::SERVICE_UNAVAILABLE,
+            [
+                (header::CACHE_CONTROL, "no-store"),
+                (header::RETRY_AFTER, "120"),
+            ],
+            Json(json!({ "error": message, "code": "site.maintenance" })),
+        )
+            .into_response();
+    }
+    let brand = escape_html(crate::ext::product().brand());
+    let text = escape_html(message);
+    let html = format!(
+        "<!doctype html><html lang=\"zh-CN\"><head><meta charset=\"utf-8\"><meta name=\"viewport\" content=\"width=device-width, initial-scale=1\"><meta name=\"referrer\" content=\"no-referrer\"><title>{brand} · 维护中</title><style>body{{margin:0;min-height:100vh;display:grid;place-items:center;background:#f6f6f3;color:#1b1b1f;font-family:system-ui,-apple-system,'Segoe UI','PingFang SC','Microsoft YaHei',sans-serif}}main{{max-width:440px;padding:40px 28px;text-align:center}}h1{{margin:0 0 10px;font-size:20px;font-weight:650}}p{{margin:0;color:#52525b;line-height:1.6;white-space:pre-line}}.brand{{display:inline-block;margin-bottom:18px;font-size:12px;letter-spacing:.08em;text-transform:uppercase;color:#8a8a93}}</style></head><body><main><div class=\"brand\">{brand}</div><h1>站点维护中</h1><p>{text}</p></main></body></html>"
+    );
+    (
+        StatusCode::SERVICE_UNAVAILABLE,
+        [
+            (header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (header::CACHE_CONTROL, "no-store"),
+            (header::RETRY_AFTER, "120"),
+            (
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+            ),
+        ],
+        html,
+    )
+        .into_response()
 }
 
 fn restriction_allowed_path(method: &Method, path: &str, admin_path: &str) -> bool {

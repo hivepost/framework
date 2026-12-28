@@ -144,13 +144,11 @@ impl HostProfile {
     /// 仅在 `debug_assertions` 下读取环境变量显式开启，发布构建忽略。
     pub fn apply_dev_capability_opt_in(mut self) -> Self {
         if cfg!(debug_assertions) {
-            for (env_key, capability) in [("HIVEPOST_ENABLE_BACKGROUND_JOBS", "background-jobs")] {
-                if std::env::var(env_key)
-                    .map(|value| value == "1")
-                    .unwrap_or(false)
-                {
-                    self.capabilities.insert(capability.to_string());
-                }
+            let enabled = std::env::var("HIVEPOST_ENABLE_BACKGROUND_JOBS")
+                .map(|value| value == "1")
+                .unwrap_or(false);
+            if enabled {
+                self.capabilities.insert("background-jobs".to_string());
             }
         }
         self

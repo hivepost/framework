@@ -3,6 +3,13 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2c 控制台设置区扩项（维护模式 / 备份状态 / 2FA 状态）
+- 做了什么：控制台设置文件增 `maintenanceEnabled` / `maintenanceMessage`（schema 1 兼容旧文件，缺失/损坏回退关闭）；`POST /api/console/maintenance`（仅实例管理员 + CSRF + 审计 `console.maintenance.update`，文案 1–200 字符且禁控制字符）；`protected_guard` 维护模式拦截非实例管理员（`/api/auth/*` 与实例管理员豁免）：`/api/*` → 503 JSON `site.maintenance` + `Retry-After: 120`，页面 → 503 极简维护提示页（无脚本、仅内联样式 CSP、文案 HTML 转义）；`security_guard` 保留处理器已设置的更严格 CSP；总览 `account.totpEnabled`。console.js 设置区新增「维护模式」「备份」分类：「维护模式」卡片（开关 + 提示文案保存，非管理员只读）；「备份」卡片（只读调度摘要，复用 `GET /api/platform/admin/ops/backup-status`，仅实例管理员可见）；「账号与安全」加 TOTP 状态行。
+- 顺带修 CI：Actions 首次 CI 失败——新版 stable clippy 报 `clippy::single_element_loop`（`packages/core/src/kernel.rs` 单元素循环改直写）；两 workflow 的 Rust 工具链钉到 `dtolnay/rust-toolchain@1.96.0`（与本地一致，避免 stable 漂移）。
+- 验证：`cargo test --workspace`（真实 PG）345 passed / 0 failed / 1 ignored（新增 console 单测 1 项 + `tests/console_settings.rs` 1 项：安装 → TOTP → 开启维护（含 HTML 特殊字符文案）→ 成员页面/接口 503 与转义/CSP → 未登录仍 302 → 管理员不受限 → 关闭恢复 → 成员改维护 403 → 超长文案 400 → 备份状态管理员可读/成员 403）；fmt / clippy `-D warnings` 绿；`node --check console.js` 通过；边界门禁绿。
+- 提交：hivepost（main）。
+- 下一步：`users.manage` 写桥（宿主确认 + 审计）；维护模式接入登录页提示；备份一键导出/下载（复用 ops 备份模块）；站点名接入登录/首页标题。
+
 ## 2026-12-29 · 1D-4 发行包 CI 工作流
 - 做了什么：`.github/workflows/ci.yml`（push main / PR：fmt 检查、clippy `-D warnings`、`cargo test --workspace` 接 PostgreSQL 17 service 注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`、`xtask verify-template`）；`.github/workflows/release.yml`（tag `v*` 或手动触发：Linux / Windows / macOS 三平台矩阵构建 + `xtask package-server`，上传 zip + `.sha256`；tag 时 `gh release create` 发布 GitHub Release）。
 - 验证：两份 YAML 解析校验通过；Release 打包步骤本地实跑 `cargo run --release -p xtask -- package-server --profile release --skip-build` 复现同一 SHA-256（`943338ef…b0cb1`，确定性打包）；Actions 首轮真跑需推到远端后用 tag / 手动触发确认。

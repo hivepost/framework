@@ -1,0 +1,435 @@
+//! 控制台设置区扩项集成测试（1D-2c）：维护模式、备份状态、账号安全（TOTP 状态）。
+//!
+//! 需要真实 PostgreSQL（未配置测试环境时显式跳过）。流程：安装站点 → 管理员登录并绑定 TOTP →
+//! 开启维护模式 → 普通成员访问页面/接口被 503 拦截且提示文案做 HTML 转义、管理员不受影响 →
+//! 关闭维护模式恢复访问 → 非管理员不能切换维护模式 → 备份调度状态（管理员可读、普通成员 403）。
+
+mod support;
+
+use serde_json::{json, Value};
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
+use support::pg::TestDatabase;
+use tempfile::tempdir;
+
+const ADMIN_USERNAME: &str = "owner";
+const ADMIN_PASSWORD: &str = "Maple-Vault-Pass-Auth-2026";
+const ADMIN_EMAIL: &str = "owner@example.com";
+const MEMBER_USERNAME: &str = "member";
+const MEMBER_PASSWORD: &str = "Cedar-Vault-Pass-Auth-2026";
+
+struct ServerGuard {
+    child: Child,
+}
+
+impl Drop for ServerGuard {
+    fn drop(&mut self) {
+        let _ = self.child.kill();
+        let _ = self.child.wait();
+    }
+}
+
+fn free_port() -> u16 {
+    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = probe.local_addr().unwrap().port();
+    drop(probe);
+    port
+}
+
+fn wait_tcp(port: u16, timeout: Duration, label: &str) {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if TcpStream::connect(("127.0.0.1", port)).is_ok() {
+            return;
+        }
+        assert!(Instant::now() < deadline, "{label} 未在 {timeout:?} 内启动");
+        std::thread::sleep(Duration::from_millis(40));
+    }
+}
+
+fn spawn_site(site: &Path) -> (ServerGuard, u16) {
+    let port = free_port();
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hivepost-server"));
+    command
+        .arg("--site-dir")
+        .arg(site)
+        .arg("--host")
+        .arg("127.0.0.1")
+        .arg("--port")
+        .arg(port.to_string())
+        .env_remove("HIVEPOST_DATABASE_URL")
+        .env_remove("HIVEPOST_LOG_LEVEL")
+        .env_remove("HIVEPOST_SITE_ROOT")
+        .env_remove("HIVEPOST_SETUP_TOKEN")
+        .env_remove("HIVEPOST_ADMIN_PATH")
+        .stdout(Stdio::null())
+        .stderr(Stdio::null());
+    let child = command.spawn().expect("spawn hivepost-server --site-dir");
+    let guard = ServerGuard { child };
+    wait_tcp(port, Duration::from_secs(20), "hivepost-server --site-dir");
+    (guard, port)
+}
+
+fn http(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
+    let payload = body.unwrap_or("");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if body.is_some() {
+        request.push_str("Content-Type: application/json\r\n");
+    }
+    for (key, value) in headers {
+        request.push_str(&format!("{key}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    request.push_str(payload);
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8_lossy(&response).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
+fn json_body(body: &str) -> Value {
+    serde_json::from_str(body).unwrap_or_else(|e| panic!("响应不是 JSON（{e}）：{body}"))
+}
+
+fn cookie_from_head(head: &str) -> String {
+    head.split('\n')
+        .find(|line| line.to_ascii_lowercase().starts_with("set-cookie:"))
+        .and_then(|line| line.split_once(':'))
+        .map(|(_, value)| value.trim().split(';').next().unwrap_or("").to_string())
+        .expect("响应应带会话 Cookie")
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_maintenance_backup_status_and_totp_state() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!(
+                "跳过 console_maintenance_backup_status_and_totp_state：未配置 PostgreSQL 测试环境"
+            );
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+
+    // 1) 安装站点。
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "设置测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+
+    // 2) 管理员登录并绑定 TOTP（安装后 API 要求）。
+    let login_body = json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&login_body), &[]);
+    assert_eq!(status, 200, "{body}");
+    let csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let cookie = cookie_from_head(&head);
+    support::auth::enroll_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD, &cookie, &csrf);
+    let (status, token, login) =
+        support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);
+    assert_eq!(status, 200, "TOTP 登录失败：{login}");
+    let admin_cookie = format!("hivepost_session={token}");
+    let admin_csrf = login["csrfToken"].as_str().unwrap().to_string();
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+
+    // 3) 设置初始状态：维护模式关闭、默认文案字段齐全；账号视图含 TOTP 状态。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/settings",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let settings = json_body(&body);
+    assert_eq!(settings["maintenance"]["enabled"], false);
+    assert_eq!(settings["maintenance"]["message"], "");
+    assert_eq!(settings["maintenance"]["maxLength"], 200);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["account"]["totpEnabled"], true);
+
+    // 4) 开启维护模式（提示文案含 HTML 特殊字符，用于验证转义）。
+    let message = "系统升级中 <b>&\"注意\"</b>";
+    let enable_body = json!({ "enabled": true, "message": message }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&enable_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["maintenance"]["enabled"], true);
+    assert_eq!(json_body(&body)["maintenance"]["message"], message);
+    // 缺 CSRF 被拒。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&enable_body),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+
+    // 5) 实例管理员不受维护模式影响（页面与接口照常）。
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200);
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/app",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200);
+
+    // 6) 创建普通成员并登录。
+    let create_member = json!({
+        "username": MEMBER_USERNAME,
+        "password": MEMBER_PASSWORD,
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_member),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建成员失败：{body}");
+    let member_login =
+        json!({ "username": MEMBER_USERNAME, "password": MEMBER_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&member_login), &[]);
+    assert_eq!(status, 200, "成员登录失败：{body}");
+    let member_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let member_cookie = cookie_from_head(&head);
+
+    // 7) 维护模式下普通成员：接口 503 JSON（site.maintenance）、页面 503 提示页（严格 CSP、转义）。
+    let (status, head, body) = http(
+        port,
+        "GET",
+        "/api/state",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(json_body(&body)["code"], "site.maintenance");
+    assert!(
+        head.to_ascii_lowercase().contains("retry-after: 120"),
+        "{head}"
+    );
+    let (status, head, body) = http(
+        port,
+        "GET",
+        "/app",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("站点维护中"), "{body}");
+    assert!(
+        body.contains("系统升级中 &lt;b&gt;&amp;&quot;注意&quot;&lt;/b&gt;"),
+        "维护文案必须 HTML 转义：{body}"
+    );
+    assert!(
+        !body.contains("<b>"),
+        "页面不得出现未转义的用户输入：{body}"
+    );
+    assert!(!body.to_ascii_lowercase().contains("<script"), "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-security-policy"),
+        "{head}"
+    );
+    let low_head = head.to_ascii_lowercase();
+    assert!(
+        low_head.contains("default-src 'none'")
+            && !low_head.contains("script-src")
+            && low_head.contains("frame-ancestors 'none'"),
+        "{head}"
+    );
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/console",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 503, "维护模式同样拦截非管理员的控制台页面");
+    // 认证自助接口不被维护模式拦截。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/auth/me",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["authenticated"], true);
+    // 未登录访问页面仍先跳登录页（不是 503）。
+    let (status, head, _) = http(port, "GET", "/app", None, &[]);
+    assert_eq!(status, 302, "{head}");
+    assert!(
+        head.to_ascii_lowercase().contains("location: /login"),
+        "{head}"
+    );
+
+    // 8) 管理员关闭维护模式：普通成员恢复访问，且成员不能自行切换维护模式。
+    let disable_body = json!({ "enabled": false, "message": "" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&disable_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["maintenance"]["enabled"], false);
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/api/state",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_ne!(status, 503, "关闭维护模式后成员不应再被拦截");
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/app",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 200);
+    let member_headers = [
+        ("Cookie", member_cookie.as_str()),
+        ("X-Hivepost-CSRF", member_csrf.as_str()),
+    ];
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&enable_body),
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+
+    // 9) 维护文案超长/含控制字符被拒，且不改变已保存状态。
+    let too_long = json!({ "enabled": true, "message": "x".repeat(201) }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&too_long),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.settings");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/settings",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["maintenance"]["enabled"], false);
+
+    // 10) 备份状态卡片数据源：管理员可读（未配置 → 写入状态文件 → 已配置），普通成员 403。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/platform/admin/ops/backup-status",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["configured"], false);
+    let ops_dir = site.join("data").join("ops");
+    fs::create_dir_all(&ops_dir).unwrap();
+    let status_file = json!({
+        "format": "hivepost-backup-status",
+        "schema": 1,
+        "lastAttemptAtMs": 1_798_480_000_000i64,
+        "lastAttemptOk": true,
+        "lastSuccessAtMs": 1_798_480_000_000i64,
+        "backupId": "bk-20261229-034000",
+        "verified": true,
+        "durationMs": 1840,
+    });
+    fs::write(ops_dir.join("backup-status.json"), status_file.to_string()).unwrap();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/platform/admin/ops/backup-status",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let summary = json_body(&body);
+    assert_eq!(summary["configured"], true);
+    assert_eq!(summary["lastAttemptOk"], true);
+    assert_eq!(summary["backupId"], "bk-20261229-034000");
+    assert_eq!(summary["verified"], true);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/platform/admin/ops/backup-status",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.forbidden");
+}

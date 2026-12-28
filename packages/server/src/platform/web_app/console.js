@@ -51,6 +51,8 @@
     facts: null,
     settings: null,
     settingsCat: 'site',
+    backup: null,
+    backupError: '',
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -174,6 +176,7 @@
   async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
   async function loadFacts() { state.facts = await api('GET', '/api/facts?pageSize=50'); }
   async function loadSettings() { state.settings = await api('GET', '/api/console/settings'); }
+  async function loadBackup() { state.backup = await api('GET', '/api/platform/admin/ops/backup-status'); }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
 
   async function ensureRouteData(route) {
@@ -183,7 +186,14 @@
       else if (route === 'appearance') { await loadThemes(); }
       else if (route === 'extensions') { await Promise.all([loadKernel(), loadApps()]); }
       else if (route === 'content') { await loadFacts(); }
-      else if (route === 'settings') { await loadSettings(); }
+      else if (route === 'settings') {
+        await Promise.all([loadSettings(), state.overview ? null : loadOverview()]);
+        var settingsAccount = state.overview && state.overview.account;
+        if (settingsAccount && settingsAccount.instanceAdmin) {
+          try { await loadBackup(); state.backupError = ''; }
+          catch (backupErr) { state.backupError = backupErr && backupErr.message ? backupErr.message : String(backupErr); }
+        }
+      }
       else if (route === 'section') { await loadSections(); }
     } catch (err) {
       state.routeError = err && err.message ? err.message : String(err);
@@ -827,9 +837,9 @@
 
   function viewSettings() {
     var wrap = h('div', null, pageHead('系统', '设置', '站点资料、账号与运行环境。'));
-    var labels = { site: '站点与品牌', account: '账号与安全', about: '关于' };
+    var labels = { site: '站点与品牌', maintenance: '维护模式', backup: '备份', account: '账号与安全', about: '关于' };
     var cats = h('div', { class: 'settings-cats' });
-    ['site', 'account', 'about'].forEach(function (id) {
+    ['site', 'maintenance', 'backup', 'account', 'about'].forEach(function (id) {
       cats.appendChild(h('button', {
         class: 'cat-btn' + (state.settingsCat === id ? ' is-active' : ''),
         type: 'button',
@@ -839,6 +849,8 @@
     });
     var panel = h('div', { class: 'settings-main' });
     if (state.settingsCat === 'site') panel.appendChild(sectionSite());
+    else if (state.settingsCat === 'maintenance') panel.appendChild(sectionMaintenance());
+    else if (state.settingsCat === 'backup') panel.appendChild(sectionBackup());
     else if (state.settingsCat === 'account') panel.appendChild(sectionAccount());
     else panel.appendChild(sectionAbout());
     wrap.appendChild(h('div', { class: 'settings-layout' }, cats, panel));
@@ -883,6 +895,112 @@
     }
   }
 
+  function sectionMaintenance() {
+    var s = state.settings;
+    if (!s) return loadingCard('正在读取站点设置…');
+    var m = s.maintenance || {};
+    var o = state.overview || {};
+    var canEdit = !!(o.account && o.account.instanceAdmin);
+    var enabledInput = h('input', { type: 'checkbox', id: 'maintenance-enabled' });
+    enabledInput.checked = !!m.enabled;
+    if (!canEdit) enabledInput.disabled = true;
+    var msgInput = h('input', {
+      class: 'input', id: 'maintenance-message', type: 'text',
+      maxlength: m.maxLength || 200, placeholder: m.defaultMessage || ''
+    });
+    msgInput.value = m.message || '';
+    if (!canEdit) msgInput.disabled = true;
+    var note = h('span', { class: 'saved-note', text: '当前设置已保存' });
+    function markDirty() { note.textContent = '有未保存的更改'; note.className = 'saved-note is-dirty'; }
+    enabledInput.addEventListener('change', markDirty);
+    msgInput.addEventListener('input', markDirty);
+    var badge = h('span', { class: 'badge ' + (m.enabled ? 'warn' : 'muted'), text: m.enabled ? '已开启' : '已关闭' });
+    var form = h('form', { class: 'card', onsubmit: function (event) { event.preventDefault(); saveMaintenance(enabledInput.checked, msgInput.value); } });
+    form.appendChild(h('h2', { class: 'card-title', text: '维护模式' }));
+    form.appendChild(h('p', { class: 'card-desc', text: '开启后，非实例管理员访问站点页面会看到维护提示，调用接口返回 503；实例管理员不受影响，可随时进入控制台关闭。' }));
+    form.appendChild(h('dl', { class: 'rows' },
+      h('div', { class: 'row' }, h('dt', { text: '当前状态' }), h('dd', null, badge))
+    ));
+    if (!canEdit) {
+      form.appendChild(h('p', { class: 'help', text: '仅实例管理员可修改维护模式，当前账号只读。' }));
+    }
+    form.appendChild(h('div', { class: 'field' },
+      h('label', { class: 'check', for: 'maintenance-enabled' }, enabledInput, h('span', { text: '开启维护模式' })),
+      h('span', { class: 'help', text: '开启期间正常用户无法使用工作区；建议先公告维护时间。' })
+    ));
+    form.appendChild(h('div', { class: 'field' },
+      h('label', { for: 'maintenance-message', text: '维护提示文案' }),
+      msgInput,
+      h('span', { class: 'help', text: '最多 ' + (m.maxLength || 200) + ' 个字符；留空使用默认文案（' + (m.defaultMessage || '') + '）。' })
+    ));
+    var foot = h('div', { class: 'card-foot' }, note, h('span', { class: 'spacer' }));
+    if (canEdit) foot.appendChild(h('button', { class: 'btn primary', type: 'submit', text: '保存设置' }));
+    form.appendChild(foot);
+    return form;
+  }
+
+  async function saveMaintenance(enabled, message) {
+    try {
+      state.settings = await api('POST', '/api/console/maintenance', { enabled: !!enabled, message: message || '' });
+      toast(state.settings.maintenance && state.settings.maintenance.enabled ? '维护模式已开启' : '维护设置已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function formatTimestamp(ms) {
+    if (typeof ms !== 'number' || ms <= 0) return '—';
+    try { return new Date(ms).toLocaleString(); } catch (_) { return String(ms); }
+  }
+
+  function sectionBackup() {
+    var o = state.overview || {};
+    var links = o.links || {};
+    var canView = !!(o.account && o.account.instanceAdmin);
+    var card = h('section', { class: 'card' });
+    card.appendChild(h('h2', { class: 'card-title', text: '备份状态' }));
+    card.appendChild(h('p', { class: 'card-desc', text: '定时备份调度摘要（只读）：由运维脚本写入 data/ops/backup-status.json，不显示口令、连接串或密钥。' }));
+    if (!canView) {
+      card.appendChild(h('p', { class: 'card-desc', text: '仅实例管理员可查看备份状态。' }));
+      return card;
+    }
+    if (state.backupError) {
+      card.appendChild(h('p', { class: 'card-desc', text: '读取备份状态失败：' + state.backupError }));
+      return card;
+    }
+    var b = state.backup;
+    if (!b) {
+      card.appendChild(h('p', { class: 'card-desc', text: '正在读取备份状态…' }));
+      return card;
+    }
+    if (!b.configured) {
+      card.appendChild(h('dl', { class: 'rows' },
+        h('div', { class: 'row' }, h('dt', { text: '调度状态' }), h('dd', null, h('span', { class: 'badge muted', text: '未配置' })))
+      ));
+      card.appendChild(h('p', { class: 'card-desc', text: '尚未发现有效的调度状态文件。可用运维程序（hivepost-server-ops）或备份脚本执行备份，并把摘要写入 data/ops/backup-status.json 后在此查看最近一次结果。' }));
+      return card;
+    }
+    var ok = b.lastAttemptOk === true;
+    var attemptBadge = h('span', { class: 'badge ' + (ok ? 'ok' : 'warn'), text: ok ? '成功' : '失败' });
+    var rows = [
+      h('div', { class: 'row' }, h('dt', { text: '最近尝试' }), h('dd', null, h('span', { text: formatTimestamp(b.lastAttemptAtMs) }), ' ', attemptBadge)),
+      kvRow('最近成功', formatTimestamp(b.lastSuccessAtMs)),
+      kvRow('最近失败', b.lastFailureAtMs ? formatTimestamp(b.lastFailureAtMs) + (b.lastFailureCode ? '（' + b.lastFailureCode + '）' : '') : '—'),
+      kvRow('备份 ID', b.backupId || '—'),
+      kvRow('校验', b.verified === true ? '已通过' : (b.verified === false ? '未通过' : '—')),
+      kvRow('耗时', typeof b.durationMs === 'number' ? b.durationMs + ' ms' : '—')
+    ];
+    card.appendChild(h('dl', { class: 'rows' }, rows));
+    if (links.instanceAdmin) {
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'spacer' }),
+        h('a', { class: 'btn btn-sm', href: links.instanceAdmin }, '进入实例管理')
+      ));
+    }
+    return card;
+  }
+
   function sectionAccount() {
     var o = state.overview || {};
     var account = o.account || {};
@@ -892,7 +1010,8 @@
       kvRow('用户名', account.username || root.getAttribute('data-user') || '—'),
       kvRow('显示名称', account.displayName || '—'),
       kvRow('工作区', ws.name || '—', roleLabel(ws.role)),
-      kvRow('实例管理员', account.instanceAdmin ? '是' : '否')
+      kvRow('实例管理员', account.instanceAdmin ? '是' : '否'),
+      kvRow('两步验证（TOTP）', account.totpEnabled ? '已开启' : '未开启')
     );
     var buttons = [];
     if (account.instanceAdmin && links.instanceAdmin) {

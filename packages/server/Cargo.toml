@@ -128,3 +128,8 @@ required-features = ["platform"]
 name = "site_upgrade"
 path = "tests/site_upgrade.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "console_settings"
+path = "tests/console_settings.rs"
+required-features = ["platform"]

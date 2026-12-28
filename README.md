@@ -62,7 +62,7 @@ themes). Interfaces, layout, and module boundaries may still change.
 - `packages/workspace-core` — workspace encryption/device/object primitives.
 - `packages/workspace-wasm` — WASM build of workspace primitives for browser clients.
 - `packages/host` — generic host/shell: site layout & config, app manifest catalog, theme assembly, HTTP host API, generic product shell assets (`workbench/`).
-- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), site console (`/console`: overview, content, themes, plugins/apps, settings with command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
+- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), site console (`/console`: overview, content, themes, plugins/apps, settings incl. maintenance mode, backup status and 2FA status, command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
 - `xtask` — repository tooling: validates the site template and builds the deterministic server zip distribution (`cargo run -p xtask -- package-server`).
 
 ## Quick start (site directory, WordPress-style)
@@ -194,7 +194,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
 - `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
 
-登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置，`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。
+登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置；设置含站点资料、维护模式、备份状态、账号与安全（2FA 状态）；`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`（仅实例管理员可切换）。
 
 ### 状态
 

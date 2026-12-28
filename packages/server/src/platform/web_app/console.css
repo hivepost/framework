@@ -195,7 +195,8 @@ button.btn:disabled { opacity: 0.55; cursor: default; }
   background: var(--bg-elev); color: var(--ink);
 }
 .input:focus, .select:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
-.check { display: flex; align-items: center; gap: 8px; }
+.check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
+.check input:disabled { cursor: default; }
 .check input { width: 15px; height: 15px; accent-color: var(--accent); }
 .card-foot {
   display: flex; align-items: center; gap: 10px; margin-top: 16px; padding-top: 12px;
