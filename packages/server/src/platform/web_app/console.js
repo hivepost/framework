@@ -1213,6 +1213,72 @@
 
   /* -------------------- 视图：扩展 -------------------- */
 
+  function pluginSourceLabel(plugin) {
+    var labels = { official: '官方内置', market: '市场', sideload: '侧载', created: '自建' };
+    var sourceType = plugin.sourceType || 'sideload';
+    return labels[sourceType] || sourceType;
+  }
+
+  function pluginPermissionsBox(plugin) {
+    var manifest = plugin.manifest || {};
+    var permissions = manifest.permissions || [];
+    var granted = plugin.grantedPermissions || [];
+    var denied = plugin.deniedPermissions || [];
+    var tiers = plugin.permissionTiers || {};
+    var grantedCount = permissions.filter(function (perm) { return granted.indexOf(perm.id) !== -1; }).length;
+    var box = h('details', { class: 'perm-box' });
+    box.appendChild(h('summary', { text: '权限与授权（已授予 ' + grantedCount + ' / 共 ' + permissions.length + ' 项）' }));
+    if (!permissions.length) {
+      box.appendChild(h('p', { class: 'help', text: '此插件清单未声明任何权限。' }));
+      return box;
+    }
+    var list = h('div', { class: 'perm-list' });
+    permissions.forEach(function (perm) {
+      var isGranted = granted.indexOf(perm.id) !== -1;
+      var isDenied = denied.indexOf(perm.id) !== -1;
+      var badge = isGranted
+        ? h('span', { class: 'badge ok', text: tiers[perm.id] === 'once' ? '已授予（仅一次）' : '已授予' })
+        : (isDenied ? h('span', { class: 'badge warn', text: '已拒绝' }) : h('span', { class: 'badge muted', text: '未授予' }));
+      var actions = h('div', { class: 'perm-actions' });
+      if (!isGranted) {
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm', type: 'button',
+          title: '按插件推荐档位授予权限（敏感权限通常为仅一次）',
+          text: '授予',
+          onclick: function () { pluginPermissionAction(plugin, perm.id, 'grant'); }
+        }));
+      }
+      if (!isDenied) {
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm ghost', type: 'button',
+          title: '拒绝该权限；依赖它的功能将不可用，但插件仍可降级运行',
+          text: '拒绝',
+          onclick: function () { pluginPermissionAction(plugin, perm.id, 'deny'); }
+        }));
+      }
+      if (isGranted) {
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm ghost', type: 'button',
+          title: '撤销已授予的权限（依赖该权限的功能随之不可用）',
+          text: '撤销',
+          onclick: function () { pluginPermissionAction(plugin, perm.id, 'revoke'); }
+        }));
+      }
+      list.appendChild(h('div', { class: 'perm-row' },
+        h('div', { class: 'perm-main' },
+          h('div', { class: 'item-title-row' },
+            h('code', { class: 'mono', text: perm.id }),
+            badge
+          ),
+          perm.why ? h('div', { class: 'help', text: perm.why }) : null
+        ),
+        actions
+      ));
+    });
+    box.appendChild(list);
+    return box;
+  }
+
   function pluginRow(plugin, installed) {
     var manifest = plugin.manifest || {};
     var id = manifest.id || plugin.sourceId || '';
@@ -1220,29 +1286,95 @@
     var badge = installed
       ? (enabled ? h('span', { class: 'badge ok', text: '已启用' }) : h('span', { class: 'badge muted', text: '已停用' }))
       : null;
-    var action = null;
+    var sourceBadge = installed
+      ? h('span', { class: 'badge muted', text: pluginSourceLabel(plugin) })
+      : null;
+    var signatureBadge = installed
+      ? h('span', {
+          class: 'badge ' + (plugin.signatureStatus === 'verified' ? 'ok' : 'warn'),
+          text: plugin.signatureStatus === 'verified' ? '已验签' : '未验签'
+        })
+      : null;
+    var actions = h('div', { class: 'item-actions' });
     if (!installed) {
-      action = manifest
-        ? h('button', { class: 'btn btn-sm', type: 'button', text: '安装', onclick: function () { installPlugin(plugin.sourceId); } })
-        : null;
-    } else if (enabled) {
-      action = h('button', { class: 'btn btn-sm ghost', type: 'button', text: '停用', onclick: function () { pluginAction(id, 'disable'); } });
+      if (manifest) {
+        actions.appendChild(h('button', { class: 'btn btn-sm', type: 'button', text: '安装', onclick: function () { installPlugin(plugin.sourceId); } }));
+      }
     } else {
-      action = h('button', { class: 'btn btn-sm', type: 'button', text: '启用', onclick: function () { pluginAction(id, 'enable'); } });
+      if (enabled) {
+        actions.appendChild(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '停用', onclick: function () { pluginAction(id, 'disable'); } }));
+      } else {
+        actions.appendChild(h('button', { class: 'btn btn-sm', type: 'button', text: '启用', onclick: function () { pluginAction(id, 'enable'); } }));
+      }
+      actions.appendChild(h('button', { class: 'btn btn-sm danger', type: 'button', text: '卸载', onclick: function () { uninstallPlugin(plugin); } }));
     }
-    return h('div', { class: 'item' },
-      h('div', { class: 'item-icon', text: (manifest.name || id || '?').charAt(0) }),
-      h('div', { class: 'item-body' },
-        h('div', { class: 'item-title-row' },
-          h('h3', { class: 'item-title', text: manifest.name || id || '（清单不可用）' }),
-          h('span', { class: 'item-meta', text: (id || '') + (manifest.version ? ' · v' + manifest.version : '') }),
-          badge
-        ),
-        manifest.description ? h('p', { class: 'item-desc', text: manifest.description }) : null,
-        plugin.error ? h('p', { class: 'item-desc', text: '清单读取失败：' + plugin.error }) : null
+    var body = h('div', { class: 'item-body' },
+      h('div', { class: 'item-title-row' },
+        h('h3', { class: 'item-title', text: manifest.name || id || '（清单不可用）' }),
+        h('span', { class: 'item-meta', text: (id || '') + (manifest.version ? ' · v' + manifest.version : '') }),
+        badge, sourceBadge, signatureBadge,
+        installed && plugin.degraded ? h('span', { class: 'badge warn', text: '功能受限' }) : null
       ),
-      h('div', { class: 'item-actions' }, action)
+      manifest.description ? h('p', { class: 'item-desc', text: manifest.description }) : null,
+      installed
+        ? h('div', { class: 'item-meta source-line' }, [
+            '来源：' + pluginSourceLabel(plugin),
+            plugin.publisher ? '发布者：' + plugin.publisher : null,
+            plugin.conclusion ? '判定：' + plugin.conclusion : null,
+            plugin.artifactSha256 ? 'SHA-256：' + String(plugin.artifactSha256).slice(0, 12) + '…' : null
+          ].filter(Boolean).join(' · '))
+        : null,
+      installed && plugin.autoUpdate !== undefined
+        ? h('div', { class: 'item-meta', text: '自动更新：' + (plugin.autoUpdate ? '允许' : '关闭') })
+        : null,
+      installed && plugin.delisted
+        ? h('div', { class: 'notice warn', text: '平台已下架：' + (plugin.delisted.reason || '—') })
+        : null,
+      (installed && (plugin.advisories || []).length)
+        ? h('div', { class: 'notice warn', text: '安全公告：' + (plugin.advisories || []).map(function (item) { return (item.title || item.id) + '（' + (item.severity || 'info') + '）'; }).join('；') })
+        : null,
+      plugin.error ? h('p', { class: 'item-desc', text: '清单读取失败：' + plugin.error }) : null,
+      installed ? pluginPermissionsBox(plugin) : null
     );
+    return h('div', { class: 'item' }, h('div', { class: 'item-icon', text: (manifest.name || id || '?').charAt(0) }), body, actions);
+  }
+
+  async function pluginPermissionAction(plugin, permission, verb) {
+    var manifest = plugin.manifest || {};
+    var id = manifest.id || '';
+    if (!id || !permission) return;
+    var labels = { grant: '授予', deny: '拒绝', revoke: '撤销' };
+    try {
+      await api('POST', '/api/platform/admin/plugins/' + encodeURIComponent(id) + '/permissions/' + encodeURIComponent(permission) + '/' + verb, {});
+      await reloadAfterPluginChange();
+      toast('已' + (labels[verb] || verb) + '权限 ' + permission, 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function uninstallPlugin(plugin) {
+    var manifest = plugin.manifest || {};
+    var id = manifest.id || '';
+    if (!id) return;
+    var confirmed = await showConfirmDialog({
+      title: '卸载插件',
+      desc: '将卸载「' + (manifest.name || id) + '」并撤销它在所有工作区的启用与授权；插件数据会保留，重装后需要重新启用与授权。',
+      rows: [['插件', id], ['版本', manifest.version || '—'], ['来源', pluginSourceLabel(plugin)]],
+      confirmText: '卸载',
+      danger: true,
+      warning: '卸载后该插件的控制台面板、应用与引擎入口立即不可用。'
+    });
+    if (!confirmed) return;
+    try {
+      await api('POST', '/api/platform/admin/plugins/' + encodeURIComponent(id) + '/uninstall', {});
+      await reloadAfterPluginChange();
+      toast('插件已卸载', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
   }
 
   async function retryAgentWorkbench() {
@@ -1353,7 +1485,7 @@
 
   async function pluginAction(id, verb) {
     try {
-      await api('POST', '/api/plugins/' + encodeURIComponent(id) + '/' + verb, {});
+      await api('POST', '/api/platform/admin/plugins/' + encodeURIComponent(id) + '/' + verb, {});
       await reloadAfterPluginChange();
       toast(verb === 'enable' ? '插件已启用' : '插件已停用', 'success');
       render();
@@ -1364,7 +1496,7 @@
 
   async function installPlugin(sourceId) {
     try {
-      await api('POST', '/api/plugins/install', { sourceId: sourceId });
+      await api('POST', '/api/platform/admin/plugins/install', { sourceId: sourceId });
       await reloadAfterPluginChange();
       toast('插件已安装', 'success');
       render();

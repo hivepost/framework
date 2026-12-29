@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2x 扩展页来源/验签/权限/卸载 UI（走实例管理接口）
+- 做了什么：`console.js` 扩展页重做插件卡片：展示来源徽标（官方内置/市场/侧载/自建）、验签徽标（已验签/未验签）、判定与发布者、SHA-256 摘要、自动更新状态、下架记录/安全公告/功能受限提示；折叠式「权限与授权」面板列出清单声明的每项权限（id、说明、已授予/已授予（仅一次）/已拒绝/未授予）与授予/拒绝/撤销按钮；已安装插件新增带确认对话框的卸载（说明撤销所有工作区启用/授权并保留数据）；安装/启停/权限/卸载与 Agent 工作台重试统一走 `/api/platform/admin/plugins/*`（仅实例管理员 + 实例级审计）；`console.css` 增权限面板样式；README 中英同步。
+- 验证：`node --check console.js`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`xtask verify-template`、模块边界门禁、`git diff --check` 通过；底层权限/卸载/审计行为沿用既有 `platform_s3_web_governance` 集成测试。
+- 提交：hivepost（main）。
+- 下一步：界面中英（控制台/登录/工作区基础词条切换）或扩展包侧载预检/来源展示补全。
+
 ## 2026-12-30 · 1D-2w 通用任务调度 + 宿主事件总线
 - 做了什么：新增 `platform/events.rs`（宿主事件总线：事件追加到 `data/ops/events.jsonl`（Unix 0600、256KB 自动压缩为最近 200 条）、非法事件名/非对象载荷安全收敛；内置订阅者把 `backup.scheduled.failed` 分发给失败通知服务，不阻断调用方）；新增 `platform/tasks.rs`（内置任务注册表 `backup.scheduled` / `notifications.compact`、统一运行记录 `data/ops/task-runs.json`（0600，原子写入）、到期判断（备份兼容既有 `backup-status.json` 记录）、统一运行报告、每次运行发布 `task.succeeded` / `task.failed`、`tasks_view` 控制台视图与统一外部定时器命令）；`backup_schedule.rs` 改为经事件总线发布 `backup.scheduled.succeeded` / `backup.scheduled.failed`（不再直接调通知）；`notify.rs` 增 `compact_notifications`；`ops.rs` 新增 `task-run --site-dir/--data-dir [--password-file] [--task <id>] [--due-only]`（输出 JSON 报告，实际执行失败时非零退出，跳过不算失败）；`console.rs` 新增 `GET /api/console/tasks`（仅实例管理员）；`console.js` 侧栏「系统 → 任务」页：统一命令复制、内置任务列表（启用/到期徽标、间隔/保留/下次预计、最近运行）、最近事件列表；README 中英同步。
 - 验证：tasks/events 单测 5 项（到期与间隔、兼容备份状态记录、通知整理任务落运行记录与事件且 24h 内不重复、缺口令错误、控制台视图；事件持久化/非法输入/失败事件触发通知记录）；`site_backup_schedule` 集成测试扩展（控制台任务视图、`task-run --due-only` 执行到期通知整理并跳过未到期备份、显式执行备份任务并记录运行/事件且不发失败邮件、`--task --due-only` 跳过、缺口令非零退出 `task.password-required`、未知任务 `task.not-found`、不泄露口令）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
