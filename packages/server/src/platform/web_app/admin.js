@@ -4,8 +4,12 @@
   "use strict";
   var tbody = document.getElementById("accounts");
   var profileCurrent = document.getElementById("profile-current");
-  var profileSelect = document.getElementById("profile-select");
   var profileForm = document.getElementById("profile-form");
+  var profileSave = document.getElementById("profile-save");
+  var profileRadios = Array.prototype.slice.call(
+    document.querySelectorAll('input[name="installProfile"]')
+  );
+  var profileOptions = Array.prototype.slice.call(document.querySelectorAll(".profile-option"));
   var legacyNotice = document.getElementById("legacy-notice");
   var pluginsList = document.getElementById("plugins-list");
   var pluginsEmpty = document.getElementById("plugins-empty");
@@ -44,10 +48,29 @@
   }
 
   function profileLabel(profile) {
-    if (profile === "personal") return "个人（单工作区；邀请与切换隐藏）";
+    if (profile === "personal") return "个人（单工作区）";
     if (profile === "team") return "团队（多工作区/邀请）";
     if (profile === "blank") return "空白（无默认工作区）";
     return profile || "未知";
+  }
+
+  function selectedProfile() {
+    for (var i = 0; i < profileRadios.length; i += 1) {
+      if (profileRadios[i].checked) return profileRadios[i].value;
+    }
+    return "";
+  }
+
+  function syncProfileSelection() {
+    var current = profileSection ? profileSection.getAttribute("data-current-profile") || "" : "";
+    var chosen = selectedProfile();
+    profileOptions.forEach(function (option) {
+      var value = option.getAttribute("data-profile") || "";
+      option.classList.toggle("is-current", value === current);
+      var badge = option.querySelector("[data-profile-badge]");
+      if (badge) badge.hidden = value !== current;
+    });
+    if (profileSave) profileSave.disabled = !chosen || chosen === current;
   }
 
   async function api(method, path, body) {
@@ -90,15 +113,18 @@
     setBusy(profileSection, true);
     try {
       var data = await api("GET", "/api/platform/admin/instance/profile");
-      profileSelect.value = data.installProfile || "team";
-      var modeText = data.workspaceMode === "single" ? "单工作区" : "多工作区";
+      var current = data.installProfile || "team";
+      profileRadios.forEach(function (radio) {
+        radio.checked = radio.value === current;
+      });
+      profileSection.setAttribute("data-current-profile", current);
       profileCurrent.textContent =
         "当前档位：" +
-        profileLabel(data.installProfile) +
-        " · workspaceMode=" +
-        modeText +
-        (data.defaultWorkspaceId ? " · 默认工作区 " + data.defaultWorkspaceId : " · 无默认工作区");
+        profileLabel(current) +
+        (data.defaultWorkspaceId ? " · 默认工作区：" + data.defaultWorkspaceId : " · 尚未创建默认工作区") +
+        "。下方可切换档位（不删除数据）。";
       legacyNotice.hidden = !data.legacySeedPresent;
+      syncProfileSelection();
       return data;
     } catch (error) {
       profileCurrent.textContent = "读取实例档位失败：" + error.message;
@@ -267,20 +293,30 @@
     }
   }
 
+  profileRadios.forEach(function (radio) {
+    radio.addEventListener("change", syncProfileSelection);
+  });
+
   profileForm.addEventListener("submit", async function (event) {
     event.preventDefault();
     clearError();
     showStatus("");
-    var target = profileSelect.value;
+    var target = selectedProfile();
+    if (!target) {
+      showError("请先选择一个档位。");
+      return;
+    }
     profileForm.setAttribute("aria-busy", "true");
+    if (profileSave) profileSave.disabled = true;
     try {
       await fetchCsrf();
       await api("PUT", "/api/platform/admin/instance/profile", { installProfile: target });
-      showStatus("安装档位已保存：" + profileLabel(target) + "（不删除数据）。");
+      showStatus("已切换为「" + profileLabel(target) + "」档位（不会删除或迁移已有数据）。");
       var profile = await loadProfile();
       await loadPlugins(profile);
     } catch (error) {
       showError("切换档位失败：" + error.message);
+      syncProfileSelection();
     } finally {
       profileForm.setAttribute("aria-busy", "false");
     }

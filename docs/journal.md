@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2p 实例安装档位改为可视化预览卡片
+- 做了什么：`/admin`「安装档位」从下拉框 + `workspaceMode=…/默认工作区 id` 技术文本改为三张可视化选项卡（个人/团队/空白），每张带内联 SVG 界面示意（个人单工作区无邀请、团队多工作区+成员+邀请、空白无工作区+创建工作区）与适用说明/要点；当前档位显示「当前档位」徽标并默认选中，切到其他档位才启用「保存档位」；提示安装默认「个人」档，进入后台随时可切换且不删除迁移数据；admin.css 增卡片/自动适配/选中态/焦点态与示意图配色。
+- 验证：`node --check` admin.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过；浏览器实测 `/admin` 档位卡片与切换按钮状态正常。
+- 提交：hivepost（main）。
+- 下一步：继续界面走查（如安装首启档位卡片同步预览、备份/恢复页细节）；发版等口令。
+
 ## 2026-12-29 · 1D-2o 补充：ops TOTP 重置提示文案
 - 做了什么：`ops.rs` `admin-reset-totp` 输出的 `note` 从「下次登录需重新绑定 TOTP」改为「下次登录用口令即可，可在设置中重新绑定 TOTP」（与 1D-2o 可选策略一致）；README 登录页说明同步。
 - 验证：fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；node --check 通过；`git diff --check` 通过。

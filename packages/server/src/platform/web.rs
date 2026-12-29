@@ -1759,17 +1759,99 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 <p id="admin-status" class="status" role="status" aria-live="polite"></p>
 
 <section id="profile-section" aria-labelledby="profile-heading" aria-busy="true">
-  <h2 class="section-title" id="profile-heading">安装档位</h2>
+  <h2 class="section-title" id="profile-heading">安装档位（使用模式）</h2>
   <p id="profile-current" class="hint" role="status">正在读取实例档位…</p>
-  <p class="hint">个人档最多 1 个活动工作区且禁用邀请；团队档可创建多个工作区并邀请成员；空白档不创建默认工作区。切换档位不会删除或迁移数据。</p>
+  <p class="hint">安装时默认使用「个人」档位；进入后台后可按需切换。切换只改变可用功能与默认工作区策略，<strong>不会删除或迁移已有数据</strong>。</p>
   <p id="legacy-notice" class="notice" hidden>既有实例保留 <code>legacy_seed</code> 合成种子区（ws_default）；真实数据请使用普通工作区，或按需在「设置 → 保险柜（可选）」启用保险柜。</p>
   <form id="profile-form">
-    <label for="profile-select">切换安装档位</label>
-    <select id="profile-select" name="installProfile">
-      <option value="personal">个人（单工作区）</option>
-      <option value="team">团队（多工作区/邀请）</option>
-      <option value="blank">空白（无默认工作区）</option>
-    </select>
+    <div class="profile-grid" role="radiogroup" aria-label="安装档位">
+      <label class="profile-option" for="profile-personal" data-profile="personal">
+        <input class="profile-radio" type="radio" id="profile-personal" name="installProfile" value="personal">
+        <span class="profile-preview" aria-hidden="true">
+          <svg viewBox="0 0 240 132" role="img" aria-label="个人档界面示意">
+            <rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>
+            <rect class="w-side" x="8" y="8" width="58" height="116" rx="8"/>
+            <rect class="w-line w-strong" x="16" y="18" width="38" height="7" rx="3.5"/>
+            <rect class="w-line" x="16" y="34" width="30" height="6" rx="3"/>
+            <rect class="w-line w-faint" x="16" y="48" width="24" height="6" rx="3"/>
+            <rect class="w-panel" x="76" y="8" width="156" height="32" rx="8"/>
+            <rect class="w-line w-strong" x="88" y="20" width="66" height="8" rx="4"/>
+            <rect class="w-chip" x="182" y="18" width="38" height="12" rx="6"/>
+            <rect class="w-panel" x="76" y="48" width="156" height="32" rx="8"/>
+            <rect class="w-line" x="88" y="60" width="48" height="7" rx="3.5"/>
+            <rect class="w-panel" x="76" y="88" width="156" height="36" rx="8"/>
+            <rect class="w-line w-faint" x="88" y="100" width="96" height="6" rx="3"/>
+            <rect class="w-line w-faint" x="88" y="110" width="72" height="6" rx="3"/>
+          </svg>
+        </span>
+        <span class="profile-option-head">
+          <strong>个人</strong>
+          <span class="profile-badge" data-profile-badge="personal" hidden>当前档位</span>
+        </span>
+        <span class="profile-option-desc">适合一个人使用：默认一个工作区，界面更简洁，隐藏邀请与工作区切换。</span>
+        <span class="profile-option-points">最多 1 个活动普通工作区 · 可另开 1 个保险柜工作区 · 无邀请/切换</span>
+      </label>
+      <label class="profile-option" for="profile-team" data-profile="team">
+        <input class="profile-radio" type="radio" id="profile-team" name="installProfile" value="team">
+        <span class="profile-preview" aria-hidden="true">
+          <svg viewBox="0 0 240 132" role="img" aria-label="团队档界面示意">
+            <rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>
+            <rect class="w-side" x="8" y="8" width="66" height="116" rx="8"/>
+            <rect class="w-line w-strong" x="16" y="16" width="40" height="7" rx="3.5"/>
+            <rect class="w-panel" x="14" y="30" width="54" height="16" rx="5"/>
+            <rect class="w-line w-faint" x="20" y="35" width="34" height="5" rx="2.5"/>
+            <rect class="w-panel" x="14" y="50" width="54" height="16" rx="5"/>
+            <rect class="w-line w-faint" x="20" y="55" width="28" height="5" rx="2.5"/>
+            <rect class="w-panel" x="14" y="70" width="54" height="16" rx="5"/>
+            <rect class="w-line w-faint" x="20" y="75" width="38" height="5" rx="2.5"/>
+            <rect class="w-chip-soft" x="14" y="98" width="54" height="16" rx="5"/>
+            <rect class="w-chip" x="22" y="103" width="38" height="6" rx="3"/>
+            <rect class="w-panel" x="84" y="8" width="148" height="34" rx="8"/>
+            <rect class="w-line w-strong" x="96" y="20" width="60" height="8" rx="4"/>
+            <circle class="w-avatar" cx="196" cy="24" r="7"/>
+            <circle class="w-avatar" cx="184" cy="24" r="7"/>
+            <rect class="w-chip" x="204" y="19" width="22" height="10" rx="5"/>
+            <rect class="w-panel" x="84" y="50" width="70" height="34" rx="8"/>
+            <rect class="w-line w-faint" x="94" y="60" width="44" height="6" rx="3"/>
+            <rect class="w-line w-faint" x="94" y="70" width="30" height="6" rx="3"/>
+            <rect class="w-panel" x="162" y="50" width="70" height="34" rx="8"/>
+            <rect class="w-line w-faint" x="172" y="60" width="44" height="6" rx="3"/>
+            <rect class="w-line w-faint" x="172" y="70" width="30" height="6" rx="3"/>
+            <rect class="w-panel" x="84" y="90" width="148" height="34" rx="8"/>
+            <rect class="w-line w-faint" x="94" y="104" width="110" height="6" rx="3"/>
+          </svg>
+        </span>
+        <span class="profile-option-head">
+          <strong>团队</strong>
+          <span class="profile-badge" data-profile-badge="team" hidden>当前档位</span>
+        </span>
+        <span class="profile-option-desc">适合多人协作：可创建多个工作区、邀请成员并按角色协作。</span>
+        <span class="profile-option-points">多工作区 · 邀请成员与成员管理 · 创建默认团队工作区</span>
+      </label>
+      <label class="profile-option" for="profile-blank" data-profile="blank">
+        <input class="profile-radio" type="radio" id="profile-blank" name="installProfile" value="blank">
+        <span class="profile-preview" aria-hidden="true">
+          <svg viewBox="0 0 240 132" role="img" aria-label="空白档界面示意">
+            <rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>
+            <rect class="w-side" x="8" y="8" width="58" height="116" rx="8"/>
+            <rect class="w-line w-strong" x="16" y="18" width="38" height="7" rx="3.5"/>
+            <rect class="w-line w-faint" x="16" y="34" width="28" height="6" rx="3"/>
+            <rect class="w-dash" x="80" y="16" width="152" height="100" rx="10"/>
+            <circle class="w-plus" cx="156" cy="48" r="14"/>
+            <rect class="w-plus-mark" x="154" y="40" width="4" height="16" rx="2"/>
+            <rect class="w-plus-mark" x="148" y="46" width="16" height="4" rx="2"/>
+            <rect class="w-line w-strong" x="112" y="72" width="88" height="8" rx="4"/>
+            <rect class="w-chip" x="126" y="90" width="60" height="14" rx="7"/>
+          </svg>
+        </span>
+        <span class="profile-option-head">
+          <strong>空白</strong>
+          <span class="profile-badge" data-profile-badge="blank" hidden>当前档位</span>
+        </span>
+        <span class="profile-option-desc">适合想从零开始的人：不预建任何工作区，首次进入后自行创建。</span>
+        <span class="profile-option-points">无默认工作区 · 可自行创建工作区与邀请成员</span>
+      </label>
+    </div>
     <div class="actions"><button type="submit" id="profile-save">保存档位</button></div>
   </form>
 </section>
