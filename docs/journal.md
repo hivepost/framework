@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2g 品牌位统一检查（TOTP 发行方 + 站点日志）
+- 做了什么：审计全仓 `product().brand()` / 字面 `HivePost`，区分「产品品牌位」（保持 HivePost：安装向导页、环境变量模式进程日志、实例管理/关于品牌、`ext` 默认品牌、注释与 MCP 文案）与「站点身份位」（应显示站点名）：TOTP 认证器发行方改用 `console::effective_site_name`——`totp::otpauth_uri_with_issuer` 新增（issuer 为空回退 `HivePost`，标签/查询串 RFC 3986 百分号编码），`totp_setup` 增 `issuer` 参数，返回值 `issuer` 与 `otpauthUri` 带站点名，`/api/auth/totp/setup` 传入站点名；`site_host` 已安装站点启动日志改为「{站点名}」站点已启动、安装完成日志改为站点名（未安装日志与安装页保留产品品牌，尚无站点）。
+- 测试：totp 单测新增自定义 issuer（中文/空格编码）与空 issuer 回退；`console_settings.rs` 断言 `/api/auth/totp/setup` 返回 `issuer=设置测试站` 且 `otpauthUri` 以编码后的站点名 issuer 开头；`cargo test --workspace`（真实 PG）351 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；边界门禁绿。
+- 提交：hivepost（main）。
+- 下一步：备份恢复向导（上传 / 口令校验 / 恢复前确认与维护窗口提示）；发件/通知类文案（若后续加）。
+
 ## 2026-12-29 · 1D-2f users.manage 受控写桥（宿主确认 + 审计）
 - 做了什么：`POST /api/console/users/manage`（仅实例管理员 + CSRF；复用 `PlatformAuth`：`create` / `set-role` / `set-password` / `set-disabled` / `delete`；`create` 角色映射 `instance_admin`→实例管理员 + `workspace_admin`、`user`→普通用户 + `workspace_viewer`；返回面板期望的 `{users, roles, canManage:true, me}`；未知动作/缺参数 400 `console.users`；自我操作/末位管理员/口令策略与 `account.*` 审计沿用平台既有实现）；console.js：`users.read` 改为 `canManage:true`；新增 `users.manage` 桥（复核实例管理员 → 父页面确认对话框 `showConfirmDialog`：动作/目标账号/变更摘要/口令隐藏/危险警示，取消返回 `user.cancelled`，确认后 POST，错误带 `code` 回传）；`api()` 保留响应错误码；console.css 新增 modal 样式；其它未声明接口仍 `console.rpc.readonly`。
 - 验证：`console_settings.rs` 第 12 步（成员 403 / 缺 CSRF 403 / 未知动作与缺参 400 / 创建 `ops2` 可登录 / 改角色 `instance_admin` / 重置密码旧密 401 新密 200 / 禁用后不可登录 → 启用可登录 / 自我禁用与自我删除 400 `auth.self-action` / 删除后列表移除）。`cargo test --workspace`（真实 PG）351 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check console.js` 通过；边界门禁绿。

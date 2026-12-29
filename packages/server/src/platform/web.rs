@@ -1317,6 +1317,7 @@ async fn auth_totp_setup(
             )
         }
     };
+    let issuer = super::console::effective_site_name(&state.data_dir);
     match state
         .auth
         .totp_setup(
@@ -1325,6 +1326,7 @@ async fn auth_totp_setup(
             request.code.as_deref(),
             &peer.source,
             &request_ctx.request_id,
+            &issuer,
         )
         .await
     {

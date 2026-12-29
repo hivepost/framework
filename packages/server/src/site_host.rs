@@ -212,9 +212,9 @@ async fn run_installed(
             "警告：站点绑定在非回环地址 {host}：必须以 HTTPS 反向代理对外提供服务；会话 Cookie 已附带 Secure 属性（若直接以明文 HTTP 访问将无法保持登录）。"
         );
     }
+    let site_name = crate::platform::console::effective_site_name(&layout.data_dir());
     println!(
-        "{} 站点已启动（站点目录 {} · 配置 {} · 监听 {addr} · 登录入口 /login）",
-        product().brand(),
+        "「{site_name}」站点已启动（站点目录 {} · 配置 {} · 监听 {addr} · 登录入口 /login）",
         layout.root().display(),
         SITE_CONFIG_REL_PATH
     );
@@ -680,7 +680,7 @@ async fn install_run(
     *state.installed.write().await = Some(router);
     println!(
         "站点安装完成：{}（站点目录 {} · 管理员 {} · 登录入口 /login）",
-        product().brand(),
+        site_name,
         state.layout.root().display(),
         request.admin_username.trim()
     );

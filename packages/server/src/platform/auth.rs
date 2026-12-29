@@ -4,7 +4,8 @@ use super::metrics::Metrics;
 use super::password_policy::{validate_password_v1, PasswordSubject, PASSWORD_POLICY_VERSION};
 use super::totp::{
     generate_recovery_codes, generate_totp_secret, hash_recovery_codes, open_totp_secret,
-    otpauth_uri, seal_totp_secret, verify_totp_code, verify_totp_or_recovery, TotpVerification,
+    otpauth_uri_with_issuer, seal_totp_secret, verify_totp_code, verify_totp_or_recovery,
+    TotpVerification, TOTP_ISSUER,
 };
 use super::workspace_e2ee::{
     DEFAULT_QUOTA_MAX_BYTES, DEFAULT_QUOTA_MAX_MEMBERS, DEFAULT_QUOTA_MAX_OBJECTS,
@@ -1304,6 +1305,7 @@ impl PlatformAuth {
 
     /// 开始/重新绑定 TOTP（需当前口令；已启用时还需当前 TOTP 或恢复码）。
     /// 返回一次性 `secret`（base32）、`otpauthUri` 与 10 个恢复码；不写日志/审计。
+    /// `issuer` 为认证器条目的发行方（站点模式传站点名；为空回退 `HivePost`）。
     pub async fn totp_setup(
         &self,
         session: &PlatformSession,
@@ -1311,6 +1313,7 @@ impl PlatformAuth {
         code: Option<&str>,
         source: &str,
         request_id: &str,
+        issuer: &str,
     ) -> Result<Value, AuthError> {
         let bucket_key = throttle_bucket_key(&session.username, source);
         self.check_throttle(&bucket_key).await?;
@@ -1411,9 +1414,9 @@ impl PlatformAuth {
             .await?;
         Ok(json!({
             "secret": hivepost_server_base32(&secret),
-            "otpauthUri": otpauth_uri(&account.username, &secret),
+            "otpauthUri": otpauth_uri_with_issuer(issuer, &account.username, &secret),
             "recoveryCodes": recovery_codes,
-            "issuer": "HivePost",
+            "issuer": if issuer.trim().is_empty() { TOTP_ISSUER } else { issuer.trim() },
             "digits": 6,
             "periodSecs": 30,
             "algorithm": "SHA1",

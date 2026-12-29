@@ -268,11 +268,24 @@ fn percent_encode_component(raw: &str) -> String {
     out
 }
 
-/// 生成 `otpauth://` URI（issuer `HivePost`、SHA1/6 位/30 秒）。
+/// 生成 `otpauth://` URI（默认 issuer `HivePost`、SHA1/6 位/30 秒）。
 pub fn otpauth_uri(username: &str, secret: &[u8]) -> String {
+    otpauth_uri_with_issuer(TOTP_ISSUER, username, secret)
+}
+
+/// 生成带自定义 issuer 的 `otpauth://` URI（站点模式传入站点名，认证器条目显示站点身份）。
+/// issuer 为空时回退默认 `TOTP_ISSUER`；标签与查询串按 RFC 3986 百分号编码。
+pub fn otpauth_uri_with_issuer(issuer: &str, username: &str, secret: &[u8]) -> String {
+    let issuer = issuer.trim();
+    let issuer = if issuer.is_empty() {
+        TOTP_ISSUER
+    } else {
+        issuer
+    };
+    let encoded_issuer = percent_encode_component(issuer);
     format!(
         "otpauth://totp/{issuer}:{account}?secret={secret}&issuer={issuer}&algorithm=SHA1&digits={digits}&period={period}",
-        issuer = TOTP_ISSUER,
+        issuer = encoded_issuer,
         account = percent_encode_component(username),
         secret = base32_encode(secret),
         digits = TOTP_DIGITS,
@@ -471,6 +484,14 @@ mod tests {
             "otpauth://totp/HivePost:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=HivePost"
         ));
         assert!(uri.contains("algorithm=SHA1&digits=6&period=30"));
+        let custom = otpauth_uri_with_issuer("我的站点 A", "alice", secret);
+        assert!(
+            custom.starts_with(
+                "otpauth://totp/%E6%88%91%E7%9A%84%E7%AB%99%E7%82%B9%20A:alice?secret=GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ&issuer=%E6%88%91%E7%9A%84%E7%AB%99%E7%82%B9%20A"
+            ),
+            "{custom}"
+        );
+        assert_eq!(otpauth_uri_with_issuer("  ", "alice", secret), uri);
     }
 
     #[test]

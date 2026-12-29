@@ -166,6 +166,32 @@ async fn console_maintenance_backup_status_and_totp_state() {
     assert_eq!(status, 200, "{body}");
     let csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
     let cookie = cookie_from_head(&head);
+    // TOTP 认证器发行方使用站点名（站点身份进入 otpauth URI 与 issuer 字段，而非固定品牌名）。
+    let setup_body = json!({ "password": ADMIN_PASSWORD }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/totp/setup",
+        Some(&setup_body),
+        &[
+            ("Cookie", cookie.as_str()),
+            ("X-Hivepost-CSRF", csrf.as_str()),
+        ],
+    );
+    assert_eq!(status, 200, "TOTP setup 失败：{body}");
+    let totp_setup = json_body(&body);
+    assert_eq!(totp_setup["issuer"], "设置测试站");
+    let otpauth = totp_setup["otpauthUri"].as_str().unwrap_or("");
+    assert!(
+        otpauth.starts_with(
+            "otpauth://totp/%E8%AE%BE%E7%BD%AE%E6%B5%8B%E8%AF%95%E7%AB%99:owner?secret="
+        ),
+        "otpauth URI 应以站点名为发行方：{otpauth}"
+    );
+    assert!(
+        otpauth.contains("issuer=%E8%AE%BE%E7%BD%AE%E6%B5%8B%E8%AF%95%E7%AB%99"),
+        "{otpauth}"
+    );
     support::auth::enroll_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD, &cookie, &csrf);
     let (status, token, login) =
         support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);
