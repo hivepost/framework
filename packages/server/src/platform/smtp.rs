@@ -75,6 +75,9 @@ pub struct SmtpConfig {
     pub from_address: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from_name: Option<String>,
+    /// 系统通知接收邮箱（定时备份失败等通知发往这里；独立于发件人地址）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub notify_address: Option<String>,
 }
 
 fn default_smtp_port() -> u16 {
@@ -91,6 +94,7 @@ impl Default for SmtpConfig {
             password: None,
             from_address: String::new(),
             from_name: None,
+            notify_address: None,
         }
     }
 }
@@ -106,6 +110,8 @@ pub struct SmtpSettingsInput {
     pub clear_password: bool,
     pub from_address: String,
     pub from_name: Option<String>,
+    /// `None` 保持原值；`Some("")` 清除；非空需为合法邮箱。
+    pub notify_address: Option<String>,
 }
 
 /// 一封待发送的纯文本邮件。
@@ -142,6 +148,19 @@ pub fn apply_settings(
         MAX_FROM_NAME_CHARS,
         "发件人名称",
     )?;
+    let notify_address = match input.notify_address.as_deref() {
+        None => existing.and_then(|config| config.notify_address.clone()),
+        Some(raw) => {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                None
+            } else if is_valid_email(trimmed) {
+                Some(trimmed.to_string())
+            } else {
+                return Err("通知接收邮箱格式不合法".to_string());
+            }
+        }
+    };
 
     let new_password = input.password.as_deref().filter(|value| !value.is_empty());
     if input.clear_password && new_password.is_some() {
@@ -173,6 +192,7 @@ pub fn apply_settings(
         password,
         from_address,
         from_name,
+        notify_address,
     })
 }
 
@@ -190,6 +210,7 @@ pub fn settings_view(config: Option<&SmtpConfig>) -> Value {
             "passwordSet": config.password.is_some(),
             "fromAddress": config.from_address,
             "fromName": config.from_name.unwrap_or_default(),
+            "notifyAddress": config.notify_address.unwrap_or_default(),
         },
         "configured": configured,
         "defaults": {
@@ -521,7 +542,7 @@ const MONTHS: [&str; 12] = [
 ];
 
 /// 将 Unix 秒格式化为 RFC 2822 UTC 时间（避免额外时间库依赖）。
-fn format_rfc2822(unix_secs: u64) -> String {
+pub(crate) fn format_rfc2822(unix_secs: u64) -> String {
     let days = (unix_secs / 86_400) as i64;
     let secs_of_day = unix_secs % 86_400;
     let weekday = WEEKDAYS[((days + 4).rem_euclid(7)) as usize];
@@ -894,6 +915,7 @@ mod tests {
             clear_password: false,
             from_address: "noreply@example.com".into(),
             from_name: Some(" HivePost ".into()),
+            notify_address: Some(" admin@example.com ".into()),
         }
     }
 
@@ -951,6 +973,23 @@ mod tests {
         bad_address.from_address = "bad\r\naddress".into();
         assert!(apply_settings(None, bad_address).is_err());
 
+        let mut bad_notify = sample_input();
+        bad_notify.notify_address = Some("not-an-email".into());
+        assert!(apply_settings(None, bad_notify).is_err());
+
+        // 省略通知邮箱保持旧值；空字符串清除。
+        let mut omit_notify = sample_input();
+        omit_notify.notify_address = None;
+        let kept_notify = apply_settings(Some(&initial), omit_notify).unwrap();
+        assert_eq!(
+            kept_notify.notify_address.as_deref(),
+            Some("admin@example.com")
+        );
+        let mut clear_notify = sample_input();
+        clear_notify.notify_address = Some(String::new());
+        let cleared_notify = apply_settings(Some(&initial), clear_notify).unwrap();
+        assert!(cleared_notify.notify_address.is_none());
+
         let mut bad_port = sample_input();
         bad_port.port = 0;
         assert!(apply_settings(None, bad_port).is_err());
@@ -964,6 +1003,7 @@ mod tests {
         assert_eq!(view["config"]["passwordSet"], true);
         assert_eq!(view["config"]["username"], "mailer");
         assert_eq!(view["config"]["security"], "starttls");
+        assert_eq!(view["config"]["notifyAddress"], "admin@example.com");
         let text = view.to_string();
         assert!(!text.contains("Smtp-Pass-2026"));
         assert!(view["config"].get("password").is_none());

@@ -9,13 +9,10 @@ mod support;
 use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
-use std::io::{BufRead, BufReader, Read, Write};
+use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
-use std::thread;
 use std::time::{Duration, Instant};
 use support::pg::TestDatabase;
 use tempfile::tempdir;
@@ -1420,146 +1417,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     assert_eq!(off["plan"]["warnings"], json!([]));
 }
 
-/* -------------------- SMTP 设置与测试发送 -------------------- */
-
-struct FakeSmtpState {
-    messages: Vec<String>,
-}
-
-struct FakeSmtp {
-    port: u16,
-    state: Arc<Mutex<FakeSmtpState>>,
-    stop: Arc<AtomicBool>,
-}
-
-impl Drop for FakeSmtp {
-    fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-    }
-}
-
-fn spawn_fake_smtp(expected_user: &str, expected_pass: &str) -> FakeSmtp {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    listener.set_nonblocking(true).unwrap();
-    let state = Arc::new(Mutex::new(FakeSmtpState {
-        messages: Vec::new(),
-    }));
-    let stop = Arc::new(AtomicBool::new(false));
-    let state_clone = state.clone();
-    let stop_clone = stop.clone();
-    let expected_user = expected_user.to_string();
-    let expected_pass = expected_pass.to_string();
-    thread::spawn(move || {
-        while !stop_clone.load(Ordering::SeqCst) {
-            match listener.accept() {
-                Ok((stream, _)) => {
-                    // Windows 上 nonblocking 监听器接受的连接可能沿用非阻塞标记，显式切回阻塞。
-                    let _ = stream.set_nonblocking(false);
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
-                    handle_fake_smtp(stream, &state_clone, &expected_user, &expected_pass);
-                }
-                Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
-                    thread::sleep(Duration::from_millis(10));
-                }
-                Err(_) => break,
-            }
-        }
-    });
-    FakeSmtp { port, state, stop }
-}
-
-fn handle_fake_smtp(
-    stream: TcpStream,
-    state: &Arc<Mutex<FakeSmtpState>>,
-    expected_user: &str,
-    expected_pass: &str,
-) {
-    let mut writer = stream.try_clone().unwrap();
-    let mut reader = BufReader::new(stream);
-    let base64 = base64::engine::general_purpose::STANDARD;
-    let send = |writer: &mut TcpStream, line: &str| {
-        let _ = writer.write_all(line.as_bytes());
-        let _ = writer.flush();
-    };
-    send(&mut writer, "220 fake.local ESMTP\r\n");
-    let mut in_data = false;
-    let mut data_lines: Vec<String> = Vec::new();
-    let mut login_step = 0u8;
-    let mut login_user = String::new();
-    loop {
-        let mut line = String::new();
-        let read = reader.read_line(&mut line).unwrap_or(0);
-        if read == 0 {
-            break;
-        }
-        let trimmed = line.trim_end_matches(['\r', '\n']).to_string();
-        if in_data {
-            if trimmed == "." {
-                in_data = false;
-                let message = data_lines.join("\r\n");
-                state.lock().unwrap().messages.push(message);
-                data_lines.clear();
-                send(&mut writer, "250 2.0.0 queued\r\n");
-            } else if let Some(stuffed) = trimmed.strip_prefix("..") {
-                data_lines.push(format!(".{stuffed}"));
-            } else {
-                data_lines.push(trimmed);
-            }
-            continue;
-        }
-        if login_step == 1 {
-            login_user =
-                String::from_utf8(base64.decode(trimmed).unwrap_or_default()).unwrap_or_default();
-            login_step = 2;
-            send(&mut writer, "334 UGFzc3dvcmQ6\r\n");
-            continue;
-        }
-        if login_step == 2 {
-            let pass =
-                String::from_utf8(base64.decode(trimmed).unwrap_or_default()).unwrap_or_default();
-            login_step = 0;
-            if login_user == expected_user && pass == expected_pass {
-                send(&mut writer, "235 2.7.0 Authentication successful\r\n");
-            } else {
-                send(&mut writer, "535 5.7.8 Authentication failed\r\n");
-            }
-            continue;
-        }
-        let upper = trimmed.to_ascii_uppercase();
-        if upper.starts_with("EHLO") {
-            send(
-                &mut writer,
-                "250-fake.local\r\n250-AUTH PLAIN LOGIN\r\n250 SIZE 10485760\r\n",
-            );
-        } else if upper.starts_with("HELO") {
-            send(&mut writer, "250 fake.local\r\n");
-        } else if let Some(token) = trimmed.strip_prefix("AUTH PLAIN ") {
-            let decoded = base64.decode(token.trim()).unwrap_or_default();
-            let expected = format!("\0{expected_user}\0{expected_pass}");
-            if decoded == expected.as_bytes() {
-                send(&mut writer, "235 2.7.0 Authentication successful\r\n");
-            } else {
-                send(&mut writer, "535 5.7.8 Authentication failed\r\n");
-            }
-        } else if upper == "AUTH LOGIN" {
-            login_step = 1;
-            send(&mut writer, "334 VXNlcm5hbWU6\r\n");
-        } else if upper.starts_with("MAIL FROM:") {
-            send(&mut writer, "250 2.1.0 OK\r\n");
-        } else if upper.starts_with("RCPT TO:") {
-            send(&mut writer, "250 2.1.5 OK\r\n");
-        } else if upper == "DATA" {
-            in_data = true;
-            send(&mut writer, "354 End data with <CR><LF>.<CR><LF>\r\n");
-        } else if upper == "QUIT" {
-            send(&mut writer, "221 2.0.0 Bye\r\n");
-            break;
-        } else {
-            send(&mut writer, "502 5.5.1 Command not implemented\r\n");
-        }
-    }
-}
+/* -------------------- SMTP 设置与测试发送（假 SMTP 服务见 support::smtp） -------------------- */
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn console_smtp_settings_and_test_send() {
@@ -1574,7 +1432,7 @@ async fn console_smtp_settings_and_test_send() {
     let tmp = tempdir().unwrap();
     let site: PathBuf = tmp.path().join("site");
     let (_guard, port) = spawn_site(&site);
-    let fake = spawn_fake_smtp("smtp-user", "Smtp-Pass-2026");
+    let fake = support::smtp::spawn_fake_smtp("smtp-user", "Smtp-Pass-2026");
 
     let install = json!({
         "databaseUrl": db.app_url(),
@@ -1646,12 +1504,14 @@ async fn console_smtp_settings_and_test_send() {
         "clearPassword": false,
         "fromAddress": "noreply@example.com",
         "fromName": "HivePost 测试",
+        "notifyAddress": "alerts@example.com",
     });
     let bad_cases = [
         json!({ "host": "bad host", "port": fake.port, "security": "none", "fromAddress": "noreply@example.com" }),
         json!({ "host": "127.0.0.1", "port": 0, "security": "none", "fromAddress": "noreply@example.com" }),
         json!({ "host": "127.0.0.1", "port": fake.port, "security": "ssl3", "fromAddress": "noreply@example.com" }),
         json!({ "host": "127.0.0.1", "port": fake.port, "security": "none", "fromAddress": "not-an-email" }),
+        json!({ "host": "127.0.0.1", "port": fake.port, "security": "none", "fromAddress": "noreply@example.com", "notifyAddress": "bad-notify" }),
         json!({ "host": "127.0.0.1", "port": fake.port, "security": "none", "username": "smtp-user", "fromAddress": "noreply@example.com" }),
     ];
     for bad in bad_cases {
@@ -1685,6 +1545,9 @@ async fn console_smtp_settings_and_test_send() {
     assert_eq!(saved["config"]["passwordSet"], true);
     assert_eq!(saved["config"]["fromAddress"], "noreply@example.com");
     assert_eq!(saved["config"]["fromName"], "HivePost 测试");
+    assert_eq!(saved["config"]["notifyAddress"], "alerts@example.com");
+    assert_eq!(saved["configured"], true);
+    assert!(saved["notifications"].as_array().unwrap().is_empty());
     assert!(!body.contains("Smtp-Pass-2026"), "响应不得回显密码：{body}");
     let (status, _, body) = http(
         port,
@@ -1728,8 +1591,8 @@ async fn console_smtp_settings_and_test_send() {
         message_id.starts_with('<') && message_id.ends_with('>'),
         "{message_id}"
     );
-    assert_eq!(fake.state.lock().unwrap().messages.len(), 1);
-    let raw_message = fake.state.lock().unwrap().messages[0].clone();
+    assert_eq!(fake.messages().len(), 1);
+    let raw_message = fake.messages()[0].clone();
     assert!(raw_message.contains("To: <inbox@example.com>"));
     assert!(raw_message.contains("<noreply@example.com>"));
     assert!(raw_message.contains(&format!("Message-ID: {message_id}")));
@@ -1773,7 +1636,7 @@ async fn console_smtp_settings_and_test_send() {
         &admin_headers,
     );
     assert_eq!(status, 200, "留空密码后测试发送应继续可用：{body}");
-    assert_eq!(fake.state.lock().unwrap().messages.len(), 2);
+    assert_eq!(fake.messages().len(), 2);
 
     // 6) 认证失败：返回 502 且错误不回显任何口令。
     let mut wrong = valid.clone();
@@ -1808,7 +1671,7 @@ async fn console_smtp_settings_and_test_send() {
         !body.contains("Smtp-Pass-2026"),
         "错误不得回显旧密码：{body}"
     );
-    assert_eq!(fake.state.lock().unwrap().messages.len(), 2);
+    assert_eq!(fake.messages().len(), 2);
 
     // 服务器未提供 STARTTLS 时返回明确的 smtp.tls 错误。
     let mut starttls = valid.clone();
@@ -1836,7 +1699,7 @@ async fn console_smtp_settings_and_test_send() {
         .unwrap_or("")
         .contains("smtp.tls"));
     assert!(body.contains("STARTTLS"), "{body}");
-    assert_eq!(fake.state.lock().unwrap().messages.len(), 2);
+    assert_eq!(fake.messages().len(), 2);
 
     // 7) 显式清除密码与用户名。
     let mut clear = valid.clone();

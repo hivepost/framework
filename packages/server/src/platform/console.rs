@@ -9,6 +9,7 @@ use super::backup::{create_backup, verify_backup, CreateBackupOptions};
 use super::backup_schedule::{self, BackupScheduleConfig};
 use super::backup_status::load_backup_status;
 use super::logging::RequestContext;
+use super::notify;
 use super::site_backup;
 use super::smtp;
 use super::web::PlatformWebState;
@@ -78,6 +79,11 @@ fn load_settings(data_dir: &Path) -> ConsoleSettingsFile {
         return ConsoleSettingsFile::default();
     }
     parsed
+}
+
+/// 读取已保存的 SMTP 配置（供系统通知等宿主服务复用；不含任何对外视图）。
+pub(crate) fn saved_smtp_config(data_dir: &Path) -> Option<smtp::SmtpConfig> {
+    load_settings(data_dir).smtp
 }
 
 fn validate_site_name(raw: &str) -> Result<Option<String>, String> {
@@ -355,6 +361,14 @@ struct SmtpSettingsRequest {
     from_address: String,
     #[serde(default)]
     from_name: Option<String>,
+    #[serde(default)]
+    notify_address: Option<String>,
+}
+
+fn smtp_settings_view(state: &PlatformWebState, config: Option<&smtp::SmtpConfig>) -> Value {
+    let mut view = smtp::settings_view(config);
+    view["notifications"] = Value::Array(notify::recent_notifications(&state.data_dir, 10));
+    view
 }
 
 async fn smtp_get(
@@ -366,7 +380,7 @@ async fn smtp_get(
         return response;
     }
     let config = load_settings(&state.data_dir).smtp;
-    Json(smtp::settings_view(config.as_ref())).into_response()
+    Json(smtp_settings_view(&state, config.as_ref())).into_response()
 }
 
 /// 保存 SMTP 设置（仅实例管理员 + CSRF）：口令只写不回显；清空用户名会同时清除口令。
@@ -392,6 +406,7 @@ async fn smtp_set(
             clear_password: request.clear_password,
             from_address: request.from_address,
             from_name: request.from_name,
+            notify_address: request.notify_address,
         },
     ) {
         Ok(config) => config,
@@ -419,10 +434,11 @@ async fn smtp_set(
                 "usernameSet": config.username.is_some(),
                 "passwordSet": config.password.is_some(),
                 "fromAddress": config.from_address,
+                "notifyAddressSet": config.notify_address.is_some(),
             }),
         )
         .await;
-    Json(smtp::settings_view(Some(&config))).into_response()
+    Json(smtp_settings_view(&state, Some(&config))).into_response()
 }
 
 #[derive(Deserialize)]

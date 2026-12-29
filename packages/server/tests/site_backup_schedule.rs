@@ -5,6 +5,7 @@
 
 mod support;
 
+use base64::Engine as _;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
@@ -182,6 +183,7 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     let tmp = tempdir().unwrap();
     let site: PathBuf = tmp.path().join("site");
     let (_guard, port) = spawn_site(&site);
+    let fake = support::smtp::spawn_fake_smtp("unused", "unused");
 
     // 1) 安装站点 + 管理员登录（TOTP）+ 初始化保险柜（备份口令与保险柜口令一致）。
     let install = json!({
@@ -225,6 +227,32 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     fs::write(&wrong_file, "Wrong-Pass-Auth-2026\n").unwrap();
     let data_dir = site.join("data");
 
+    // 配置 SMTP 与通知接收邮箱：定时备份失败时应发出失败通知邮件。
+    let smtp_body = json!({
+        "host": "127.0.0.1",
+        "port": fake.port,
+        "security": "none",
+        "username": "",
+        "password": "",
+        "clearPassword": false,
+        "fromAddress": "noreply@example.com",
+        "fromName": "备份通知",
+        "notifyAddress": "ops-alerts@example.com",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/smtp",
+        Some(&smtp_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "保存 SMTP 配置失败：{body}");
+    assert_eq!(
+        json_body(&body)["config"]["notifyAddress"],
+        "ops-alerts@example.com"
+    );
+
     // 2) 错口令：非零退出，失败状态落盘（只含白名单错误码），不产生 scheduled-* 备份。
     let (ok, stdout, stderr) = run_ops(&[
         "backup-scheduled",
@@ -246,6 +274,33 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     assert_eq!(failed.last_success_at_ms, None);
     assert_eq!(failed.backup_id, None);
     assert!(failed.duration_ms.is_some());
+    // 失败通知：邮件已发出，通知日志记录成功投递且不含口令。
+    let sent = fake.messages();
+    assert_eq!(sent.len(), 1, "定时备份失败应发送一封通知邮件");
+    let (_, encoded_body) = sent[0].split_once("\r\n\r\n").expect("通知邮件应有头/体");
+    let joined: String = encoded_body
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    let decoded = String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(joined)
+            .expect("通知正文应为 base64"),
+    )
+    .expect("通知正文应为 UTF-8");
+    assert!(decoded.contains(SITE_NAME), "{decoded}");
+    assert!(decoded.contains("错误码："), "{decoded}");
+    assert!(decoded.contains(&failure_code), "{decoded}");
+    assert!(!decoded.contains("Wrong-Pass-Auth-2026"), "{decoded}");
+    assert!(!sent[0].contains("Wrong-Pass-Auth-2026"));
+    let notify_raw =
+        fs::read_to_string(hivepost_server::platform::notify::log_path(&data_dir)).unwrap();
+    let last_notify: Value =
+        serde_json::from_str(notify_raw.lines().last().expect("通知日志应有一条记录")).unwrap();
+    assert_eq!(last_notify["kind"], "backup.scheduled.failed");
+    assert_eq!(last_notify["status"], "sent");
+    assert_eq!(last_notify["recipient"], "ops-alerts@example.com");
+    assert!(last_notify["messageId"].as_str().unwrap().starts_with('<'));
 
     // 3) 正口令：创建 scheduled-* → 只读校验 → 写成功状态；保留上次失败历史。
     let (ok, stdout, stderr) = run_ops(&[
@@ -260,6 +315,8 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     assert!(ok, "backup-scheduled 失败：{stderr}\n{stdout}");
     let report = json_body(&stdout);
     assert_eq!(report["ok"], true);
+    // 成功不发送失败通知。
+    assert_eq!(fake.messages().len(), 1);
     assert_eq!(report["verified"], true);
     assert_eq!(report["statusWritten"], true);
     assert_eq!(report["retention"], 2);

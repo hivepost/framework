@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2t 系统通知基础 + 定时备份失败邮件通知
+- 做了什么：SMTP 配置新增可选「通知接收邮箱」`notifyAddress`（省略保持旧值、空串清除、非空校验邮箱，视图与请求均不含口令）；新增 `packages/server/src/platform/notify.rs`（未配置 SMTP/未填通知邮箱记为 `skipped`，发送成功/失败记录 `sent`/`failed` 与错误码/摘要，追加到 `data/ops/notifications.jsonl`（Unix 0600、256KB 自动压缩为最近 200 条），提供最近通知倒序读取）；`backup_schedule.rs` 在定时备份失败（含目录准备失败与备份/校验失败）后发送失败通知（主题 `[站点名] 定时备份失败`，正文含 UTC 时间、错误码、说明与处理建议），通知结果不影响原错误码与备份状态；控制台 `/api/console/smtp` 响应附带最近 10 条通知，设置「邮件」页新增通知接收邮箱字段与「最近通知」列表；测试用假 SMTP 抽到 `tests/support/smtp.rs` 共用；README 中英同步。
+- 验证：notify 单测 2 项（跳过原因/日志权限与最近倒序、失败邮件主题正文）+ 集成测试（SMTP 配置校验通知邮箱、保存视图与通知列表；定时备份错口令真实走 ops 触发失败邮件并在通知日志记录 `sent`/收件人/Message-ID，正口令成功不重复发信）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：按基线 §6 推进通用任务/事件调度与审计查看/站点健康；邀请与口令重置流程落地后复用同一通知服务。
+
 ## 2026-12-30 · 1D-2s SMTP 宿主服务与测试发送（服务层基础）
 - 做了什么：新增 `packages/server/src/platform/smtp.rs`（配置校验与只写不回显口令、`settings_view`、RFC 2822/2047 纯文本邮件构造、阻塞式 SMTP 客户端：不加密 / STARTTLS / SSL-TLS，`native-tls` 证书校验，AUTH PLAIN/LOGIN，点转义与超时，错误码 `smtp.config/connect/tls/auth/rejected/protocol/timeout`，错误与审计不含口令或认证载荷）；`console.rs` 将 `smtp` 存入 `data/console/settings.json`（Unix 0600），新增 `GET/POST /api/console/smtp` 与 `POST /api/console/smtp/test`（仅实例管理员 + CSRF，留空口令保持原值，清空用户名同时清口令，审计 `console.smtp.update` / `console.smtp.test`）；`console.js/css` 设置新增「邮件」分类（服务器/端口/加密/用户名密码/发件人表单 + 测试发送卡，两列栅格窄屏折叠）；README 中英同步。
 - 验证：新增 smtp 单测 7 项与控制台集成测试 `console_smtp_settings_and_test_send`（本地假 SMTP：保存不回显、测试发送收信正文/头校验、留空保密码、认证失败 502 不含密码、缺 STARTTLS 明确 `smtp.tls`、清口令、成员 403、缺 CSRF 403、未配置 409）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。

@@ -14,6 +14,7 @@ pub mod db;
 pub mod instance;
 pub mod metrics;
 pub mod migrations;
+pub mod notify;
 pub mod password_policy;
 pub mod quota;
 pub mod recovery_rate;

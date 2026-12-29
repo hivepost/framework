@@ -1284,8 +1284,10 @@
     fromAddrInput.value = c.fromAddress || '';
     var fromNameInput = h('input', { class: 'input', id: 'smtp-from-name', type: 'text', placeholder: '站点通知', autocomplete: 'off' });
     fromNameInput.value = c.fromName || '';
+    var notifyAddrInput = h('input', { class: 'input', id: 'smtp-notify-address', type: 'email', placeholder: 'alerts@example.com', autocomplete: 'off', spellcheck: 'false' });
+    notifyAddrInput.value = c.notifyAddress || '';
 
-    [hostInput, portInput, securitySelect, userInput, passInput, fromAddrInput, fromNameInput].forEach(function (el) {
+    [hostInput, portInput, securitySelect, userInput, passInput, fromAddrInput, fromNameInput, notifyAddrInput].forEach(function (el) {
       el.addEventListener('input', markDirty);
       el.addEventListener('change', markDirty);
     });
@@ -1301,11 +1303,12 @@
         password: clearInput.checked ? '' : passInput.value,
         clearPassword: clearInput.checked,
         fromAddress: fromAddrInput.value.trim(),
-        fromName: fromNameInput.value.trim()
+        fromName: fromNameInput.value.trim(),
+        notifyAddress: notifyAddrInput.value.trim()
       });
     } },
       h('h2', { class: 'card-title', text: 'SMTP 发件服务' }),
-      h('p', { class: 'card-desc', text: '用于发送测试邮件；后续的成员邀请、口令重置与备份失败通知也会通过这里发出。密码只保存在站点数据目录且不会回显。' }),
+      h('p', { class: 'card-desc', text: '用于发送测试邮件与系统通知（如定时备份失败提醒）。密码只保存在站点数据目录且不会回显。' }),
       h('div', { class: 'field-grid' },
         h('div', { class: 'field' },
           h('label', { for: 'smtp-host', text: 'SMTP 服务器' }),
@@ -1347,6 +1350,11 @@
           fromNameInput,
           h('span', { class: 'help', text: '显示在收件人邮件列表里，留空只显示地址。' })
         )
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'smtp-notify-address', text: '通知接收邮箱（可选）' }),
+        notifyAddrInput,
+        h('span', { class: 'help', text: '定时备份失败等系统通知会发到这里；留空则只保存发件服务、不发送系统通知。' })
       ),
       h('div', { class: 'card-foot' },
         note,
@@ -1393,7 +1401,38 @@
         testBtn
       )
     );
-    return h('div', null, form, testForm);
+    return h('div', null, form, testForm, notificationsCard(data.notifications || []));
+  }
+
+  function notificationsCard(list) {
+    var card = h('div', { class: 'card' },
+      h('h2', { class: 'card-title', text: '最近通知' }),
+      h('p', { class: 'card-desc', text: '系统通知最近的发送记录（最多 10 条）；仅发往通知接收邮箱，不包含口令等敏感内容。' })
+    );
+    if (!list.length) {
+      card.appendChild(h('p', { class: 'help', text: '暂无通知记录。定时备份失败时会尝试发信并记录在这里。' }));
+      return card;
+    }
+    var labels = { sent: '已发送', skipped: '已跳过', failed: '发送失败' };
+    var wrap = h('div', { class: 'item-list' });
+    list.forEach(function (n) {
+      var status = n && n.status ? n.status : '';
+      var badge = h('span', {
+        class: 'badge ' + (status === 'sent' ? 'ok' : (status === 'failed' ? 'warn' : 'muted')),
+        text: labels[status] || status || '未知'
+      });
+      var meta = [formatTimestamp(n && n.atMs)];
+      if (n && n.recipient) meta.push(n.recipient);
+      if (n && n.reason) meta.push(n.reason);
+      var body = h('div', { class: 'item-body' },
+        h('div', { class: 'item-title-row' }, h('h3', { class: 'item-title', text: (n && (n.subject || n.kind)) || '通知' }), badge),
+        h('div', { class: 'item-meta', text: meta.join(' · ') })
+      );
+      if (n && n.detail) body.appendChild(h('p', { class: 'item-desc', text: n.detail }));
+      wrap.appendChild(h('div', { class: 'item' }, body));
+    });
+    card.appendChild(wrap);
+    return card;
   }
 
   async function saveSmtp(payload) {

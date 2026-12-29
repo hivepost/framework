@@ -232,6 +232,12 @@ pub async fn run_scheduled_backup(
             },
         )
         .is_ok();
+        super::notify::notify_backup_failed(
+            opts.data_dir,
+            "server-backup.io",
+            "无法准备备份目录",
+            attempt_at_ms,
+        );
         return Err(scheduled_err(
             "server-backup.io",
             format!(
@@ -305,6 +311,12 @@ pub async fn run_scheduled_backup(
                 },
             )
             .is_ok();
+            super::notify::notify_backup_failed(
+                opts.data_dir,
+                error.code,
+                &error.message,
+                attempt_at_ms,
+            );
             Err(scheduled_err(
                 error.code,
                 format!(

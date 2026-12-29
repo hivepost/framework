@@ -121,8 +121,13 @@ non-instance-admins.
   leaving it blank on save keeps the stored value, and clearing the username clears the password.
 - "Send test email" posts `POST /api/console/smtp/test` (instance admin + CSRF) and sends a
   plain-text test message through the saved configuration (subject carries the site name), so
-  connectivity, TLS and authentication can be verified before invites, password resets and
-  backup-failure notifications reuse the same service.
+  connectivity, TLS and authentication can be verified.
+- An optional "notification address" on the same form receives system notices. When a scheduled
+  backup fails, the host sends a failure email (subject carries the site name, body carries the
+  error code and next steps) through the saved SMTP settings and appends a redacted delivery
+  record to `data/ops/notifications.jsonl` (0600, capped history; skipped when SMTP or recipient
+  is unconfigured, failed when delivery fails). Console → Settings → Mail lists the latest
+  notification records; success/failure notification never changes the original backup result.
 
 ### Backup and restore
 
@@ -248,8 +253,9 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 ### 邮件（SMTP）
 
-- 控制台「设置 → 邮件」保存宿主 SMTP 发件服务：服务器地址/端口、加密方式（不加密 / STARTTLS / SSL-TLS）、可选用户名与密码（AUTH PLAIN / LOGIN）、发件人地址与发件人名称。密码保存在 `data/console/settings.json`（Unix 上 0600），接口只返回 `passwordSet` 不回显密码，错误与审计也不含密码；保存时留空口令保持不变，清空用户名会同时清除口令。
-- 「发送测试邮件」调用 `POST /api/console/smtp/test`（仅实例管理员 + CSRF），用已保存配置发出纯文本测试邮件（主题带当前站点名），用于先验证连通性、加密与认证；后续成员邀请、口令重置、备份失败与升级通知复用同一发件服务。
+- 控制台「设置 → 邮件」保存宿主 SMTP 发件服务：服务器地址/端口、加密方式（不加密 / STARTTLS / SSL-TLS）、可选用户名与密码（AUTH PLAIN / LOGIN）、发件人地址与发件人名称，以及可选的「通知接收邮箱」。密码保存在 `data/console/settings.json`（Unix 上 0600），接口只返回 `passwordSet` 不回显密码，错误与审计也不含密码；保存时留空口令保持不变，清空用户名会同时清除口令。
+- 「发送测试邮件」调用 `POST /api/console/smtp/test`（仅实例管理员 + CSRF），用已保存配置发出纯文本测试邮件（主题带当前站点名），用于先验证连通性、加密与认证。
+- 定时备份失败通知：填写通知接收邮箱后，系统定时备份失败时会通过已保存的 SMTP 配置自动发信（主题带站点名，正文含错误码与处理建议），无论成功、跳过或失败都会向 `data/ops/notifications.jsonl` 追加脱敏记录（0600、限制历史长度，不含口令）；控制台「最近通知」展示最近 10 条。通知结果不影响定时备份本身的错误码与备份状态。后续成员邀请与口令重置通知复用同一发件服务。
 
 ### 备份与恢复
 
