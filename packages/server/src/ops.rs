@@ -3,6 +3,9 @@
 //! 用法：
 //!   hivepost-server-ops backup --data-dir <dir> --out <backup-dir> --password-file <path> --database-url <url>
 //!       [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+//!   hivepost-server-ops backup-scheduled --site-dir <dir> --password-file <path> [--retention <n>]
+//!       [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+//!       （环境变量模式改用 --data-dir <dir> --database-url <url>）
 //!   hivepost-server-ops verify <backup-dir> --password-file <path>
 //!   hivepost-server-ops restore <backup-dir> --data-dir <dir> --password-file <path> --database-url <url>
 //!       [--plugins-dir <dir>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>]
@@ -25,6 +28,9 @@ use crate::platform::backup::{
     create_backup, restore_backup, restore_site_backup, restore_workspace_backup, verify_backup,
     CreateBackupOptions, RestoreBackupOptions, RestoreWorkspaceOptions, SiteRestoreOptions,
 };
+use crate::platform::backup_schedule::{
+    run_scheduled_backup, ScheduledBackupOptions, DEFAULT_RETENTION, MAX_RETENTION, MIN_RETENTION,
+};
 use hivepost_core::kernel::Kernel;
 use hivepost_core::manifest::PermissionTier;
 use std::env;
@@ -34,6 +40,8 @@ use std::process::ExitCode;
 
 const USAGE: &str = "用法：
   hivepost-server-ops backup --data-dir <dir> --out <backup-dir> --password-file <path> --database-url <url> [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+  hivepost-server-ops backup-scheduled --site-dir <dir> --password-file <path> [--retention <n>] [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+  hivepost-server-ops backup-scheduled --data-dir <dir> --database-url <url> --password-file <path> [--retention <n>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops verify <backup-dir> --password-file <path>
   hivepost-server-ops restore <backup-dir> --data-dir <dir> --password-file <path> --database-url <url> [--plugins-dir <dir>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops restore-site <backup-dir> --site-dir <dir> --password-file <path> [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>] [--skip-pre-restore-backup]
@@ -177,6 +185,94 @@ async fn run_backup(args: &ParsedArgs) -> Result<(), String> {
         database_url,
         password: &password,
         out_dir: &out_dir,
+        host_platform_key: args.flag("--platform-hsm-key"),
+    })
+    .await
+    .map_err(|error| format!("{}：{}", error.code, error.message))?;
+    print_json(&report)
+}
+
+/// 定时备份一次性执行器（由 systemd timer / cron / Windows 任务计划调用）：
+/// 取独占锁 → 创建 `backups/scheduled-<ms>/` → 只读校验 → 写 `data/ops/backup-status.json`
+/// → 只清理超出保留份数的 `scheduled-*` 备份；失败也写失败状态并返回非零退出码。
+async fn run_backup_scheduled(args: &ParsedArgs) -> Result<(), String> {
+    if !args.positional.is_empty() {
+        return Err("backup-scheduled 不接受位置参数".to_string());
+    }
+    let password = read_password(args.required("--password-file")?)?;
+    let retention = match args.flag("--retention") {
+        Some(raw) => raw
+            .parse::<u32>()
+            .map_err(|_| "--retention 需为整数".to_string())?,
+        None => DEFAULT_RETENTION,
+    };
+    if !(MIN_RETENTION..=MAX_RETENTION).contains(&retention) {
+        return Err(format!(
+            "--retention 需在 {MIN_RETENTION}–{MAX_RETENTION} 之间"
+        ));
+    }
+    let (data_dir, database_url, plugins_dir) = if let Some(site) = args.flag("--site-dir") {
+        let site_dir = PathBuf::from(site);
+        let data_dir = site_dir.join("data");
+        if !data_dir.is_dir() {
+            return Err(format!(
+                "站点数据目录不存在（站点未安装或路径不对）：{}",
+                data_dir.display()
+            ));
+        }
+        let database_url = match args
+            .flag("--database-url")
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            Some(url) => url.to_string(),
+            None => {
+                let layout = hivepost_host::site::SiteLayout::new(site_dir.clone());
+                let config = hivepost_host::site::SiteConfig::load(&layout)
+                    .map_err(|error| format!("读取站点配置失败：{error}"))?
+                    .ok_or_else(|| {
+                        "站点尚未安装（缺少 config/hivepost.json）：请用 --database-url 指定数据库连接串"
+                            .to_string()
+                    })?;
+                config.database_url.trim().to_string()
+            }
+        };
+        if database_url.is_empty() {
+            return Err("数据库连接串为空".to_string());
+        }
+        let plugins_dir = args
+            .flag("--plugins-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if site_dir.join("plugins").is_dir() {
+                    site_dir.join("plugins")
+                } else {
+                    default_plugins_dir()
+                }
+            });
+        (data_dir, database_url, plugins_dir)
+    } else if let Some(data) = args.flag("--data-dir") {
+        let data_dir = PathBuf::from(data);
+        let database_url = args.required("--database-url")?.to_string();
+        if database_url.trim().is_empty() {
+            return Err("数据库连接串为空".to_string());
+        }
+        let plugins_dir = args
+            .flag("--plugins-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_plugins_dir);
+        (data_dir, database_url, plugins_dir)
+    } else {
+        return Err("需要 --site-dir 或 --data-dir".to_string());
+    };
+    let publisher_registry = args.flag("--publisher-registry").map(PathBuf::from);
+    let report = run_scheduled_backup(ScheduledBackupOptions {
+        data_dir: &data_dir,
+        plugins_dir: &plugins_dir,
+        database_url: &database_url,
+        password: &password,
+        retention,
+        publisher_registry: publisher_registry.as_deref(),
         host_platform_key: args.flag("--platform-hsm-key"),
     })
     .await
@@ -631,6 +727,22 @@ pub async fn run() -> ExitCode {
             ],
         ) {
             Ok(args) => run_backup(&args).await,
+            Err(message) => Err(message),
+        },
+        "backup-scheduled" => match ParsedArgs::parse(
+            rest,
+            &[
+                "--site-dir",
+                "--data-dir",
+                "--password-file",
+                "--retention",
+                "--database-url",
+                "--plugins-dir",
+                "--publisher-registry",
+                "--platform-hsm-key",
+            ],
+        ) {
+            Ok(args) => run_backup_scheduled(&args).await,
             Err(message) => Err(message),
         },
         "verify" => match ParsedArgs::parse(rest, &["--password-file"]) {

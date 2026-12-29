@@ -215,7 +215,7 @@
       var data = await api("GET", "/api/platform/admin/ops/backup-status");
       if (!data || !data.configured) {
         backupStatusSummary.textContent =
-          "未配置定时备份状态（configured=false）：未发现有效状态文件；请按部署 runbook 配置 systemd timer 与 backup-scheduled.sh。";
+          "未配置定时备份状态（configured=false）：未发现有效状态文件；请用系统定时器周期调用 hivepost-server-ops backup-scheduled（控制台「设置 → 备份」可生成部署配置）。";
         return;
       }
       backupStatusSummary.textContent =

@@ -6,6 +6,8 @@
 
 use super::auth::PlatformSession;
 use super::backup::{create_backup, verify_backup, CreateBackupOptions};
+use super::backup_schedule::{self, BackupScheduleConfig};
+use super::backup_status::load_backup_status;
 use super::logging::RequestContext;
 use super::site_backup;
 use super::web::PlatformWebState;
@@ -47,6 +49,9 @@ struct ConsoleSettingsFile {
     /// 维护提示文案；`None` 时使用默认提示。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintenance_message: Option<String>,
+    /// 定时备份调度配置（仅声明计划；实际执行由系统定时器调用 ops backup-scheduled）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_schedule: Option<BackupScheduleConfig>,
 }
 
 fn default_schema() -> u32 {
@@ -174,6 +179,10 @@ pub fn routes() -> Router<PlatformWebState> {
             get(settings_get).post(settings_set),
         )
         .route("/api/console/maintenance", post(maintenance_set))
+        .route(
+            "/api/console/backup-schedule",
+            get(backup_schedule_get).post(backup_schedule_set),
+        )
         .route(
             "/api/console/backups",
             get(backups_list).post(backup_create),
@@ -317,6 +326,97 @@ async fn maintenance_set(
     )
     .await;
     Json(settings_view(&state.data_dir)).into_response()
+}
+
+/// 定时备份调度视图：配置 + 限制 + 最近状态 + 计划判断 + 可复制的部署片段（不含口令）。
+fn backup_schedule_view(data_dir: &Path) -> Value {
+    let config = load_settings(data_dir).backup_schedule.unwrap_or_default();
+    let status = load_backup_status(data_dir);
+    let plan = backup_schedule::schedule_plan_view(site_backup::now_unix_ms(), &config, &status);
+    let site_dir = site_backup::site_root_from_data_dir(data_dir);
+    let deploy = backup_schedule::deploy_snippets(
+        &config,
+        site_dir.as_deref(),
+        &backup_schedule::ops_binary_path(),
+    );
+    json!({
+        "schedule": config,
+        "limits": backup_schedule::schedule_limits(),
+        "status": status,
+        "plan": plan,
+        "deploy": deploy,
+    })
+}
+
+async fn backup_schedule_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可管理定时备份")
+    {
+        return response;
+    }
+    Json(backup_schedule_view(&state.data_dir)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupScheduleRequest {
+    enabled: bool,
+    interval_hours: u32,
+    retention: u32,
+}
+
+/// 保存定时备份计划（仅实例管理员 + CSRF + 审计）：只持久化计划声明，不安装系统服务；
+/// 控制台据配置生成可复制的 systemd timer / cron / schtasks 部署片段。
+async fn backup_schedule_set(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<BackupScheduleRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可修改定时备份")
+    {
+        return response;
+    }
+    let workspace_id = match workspace_access(&session, true) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    let config = BackupScheduleConfig {
+        enabled: request.enabled,
+        interval_hours: request.interval_hours,
+        retention: request.retention,
+    };
+    if let Err(message) = backup_schedule::validate_schedule(&config) {
+        return json_error(StatusCode::BAD_REQUEST, "console.backup-schedule", message);
+    }
+    let mut next = load_settings(&state.data_dir);
+    next.schema = CONSOLE_SETTINGS_SCHEMA;
+    next.backup_schedule = Some(config.clone());
+    if let Err(message) = save_settings(&state.data_dir, &next) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", message);
+    }
+    audit_workspace(
+        &state,
+        &session,
+        &workspace_id,
+        &request_ctx,
+        "console.backup.schedule",
+        "backup",
+        "schedule",
+        json!({
+            "enabled": config.enabled,
+            "intervalHours": config.interval_hours,
+            "retention": config.retention,
+        }),
+    )
+    .await;
+    let mut view = backup_schedule_view(&state.data_dir);
+    if let Some(object) = view.as_object_mut() {
+        object.insert("ok".to_string(), Value::Bool(true));
+    }
+    Json(view).into_response()
 }
 
 const BACKUP_LIST_LIMIT: usize = 50;

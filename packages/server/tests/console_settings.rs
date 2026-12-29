@@ -1108,4 +1108,232 @@ async fn console_maintenance_backup_status_and_totp_state() {
         &[("Cookie", member_cookie.as_str())],
     );
     assert_eq!(status, 200);
+
+    // 14) 定时备份调度：默认视图 → 权限/CSRF/校验 → 保存 → 计划视图与部署片段 → 状态联动。
+    //     先清掉第 10 步写入的状态文件，从「尚无执行记录」开始验证。
+    fs::remove_file(site.join("data/ops/backup-status.json")).unwrap();
+    let schedule_path = "/api/console/backup-schedule";
+    let (status, _, body) = http(
+        port,
+        "GET",
+        schedule_path,
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        schedule_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let initial = json_body(&body);
+    assert_eq!(initial["schedule"]["enabled"], false);
+    assert_eq!(initial["schedule"]["intervalHours"], 24);
+    assert_eq!(initial["schedule"]["retention"], 7);
+    assert_eq!(initial["limits"]["maxIntervalHours"], 168);
+    assert_eq!(initial["limits"]["minRetention"], 1);
+    assert_eq!(initial["status"]["configured"], false);
+    assert_eq!(initial["plan"]["warnings"], json!([]));
+    assert_eq!(initial["deploy"]["available"], true);
+    let service = initial["deploy"]["systemdService"].as_str().unwrap();
+    assert!(service.contains("backup-scheduled"), "{service}");
+    assert!(service.contains("--retention 7"), "{service}");
+    assert!(service.contains("--site-dir"), "{service}");
+    assert!(service.contains("--password-file"), "{service}");
+    assert!(
+        initial["deploy"]["passwordFile"]
+            .as_str()
+            .unwrap()
+            .ends_with("backup-password"),
+        "{initial}"
+    );
+    assert!(initial["deploy"]["cron"]
+        .as_str()
+        .unwrap()
+        .starts_with("0 0 * * * "));
+    assert!(initial["deploy"]["schtasks"]
+        .as_str()
+        .unwrap()
+        .contains("/SC DAILY /MO 1"));
+    assert!(
+        initial["deploy"]["notes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|note| note.as_str().unwrap().contains("backup-password")),
+        "部署说明应提示口令文件路径"
+    );
+    // 片段不得包含任何口令内容。
+    assert!(!initial.to_string().contains("Backup-Pass-Auth-2026!"));
+
+    // 权限 / CSRF / 参数校验。
+    let valid_schedule =
+        json!({ "enabled": true, "intervalHours": 12, "retention": 3 }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        schedule_path,
+        Some(&valid_schedule),
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        schedule_path,
+        Some(&valid_schedule),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    for bad in [
+        json!({ "enabled": true, "intervalHours": 0, "retention": 7 }),
+        json!({ "enabled": true, "intervalHours": 169, "retention": 7 }),
+        json!({ "enabled": true, "intervalHours": 24, "retention": 0 }),
+        json!({ "enabled": true, "intervalHours": 24, "retention": 31 }),
+    ] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            schedule_path,
+            Some(&bad.to_string()),
+            &admin_headers,
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(json_body(&body)["code"], "console.backup-schedule");
+    }
+    let (status, _, body) = http(
+        port,
+        "GET",
+        schedule_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["schedule"]["enabled"],
+        false,
+        "非法保存不得改动已存计划"
+    );
+
+    // 保存成功：持久化 + 计划视图（尚无执行记录）+ 按新间隔/保留份数生成片段。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        schedule_path,
+        Some(&valid_schedule),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let saved = json_body(&body);
+    assert_eq!(saved["ok"], true);
+    assert_eq!(saved["schedule"]["enabled"], true);
+    assert_eq!(saved["schedule"]["intervalHours"], 12);
+    assert_eq!(saved["schedule"]["retention"], 3);
+    assert_eq!(saved["plan"]["nextDueAtMs"], Value::Null);
+    assert_eq!(saved["plan"]["stale"], false);
+    assert_eq!(saved["plan"]["warnings"].as_array().unwrap().len(), 1);
+    assert!(saved["plan"]["warnings"][0]
+        .as_str()
+        .unwrap()
+        .contains("还没有执行记录"));
+    let service12 = saved["deploy"]["systemdService"].as_str().unwrap();
+    assert!(service12.contains("--retention 3"), "{service12}");
+    assert!(saved["deploy"]["systemdTimer"]
+        .as_str()
+        .unwrap()
+        .contains("OnUnitActiveSec=12h"));
+    assert!(saved["deploy"]["cron"]
+        .as_str()
+        .unwrap()
+        .starts_with("0 */12 * * * "));
+    assert!(saved["deploy"]["schtasks"]
+        .as_str()
+        .unwrap()
+        .contains("/SC HOURLY /MO 12"));
+    let settings_file = fs::read_to_string(site.join("data/console/settings.json")).unwrap();
+    assert!(
+        settings_file.contains("\"backupSchedule\""),
+        "{settings_file}"
+    );
+    assert!(
+        settings_file.contains("\"intervalHours\": 12"),
+        "{settings_file}"
+    );
+    assert!(!settings_file.contains("Backup-Pass-Auth-2026!"));
+
+    // 状态联动：写入一次成功记录 → 计划算出下次预计时间且无告警。
+    let data_dir = site.join("data");
+    hivepost_server::platform::backup_status::record_backup_attempt(
+        &data_dir,
+        &hivepost_server::platform::backup_status::BackupAttemptRecord {
+            attempt_at_ms: 1_800_000_000_000,
+            ok: true,
+            backup_id: Some("scheduled-1800000000000".to_string()),
+            verified: Some(true),
+            duration_ms: Some(456),
+            failure_code: None,
+        },
+    )
+    .unwrap();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        schedule_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let with_status = json_body(&body);
+    assert_eq!(with_status["status"]["configured"], true);
+    assert_eq!(with_status["status"]["lastAttemptOk"], true);
+    assert_eq!(with_status["status"]["backupId"], "scheduled-1800000000000");
+    assert_eq!(
+        with_status["plan"]["nextDueAtMs"],
+        1_800_000_000_000i64 + 12 * 3_600_000
+    );
+    assert_eq!(with_status["plan"]["warnings"], json!([]));
+
+    // 过旧记录（超过 2 个周期）→ stale + 逾期告警；失败记录 → 失败告警。
+    hivepost_server::platform::backup_status::record_backup_attempt(
+        &data_dir,
+        &hivepost_server::platform::backup_status::BackupAttemptRecord {
+            attempt_at_ms: 1_000,
+            ok: false,
+            failure_code: Some("server-backup.password".to_string()),
+            duration_ms: Some(5),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        schedule_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let stale = json_body(&body);
+    assert_eq!(stale["plan"]["stale"], true);
+    assert_eq!(stale["plan"]["overdue"], true);
+    let warnings = stale["plan"]["warnings"].as_array().unwrap();
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].as_str().unwrap().contains("2 个周期"));
+    assert!(warnings[1]
+        .as_str()
+        .unwrap()
+        .contains("server-backup.password"));
+    // 停用后不再告警。
+    let disabled = json!({ "enabled": false, "intervalHours": 12, "retention": 3 }).to_string();
+    let (status, _, body) = http(port, "POST", schedule_path, Some(&disabled), &admin_headers);
+    assert_eq!(status, 200, "{body}");
+    let off = json_body(&body);
+    assert_eq!(off["schedule"]["enabled"], false);
+    assert_eq!(off["plan"]["warnings"], json!([]));
 }

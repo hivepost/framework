@@ -6,6 +6,7 @@ pub mod admin_plugins;
 pub mod apps;
 pub mod auth;
 pub mod backup;
+pub mod backup_schedule;
 pub mod backup_status;
 pub mod config;
 pub mod console;

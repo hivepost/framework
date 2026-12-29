@@ -1,12 +1,14 @@
 //! 备份调度状态文件摘要（ADR 0110 §5.3 / D9）。
 //!
-//! 状态文件 `data_dir/ops/backup-status.json` 由 `scripts/server/backup-scheduled.sh` 原子写入
-//! （目录 0700/文件 0600，`format="hivepost-backup-status"`、`schema=1`），只含摘要，
-//! 不含口令/连接串/密钥/路径。本模块只读取白名单字段；缺失/损坏一律视为未配置（`configured=false`），
-//! 不外泄文件内容或路径。状态文件不进备份闭包/verifier/客户端状态。
+//! 状态文件 `data_dir/ops/backup-status.json` 由 `hivepost-server-ops backup-scheduled`
+//! 在每次定时备份后原子写入（目录 0700/文件 0600，`format="hivepost-backup-status"`、
+//! `schema=1`），只含摘要，不含口令/连接串/密钥/路径。本模块提供写入与白名单读取；
+//! 缺失/损坏一律视为未配置（`configured=false`），不外泄文件内容或路径。
+//! 状态文件不进备份闭包/verifier/客户端状态。
 
 use serde::Serialize;
 use serde_json::Value;
+use std::fs;
 use std::path::{Path, PathBuf};
 
 pub const BACKUP_STATUS_FORMAT: &str = "hivepost-backup-status";
@@ -101,6 +103,121 @@ pub fn load_backup_status(data_dir: &Path) -> BackupStatusSummary {
     }
 }
 
+/// 一次定时备份尝试的结果（写入状态文件用；只含白名单摘要）。
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct BackupAttemptRecord {
+    pub attempt_at_ms: u64,
+    pub ok: bool,
+    pub backup_id: Option<String>,
+    pub verified: Option<bool>,
+    pub duration_ms: Option<u64>,
+    pub failure_code: Option<String>,
+}
+
+/// 清洗失败码/备份 ID：仅 ASCII 字母数字与 `.` `-` `_` `:`，长度 1–64；非法返回 `None`。
+pub fn sanitize_status_label(raw: Option<&str>) -> Option<String> {
+    let raw = raw?.trim();
+    if raw.is_empty() || raw.len() > 64 {
+        return None;
+    }
+    if !raw
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b':'))
+    {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+#[cfg(unix)]
+fn restrict_dir_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o700));
+}
+
+#[cfg(not(unix))]
+fn restrict_dir_permissions(_path: &Path) {}
+
+#[cfg(unix)]
+fn restrict_file_permissions(path: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+}
+
+#[cfg(not(unix))]
+fn restrict_file_permissions(_path: &Path) {}
+
+/// 原子写入 `data_dir/ops/backup-status.json`：保留上次成功/失败的历史字段，
+/// 成功时记录本次备份 ID 与校验结果，失败时只更新最近失败时间与失败码（不含秘密）。
+pub fn record_backup_attempt(
+    data_dir: &Path,
+    record: &BackupAttemptRecord,
+) -> Result<(), &'static str> {
+    let dir = data_dir.join("ops");
+    fs::create_dir_all(&dir).map_err(|_| "backup-status-io")?;
+    restrict_dir_permissions(&dir);
+    let previous = load_backup_status(data_dir);
+    let mut map = serde_json::Map::new();
+    map.insert(
+        "format".to_string(),
+        Value::String(BACKUP_STATUS_FORMAT.to_string()),
+    );
+    map.insert(
+        "schema".to_string(),
+        Value::Number(BACKUP_STATUS_SCHEMA.into()),
+    );
+    map.insert(
+        "lastAttemptAtMs".to_string(),
+        Value::Number(record.attempt_at_ms.into()),
+    );
+    map.insert("lastAttemptOk".to_string(), Value::Bool(record.ok));
+    if record.ok {
+        map.insert(
+            "lastSuccessAtMs".to_string(),
+            Value::Number(record.attempt_at_ms.into()),
+        );
+        if let Some(id) = sanitize_status_label(record.backup_id.as_deref()) {
+            map.insert("backupId".to_string(), Value::String(id));
+        }
+        if let Some(verified) = record.verified {
+            map.insert("verified".to_string(), Value::Bool(verified));
+        }
+        if let Some(at) = previous.last_failure_at_ms {
+            map.insert("lastFailureAtMs".to_string(), Value::Number(at.into()));
+        }
+        if let Some(code) = previous.last_failure_code {
+            map.insert("lastFailureCode".to_string(), Value::String(code));
+        }
+    } else {
+        map.insert(
+            "lastFailureAtMs".to_string(),
+            Value::Number(record.attempt_at_ms.into()),
+        );
+        if let Some(code) = sanitize_status_label(record.failure_code.as_deref()) {
+            map.insert("lastFailureCode".to_string(), Value::String(code));
+        }
+        if let Some(at) = previous.last_success_at_ms {
+            map.insert("lastSuccessAtMs".to_string(), Value::Number(at.into()));
+        }
+        if let Some(id) = previous.backup_id {
+            map.insert("backupId".to_string(), Value::String(id));
+        }
+        if let Some(verified) = previous.verified {
+            map.insert("verified".to_string(), Value::Bool(verified));
+        }
+    }
+    if let Some(duration_ms) = record.duration_ms {
+        map.insert("durationMs".to_string(), Value::Number(duration_ms.into()));
+    }
+    let body = serde_json::to_vec_pretty(&Value::Object(map)).map_err(|_| "backup-status-io")?;
+    let target = status_path(data_dir);
+    let tmp = target.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|_| "backup-status-io")?;
+    restrict_file_permissions(&tmp);
+    fs::rename(&tmp, &target).map_err(|_| "backup-status-io")?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -167,5 +284,111 @@ mod tests {
         std::fs::create_dir_all(tmp.path().join("ops")).unwrap();
         std::fs::write(status_path(tmp.path()), valid.to_string()).unwrap();
         assert!(load_backup_status(tmp.path()).configured);
+    }
+
+    #[test]
+    fn record_attempt_roundtrips_keeps_history_and_sanitizes_labels() {
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path().join("data");
+        fs::create_dir_all(&data_dir).unwrap();
+
+        // 首次失败：写失败时间/失败码；非法失败码（含秘密）被丢弃。
+        record_backup_attempt(
+            &data_dir,
+            &BackupAttemptRecord {
+                attempt_at_ms: 1_000,
+                ok: false,
+                failure_code: Some("server-backup.password".to_string()),
+                duration_ms: Some(12),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let failed = load_backup_status(&data_dir);
+        assert!(failed.configured);
+        assert_eq!(failed.last_attempt_at_ms, Some(1_000));
+        assert_eq!(failed.last_attempt_ok, Some(false));
+        assert_eq!(failed.last_failure_at_ms, Some(1_000));
+        assert_eq!(
+            failed.last_failure_code.as_deref(),
+            Some("server-backup.password")
+        );
+        assert_eq!(failed.last_success_at_ms, None);
+        assert_eq!(failed.backup_id, None);
+        assert_eq!(failed.duration_ms, Some(12));
+
+        // 成功后保留最近失败历史，并记录新备份 ID 与校验状态。
+        record_backup_attempt(
+            &data_dir,
+            &BackupAttemptRecord {
+                attempt_at_ms: 2_000,
+                ok: true,
+                backup_id: Some("scheduled-2000".to_string()),
+                verified: Some(true),
+                duration_ms: Some(34),
+                failure_code: None,
+            },
+        )
+        .unwrap();
+        let ok = load_backup_status(&data_dir);
+        assert_eq!(ok.last_attempt_at_ms, Some(2_000));
+        assert_eq!(ok.last_attempt_ok, Some(true));
+        assert_eq!(ok.last_success_at_ms, Some(2_000));
+        assert_eq!(ok.last_failure_at_ms, Some(1_000));
+        assert_eq!(
+            ok.last_failure_code.as_deref(),
+            Some("server-backup.password")
+        );
+        assert_eq!(ok.backup_id.as_deref(), Some("scheduled-2000"));
+        assert_eq!(ok.verified, Some(true));
+        assert_eq!(ok.duration_ms, Some(34));
+
+        // 再次失败：保留上次成功信息与备份 ID，只更新失败字段；含秘密的失败码被丢弃。
+        record_backup_attempt(
+            &data_dir,
+            &BackupAttemptRecord {
+                attempt_at_ms: 3_000,
+                ok: false,
+                failure_code: Some("password=leak/secret".to_string()),
+                duration_ms: Some(5),
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let failed_again = load_backup_status(&data_dir);
+        assert_eq!(failed_again.last_attempt_at_ms, Some(3_000));
+        assert_eq!(failed_again.last_attempt_ok, Some(false));
+        assert_eq!(failed_again.last_success_at_ms, Some(2_000));
+        assert_eq!(failed_again.last_failure_at_ms, Some(3_000));
+        assert_eq!(failed_again.last_failure_code, None);
+        assert_eq!(failed_again.backup_id.as_deref(), Some("scheduled-2000"));
+        assert_eq!(failed_again.verified, Some(true));
+
+        let raw = fs::read_to_string(status_path(&data_dir)).unwrap();
+        assert!(!raw.contains("leak"));
+        assert!(!raw.contains("secret"));
+        assert_eq!(sanitize_status_label(Some("a b")), None);
+        assert_eq!(sanitize_status_label(Some("")), None);
+        assert_eq!(sanitize_status_label(Some(&"a".repeat(65))), None);
+        assert_eq!(
+            sanitize_status_label(Some(" backup-1 ")),
+            Some("backup-1".to_string())
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(status_path(&data_dir))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(mode, 0o600);
+            let dir_mode = fs::metadata(data_dir.join("ops"))
+                .unwrap()
+                .permissions()
+                .mode()
+                & 0o777;
+            assert_eq!(dir_mode, 0o700);
+        }
     }
 }

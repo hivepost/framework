@@ -1802,7 +1802,7 @@ const ADMIN_HTML: &str = r#"<!doctype html>
 
 <section id="ops-section" aria-labelledby="ops-heading" aria-busy="true">
   <h2 class="section-title" id="ops-heading">备份调度状态</h2>
-  <p class="hint">只读摘要：由本机定时备份脚本写入 <code>data_dir/ops/backup-status.json</code>；不显示密码、连接串或密钥。</p>
+  <p class="hint">只读摘要：由 <code>hivepost-server-ops backup-scheduled</code> 在每次定时备份后写入 <code>data_dir/ops/backup-status.json</code>；不显示密码、连接串或密钥。</p>
   <p id="backup-status-summary" class="hint" role="status">正在读取备份状态…</p>
 </section>
 

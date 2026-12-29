@@ -58,6 +58,7 @@
     restoreBackupName: '',
     restorePassword: '',
     restoreReport: null,
+    backupSchedule: null,
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -187,11 +188,13 @@
     var results = await Promise.all([
       api('GET', '/api/platform/admin/ops/backup-status'),
       api('GET', '/api/console/backups'),
-      api('GET', '/api/console/restore/plan')
+      api('GET', '/api/console/restore/plan'),
+      api('GET', '/api/console/backup-schedule')
     ]);
     state.backup = results[0];
     state.backups = (results[1] && results[1].backups) || [];
     state.restorePlan = (results[2] && results[2].plan) || null;
+    state.backupSchedule = results[3] || null;
     state.backupError = '';
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
@@ -1120,45 +1123,194 @@
     }
   }
 
+  function fallbackCopyText(text) {
+    try {
+      var ta = document.createElement('textarea');
+      ta.value = text;
+      ta.setAttribute('readonly', '');
+      ta.className = 'copy-fallback';
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = document.execCommand && document.execCommand('copy');
+      document.body.removeChild(ta);
+      return !!ok;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  function copyText(text, button) {
+    function finish(ok) {
+      if (ok) {
+        toast('已复制到剪贴板', 'success');
+        if (button) {
+          var old = button.textContent;
+          button.textContent = '已复制';
+          setTimeout(function () { button.textContent = old; }, 1400);
+        }
+      } else {
+        toast('复制失败，请手动选择文本复制', 'error');
+      }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(
+        function () { finish(true); },
+        function () { finish(fallbackCopyText(text)); }
+      );
+      return;
+    }
+    finish(fallbackCopyText(text));
+  }
+
+  function snippetBlock(title, text) {
+    var button = h('button', {
+      class: 'btn btn-sm', type: 'button', text: '复制',
+      onclick: function () { copyText(text, button); }
+    });
+    return h('div', { class: 'code-block' },
+      h('div', { class: 'code-head' }, h('span', { text: title }), button),
+      h('pre', { class: 'code-text', text: text })
+    );
+  }
+
+  async function saveSchedule(enabled, intervalHours, retention, button) {
+    if (button) button.disabled = true;
+    try {
+      state.backupSchedule = await api('POST', '/api/console/backup-schedule', {
+        enabled: !!enabled,
+        intervalHours: intervalHours,
+        retention: retention
+      });
+      toast('定时备份计划已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+      if (button) button.disabled = false;
+    }
+  }
+
+  function scheduleCard() {
+    var data = state.backupSchedule;
+    var card = h('section', { class: 'card' });
+    card.appendChild(h('h2', { class: 'card-title', text: '定时备份' }));
+    card.appendChild(h('p', {
+      class: 'card-desc',
+      text: '配置备份计划并由系统定时器调用 hivepost-server-ops backup-scheduled：创建备份 → 校验 → 写入备份状态 → 只清理超出保留份数的 scheduled-* 备份。控制台只保存计划声明，不保存口令、也不会直接改动系统服务。'
+    }));
+    if (!data) {
+      card.appendChild(h('p', { class: 'card-desc', text: '正在读取定时备份计划…' }));
+      return card;
+    }
+    var s = data.schedule || {};
+    var limits = data.limits || {};
+    var plan = data.plan || {};
+    var status = data.status || {};
+    var deploy = data.deploy || {};
+    var enabled = !!s.enabled;
+    var rows = [
+      h('div', { class: 'row' },
+        h('dt', { text: '计划状态' }),
+        h('dd', null, h('span', { class: 'badge ' + (enabled ? 'ok' : 'muted'), text: enabled ? '已启用' : '已停用' }))),
+      kvRow('执行间隔', (s.intervalHours || limits.defaultIntervalHours || 24) + ' 小时'),
+      kvRow('保留份数', (s.retention || limits.defaultRetention || 7) + ' 份'),
+      kvRow('下次预计', enabled ? (plan.nextDueAtMs ? formatTimestamp(plan.nextDueAtMs) + (plan.overdue ? '（已逾期）' : '') : '等待首次执行') : '—'),
+      h('div', { class: 'row' },
+        h('dt', { text: '最近尝试' }),
+        h('dd', null,
+          status.configured
+            ? h('span', null, h('span', { text: formatTimestamp(status.lastAttemptAtMs) }), ' ',
+                h('span', { class: 'badge ' + (status.lastAttemptOk === true ? 'ok' : 'warn'), text: status.lastAttemptOk === true ? '成功' : '失败' }))
+            : h('span', { class: 'badge muted', text: '尚无执行记录' }))),
+      kvRow('最近成功', formatTimestamp(status.lastSuccessAtMs)),
+      kvRow('最近失败', status.lastFailureAtMs ? formatTimestamp(status.lastFailureAtMs) + (status.lastFailureCode ? '（' + status.lastFailureCode + '）' : '') : '—'),
+      kvRow('备份 ID', status.backupId || '—'),
+      kvRow('校验', status.verified === true ? '已通过' : (status.verified === false ? '未通过' : '—')),
+      kvRow('耗时', typeof status.durationMs === 'number' ? status.durationMs + ' ms' : '—')
+    ];
+    card.appendChild(h('dl', { class: 'rows' }, rows));
+    (plan.warnings || []).forEach(function (text) {
+      card.appendChild(h('p', { class: 'schedule-warning', text: text }));
+    });
+
+    var enabledInput = h('input', { type: 'checkbox', id: 'schedule-enabled' });
+    enabledInput.checked = enabled;
+    var intervalInput = h('input', {
+      class: 'input', id: 'schedule-interval', type: 'number',
+      min: limits.minIntervalHours || 1, max: limits.maxIntervalHours || 168, step: 1
+    });
+    intervalInput.value = String(s.intervalHours || limits.defaultIntervalHours || 24);
+    var retentionInput = h('input', {
+      class: 'input', id: 'schedule-retention', type: 'number',
+      min: limits.minRetention || 1, max: limits.maxRetention || 30, step: 1
+    });
+    retentionInput.value = String(s.retention || limits.defaultRetention || 7);
+    var saveBtn = h('button', { class: 'btn primary btn-sm', type: 'submit', text: '保存计划' });
+    var form = h('form', {
+      onsubmit: function (event) {
+        event.preventDefault();
+        saveSchedule(enabledInput.checked, parseInt(intervalInput.value, 10), parseInt(retentionInput.value, 10), saveBtn);
+      }
+    },
+      h('div', { class: 'schedule-grid' },
+        h('div', { class: 'field' },
+          h('label', { class: 'check', for: 'schedule-enabled' }, enabledInput, h('span', { text: '启用定时备份计划' })),
+          h('span', { class: 'help', text: '仅声明计划并生成部署配置；实际执行取决于系统定时任务是否安装。' })),
+        h('div', { class: 'field' },
+          h('label', { for: 'schedule-interval', text: '间隔（小时）' }),
+          intervalInput,
+          h('span', { class: 'help', text: (limits.minIntervalHours || 1) + '–' + (limits.maxIntervalHours || 168) + '；推荐 6/12/24/48/72/168。' })),
+        h('div', { class: 'field' },
+          h('label', { for: 'schedule-retention', text: '保留份数' }),
+          retentionInput,
+          h('span', { class: 'help', text: (limits.minRetention || 1) + '–' + (limits.maxRetention || 30) + ' 份 scheduled-* 备份；不影响手动备份。' }))
+      ),
+      h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), saveBtn)
+    );
+    card.appendChild(form);
+
+    var details = h('details', { class: 'deploy-details' });
+    details.appendChild(h('summary', { text: '部署到系统定时任务（一键复制配置）' }));
+    if (!deploy.available) {
+      details.appendChild(h('p', { class: 'card-desc', text: deploy.reason || '当前模式无法生成部署配置。' }));
+    } else {
+      details.appendChild(h('p', {
+        class: 'card-desc',
+        text: '按下方配置安装系统定时任务；口令文件路径为 ' + (deploy.passwordFile || '站点 config/backup-password') + '，请自行在服务器上创建并限制权限。'
+      }));
+      if (deploy.systemdService) details.appendChild(snippetBlock('systemd · /etc/systemd/system/hivepost-backup.service', deploy.systemdService));
+      if (deploy.systemdTimer) details.appendChild(snippetBlock('systemd · /etc/systemd/system/hivepost-backup.timer', deploy.systemdTimer));
+      if (deploy.systemdEnable) details.appendChild(snippetBlock('systemd · 启用定时器', deploy.systemdEnable));
+      if (deploy.cron) details.appendChild(snippetBlock('cron（crontab -e）', deploy.cron));
+      else if (deploy.cronNote) details.appendChild(h('p', { class: 'help', text: deploy.cronNote }));
+      if (deploy.schtasks) details.appendChild(snippetBlock('Windows 任务计划（管理员终端）', deploy.schtasks));
+      else if (deploy.schtasksNote) details.appendChild(h('p', { class: 'help', text: deploy.schtasksNote }));
+      (deploy.notes || []).forEach(function (note) {
+        details.appendChild(h('p', { class: 'help', text: note }));
+      });
+    }
+    card.appendChild(details);
+    return card;
+  }
+
   function sectionBackup() {
     var o = state.overview || {};
     var canView = !!(o.account && o.account.instanceAdmin);
     var wrap = h('div', null);
-    var statusCard = h('section', { class: 'card' });
-    statusCard.appendChild(h('h2', { class: 'card-title', text: '备份状态' }));
-    statusCard.appendChild(h('p', { class: 'card-desc', text: '定时备份调度摘要（只读）：由运维脚本写入 data/ops/backup-status.json，不显示口令、连接串或密钥。' }));
     if (!canView) {
-      statusCard.appendChild(h('p', { class: 'card-desc', text: '仅实例管理员可查看与创建备份。' }));
-      wrap.appendChild(statusCard);
+      var denied = h('section', { class: 'card' });
+      denied.appendChild(h('h2', { class: 'card-title', text: '备份' }));
+      denied.appendChild(h('p', { class: 'card-desc', text: '仅实例管理员可查看与创建备份。' }));
+      wrap.appendChild(denied);
       return wrap;
     }
     if (state.backupError) {
-      statusCard.appendChild(h('p', { class: 'card-desc', text: '读取备份状态失败：' + state.backupError }));
-      wrap.appendChild(statusCard);
+      var errCard = h('section', { class: 'card' });
+      errCard.appendChild(h('h2', { class: 'card-title', text: '备份' }));
+      errCard.appendChild(h('p', { class: 'card-desc', text: '读取备份状态失败：' + state.backupError }));
+      wrap.appendChild(errCard);
       return wrap;
     }
-    var b = state.backup;
-    if (!b) {
-      statusCard.appendChild(h('p', { class: 'card-desc', text: '正在读取备份状态…' }));
-    } else if (!b.configured) {
-      statusCard.appendChild(h('dl', { class: 'rows' },
-        h('div', { class: 'row' }, h('dt', { text: '调度状态' }), h('dd', null, h('span', { class: 'badge muted', text: '未配置' })))
-      ));
-      statusCard.appendChild(h('p', { class: 'card-desc', text: '尚未发现有效的调度状态文件。可由运维脚本定时执行备份并写入 data/ops/backup-status.json；也可以在下方手动立即备份。' }));
-    } else {
-      var ok = b.lastAttemptOk === true;
-      var attemptBadge = h('span', { class: 'badge ' + (ok ? 'ok' : 'warn'), text: ok ? '成功' : '失败' });
-      var rows = [
-        h('div', { class: 'row' }, h('dt', { text: '最近尝试' }), h('dd', null, h('span', { text: formatTimestamp(b.lastAttemptAtMs) }), ' ', attemptBadge)),
-        kvRow('最近成功', formatTimestamp(b.lastSuccessAtMs)),
-        kvRow('最近失败', b.lastFailureAtMs ? formatTimestamp(b.lastFailureAtMs) + (b.lastFailureCode ? '（' + b.lastFailureCode + '）' : '') : '—'),
-        kvRow('备份 ID', b.backupId || '—'),
-        kvRow('校验', b.verified === true ? '已通过' : (b.verified === false ? '未通过' : '—')),
-        kvRow('耗时', typeof b.durationMs === 'number' ? b.durationMs + ' ms' : '—')
-      ];
-      statusCard.appendChild(h('dl', { class: 'rows' }, rows));
-    }
-    wrap.appendChild(statusCard);
+    wrap.appendChild(scheduleCard());
 
     var filesCard = h('section', { class: 'card' });
     filesCard.appendChild(h('h2', { class: 'card-title', text: '手动备份与下载' }));

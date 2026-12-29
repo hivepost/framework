@@ -84,6 +84,12 @@ HivePost Server 发行包
     只替换 data/ 与数据库里的平台/应用 schema；config/、themes/、plugins/、apps/、backups/、
     logs/ 保留。恢复前会自动创建安全备份 backups/pre-restore-<毫秒>，失败自动回滚。
   - 恢复后站点版本/数据库 schema 跟随备份，下次启动按覆盖升级规则自动迁移。
+  - 定时备份：控制台「设置 → 备份」保存备份计划（启用、间隔 1–168 小时、保留 1–30 份）并复制
+    部署配置（systemd timer / cron / Windows 任务计划）；口令单独放在本机口令文件（建议 600）。
+    系统定时器周期运行
+      hivepost-server-ops backup-scheduled --site-dir . --password-file <口令文件> --retention 7
+    自动备份、校验并更新 data/ops/backup-status.json（控制台备份卡展示计划与最近结果），
+    只清理超出保留份数的 scheduled-* 备份。
 
 English quickstart
 ------------------
@@ -109,3 +115,10 @@ and run `hivepost-server-ops restore-site backups/<name> --site-dir . --password
 database schemas are replaced; `config/`, `themes/`, `plugins/`, `apps/`, `backups/` and
 `logs/` are kept. A safety backup `backups/pre-restore-<ms>` is created first and used for
 automatic rollback on failure.
+
+Scheduled backups: Console -> Settings -> Backup saves a plan (enabled, interval 1-168 hours,
+retention 1-30) and generates copy-ready deployment snippets (systemd timer, cron, Windows
+`schtasks`); keep the backup password in a local password file (chmod 600). The timer runs
+`hivepost-server-ops backup-scheduled --site-dir . --password-file <file> --retention 7`, which
+creates and verifies a `backups/scheduled-<ms>/` backup, updates `data/ops/backup-status.json`
+(shown on the console backup card) and prunes only excess `scheduled-*` backups.
