@@ -62,6 +62,7 @@
     restoreReport: null,
     restoreError: null,
     backupSchedule: null,
+    smtp: null,
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -188,6 +189,7 @@
   async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
   async function loadFacts() { state.facts = await api('GET', '/api/facts?pageSize=50'); }
   async function loadSettings() { state.settings = await api('GET', '/api/console/settings'); }
+  async function loadSmtp() { state.smtp = await api('GET', '/api/console/smtp'); }
   async function loadProfile() {
     var data = await api('GET', '/api/platform/admin/instance/profile');
     state.profile = data;
@@ -227,6 +229,7 @@
         if (settingsAccount && settingsAccount.instanceAdmin) {
           try { await loadBackup(); state.backupError = ''; }
           catch (backupErr) { state.backupError = backupErr && backupErr.message ? backupErr.message : String(backupErr); }
+          try { await loadSmtp(); } catch (_) { state.smtp = null; }
           try { await loadProfile(); } catch (_) { state.profile = null; }
         }
       }
@@ -1034,9 +1037,9 @@
 
   function viewSettings() {
     var wrap = h('div', null, pageHead('系统', '设置', '站点资料、账号与运行环境。'));
-    var labels = { site: '站点与品牌', mode: '使用模式', maintenance: '维护模式', backup: '备份', account: '账号与安全', about: '关于' };
+    var labels = { site: '站点与品牌', mode: '使用模式', smtp: '邮件', maintenance: '维护模式', backup: '备份', account: '账号与安全', about: '关于' };
     var cats = h('div', { class: 'settings-cats' });
-    ['site', 'mode', 'maintenance', 'backup', 'account', 'about'].forEach(function (id) {
+    ['site', 'mode', 'smtp', 'maintenance', 'backup', 'account', 'about'].forEach(function (id) {
       cats.appendChild(h('button', {
         class: 'cat-btn' + (state.settingsCat === id ? ' is-active' : ''),
         type: 'button',
@@ -1046,7 +1049,8 @@
     });
     var panel = h('div', { class: 'settings-main' });
     if (state.settingsCat === 'site') panel.appendChild(sectionSite());
-    else if (state.settingsCat === 'mode') panel.appendChild(sectionMode());
+    else     if (state.settingsCat === 'mode') panel.appendChild(sectionMode());
+    else if (state.settingsCat === 'smtp') panel.appendChild(sectionSmtp());
     else if (state.settingsCat === 'maintenance') panel.appendChild(sectionMaintenance());
     else if (state.settingsCat === 'backup') panel.appendChild(sectionBackup());
     else if (state.settingsCat === 'account') panel.appendChild(sectionAccount());
@@ -1244,6 +1248,158 @@
       state.profile = await api('PUT', '/api/platform/admin/instance/profile', { installProfile: value });
       state.profileChoice = state.profile.installProfile || value;
       toast('已切换为「' + profileLabel(state.profile.installProfile) + '」模式（不删除数据）', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function sectionSmtp() {
+    var data = state.smtp;
+    if (!data) return loadingCard('正在读取邮件设置…');
+    var c = data.config || {};
+    var configured = !!data.configured;
+    var note = h('span', { class: 'saved-note', text: configured ? '配置已保存' : '尚未保存配置' });
+    function markDirty() { note.textContent = '有未保存的更改'; note.className = 'saved-note is-dirty'; }
+
+    var hostInput = h('input', { class: 'input', id: 'smtp-host', type: 'text', placeholder: 'smtp.example.com', autocomplete: 'off', spellcheck: 'false' });
+    hostInput.value = c.host || '';
+    var portInput = h('input', { class: 'input', id: 'smtp-port', type: 'number', min: '1', max: '65535', placeholder: '587' });
+    portInput.value = c.port || 587;
+    var securitySelect = h('select', { class: 'select', id: 'smtp-security' },
+      h('option', { value: 'starttls', text: 'STARTTLS（常用端口 587）' }),
+      h('option', { value: 'tls', text: 'SSL/TLS（常用端口 465）' }),
+      h('option', { value: 'none', text: '不加密（仅本机 / 内网中继）' })
+    );
+    securitySelect.value = c.security || 'starttls';
+    var userInput = h('input', { class: 'input', id: 'smtp-username', type: 'text', placeholder: '通常为完整邮箱地址', autocomplete: 'off', spellcheck: 'false' });
+    userInput.value = c.username || '';
+    var passInput = h('input', {
+      class: 'input', id: 'smtp-password', type: 'password', autocomplete: 'new-password',
+      placeholder: c.passwordSet ? '已保存，留空保持不变' : '未设置'
+    });
+    var clearInput = h('input', { type: 'checkbox', id: 'smtp-clear-password' });
+    clearInput.disabled = !c.passwordSet;
+    var fromAddrInput = h('input', { class: 'input', id: 'smtp-from-address', type: 'email', placeholder: 'noreply@example.com', autocomplete: 'off', spellcheck: 'false' });
+    fromAddrInput.value = c.fromAddress || '';
+    var fromNameInput = h('input', { class: 'input', id: 'smtp-from-name', type: 'text', placeholder: '站点通知', autocomplete: 'off' });
+    fromNameInput.value = c.fromName || '';
+
+    [hostInput, portInput, securitySelect, userInput, passInput, fromAddrInput, fromNameInput].forEach(function (el) {
+      el.addEventListener('input', markDirty);
+      el.addEventListener('change', markDirty);
+    });
+    clearInput.addEventListener('change', markDirty);
+
+    var form = h('form', { class: 'card', onsubmit: function (event) {
+      event.preventDefault();
+      saveSmtp({
+        host: hostInput.value.trim(),
+        port: parseInt(portInput.value, 10) || 0,
+        security: securitySelect.value,
+        username: userInput.value.trim(),
+        password: clearInput.checked ? '' : passInput.value,
+        clearPassword: clearInput.checked,
+        fromAddress: fromAddrInput.value.trim(),
+        fromName: fromNameInput.value.trim()
+      });
+    } },
+      h('h2', { class: 'card-title', text: 'SMTP 发件服务' }),
+      h('p', { class: 'card-desc', text: '用于发送测试邮件；后续的成员邀请、口令重置与备份失败通知也会通过这里发出。密码只保存在站点数据目录且不会回显。' }),
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'smtp-host', text: 'SMTP 服务器' }),
+          hostInput,
+          h('span', { class: 'help', text: '例如 smtp.example.com 或 smtp.qq.com' })
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'smtp-port', text: '端口' }),
+          portInput,
+          h('span', { class: 'help', text: '1–65535' })
+        )
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'smtp-security', text: '加密方式' }),
+        securitySelect,
+        h('span', { class: 'help', text: '优先选择 STARTTLS 或 SSL/TLS；不加密仅适用于本机或可信内网中继。' })
+      ),
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'smtp-username', text: '用户名' }),
+          userInput,
+          h('span', { class: 'help', text: '可留空（无认证中继）；多数服务商需填写邮箱地址或账号。' })
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'smtp-password', text: '密码 / 授权码' }),
+          passInput,
+          h('span', { class: 'help', text: c.passwordSet ? '已保存密码；留空保存会保持不变。' : '结合用户名一起填写。' }),
+          h('label', { class: 'check', for: 'smtp-clear-password' }, clearInput, h('span', { text: '清除已保存的密码' }))
+        )
+      ),
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'smtp-from-address', text: '发件人地址' }),
+          fromAddrInput,
+          h('span', { class: 'help', text: '需与 SMTP 服务商允许的发件域一致。' })
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'smtp-from-name', text: '发件人名称（可选）' }),
+          fromNameInput,
+          h('span', { class: 'help', text: '显示在收件人邮件列表里，留空只显示地址。' })
+        )
+      ),
+      h('div', { class: 'card-foot' },
+        note,
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn primary', type: 'submit', text: '保存邮件设置' })
+      )
+    );
+
+    var testTo = h('input', { class: 'input', id: 'smtp-test-to', type: 'email', placeholder: 'you@example.com', autocomplete: 'off', spellcheck: 'false' });
+    var testNote = h('span', { class: 'saved-note', text: configured ? '使用已保存的配置发送' : '请先保存配置' });
+    var testBtn = h('button', { class: 'btn', type: 'submit', text: '发送测试邮件' });
+    testBtn.disabled = !configured;
+    var testForm = h('form', { class: 'card', onsubmit: async function (event) {
+      event.preventDefault();
+      var to = testTo.value.trim();
+      if (!to) { toast('请填写收件人邮箱', 'error'); return; }
+      var oldLabel = testBtn.textContent;
+      testBtn.disabled = true;
+      testBtn.textContent = '正在发送…';
+      testNote.className = 'saved-note';
+      testNote.textContent = '正在连接 SMTP 服务器…';
+      try {
+        var res = await api('POST', '/api/console/smtp/test', { to: to });
+        testNote.textContent = '已发送至 ' + (res && res.to ? res.to : to) + '（Message-ID ' + (res && res.messageId ? res.messageId : '—') + '）';
+        toast('测试邮件已发送', 'success');
+      } catch (err) {
+        testNote.textContent = (err && err.message) || '发送失败';
+        toast((err && err.message) || '发送失败', 'error');
+      } finally {
+        testBtn.textContent = oldLabel;
+        testBtn.disabled = !(state.smtp && state.smtp.configured);
+      }
+    } },
+      h('h2', { class: 'card-title', text: '发送测试邮件' }),
+      h('p', { class: 'card-desc', text: '保存配置后向指定邮箱发送一封纯文本测试邮件，用于确认服务器、加密与认证是否可用。' }),
+      h('div', { class: 'field' },
+        h('label', { for: 'smtp-test-to', text: '收件人邮箱' }),
+        testTo,
+        h('span', { class: 'help', text: '测试邮件主题会带上当前站点名称，不会包含密码。' })
+      ),
+      h('div', { class: 'card-foot' },
+        testNote,
+        h('span', { class: 'spacer' }),
+        testBtn
+      )
+    );
+    return h('div', null, form, testForm);
+  }
+
+  async function saveSmtp(payload) {
+    try {
+      state.smtp = await api('POST', '/api/console/smtp', payload);
+      toast('邮件设置已保存', 'success');
       render();
     } catch (err) {
       toast(err.message, 'error');

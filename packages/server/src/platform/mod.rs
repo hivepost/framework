@@ -18,6 +18,7 @@ pub mod password_policy;
 pub mod quota;
 pub mod recovery_rate;
 pub mod site_backup;
+pub mod smtp;
 pub mod totp;
 pub mod web;
 pub mod workspace;

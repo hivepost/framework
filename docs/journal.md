@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2s SMTP 宿主服务与测试发送（服务层基础）
+- 做了什么：新增 `packages/server/src/platform/smtp.rs`（配置校验与只写不回显口令、`settings_view`、RFC 2822/2047 纯文本邮件构造、阻塞式 SMTP 客户端：不加密 / STARTTLS / SSL-TLS，`native-tls` 证书校验，AUTH PLAIN/LOGIN，点转义与超时，错误码 `smtp.config/connect/tls/auth/rejected/protocol/timeout`，错误与审计不含口令或认证载荷）；`console.rs` 将 `smtp` 存入 `data/console/settings.json`（Unix 0600），新增 `GET/POST /api/console/smtp` 与 `POST /api/console/smtp/test`（仅实例管理员 + CSRF，留空口令保持原值，清空用户名同时清口令，审计 `console.smtp.update` / `console.smtp.test`）；`console.js/css` 设置新增「邮件」分类（服务器/端口/加密/用户名密码/发件人表单 + 测试发送卡，两列栅格窄屏折叠）；README 中英同步。
+- 验证：新增 smtp 单测 7 项与控制台集成测试 `console_smtp_settings_and_test_send`（本地假 SMTP：保存不回显、测试发送收信正文/头校验、留空保密码、认证失败 502 不含密码、缺 STARTTLS 明确 `smtp.tls`、清口令、成员 403、缺 CSRF 403、未配置 409）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：接邀请/口令重置/备份失败通知复用 SMTP 服务；按基线 §6 继续通用任务/事件调度。
+
 ## 2026-12-30 · 1D-2r 架构基线文档（定位 / 参考系 / 升级 / 完成判据）
 - 做了什么：新增 `docs/architecture-baseline.md`：明确双面服务器定位（对外服务面 + 对内 Agent，Agent 为第一方系统应用跑在扩展契约上）、三数据平面与两套身份、WordPress 与 Halo 参考系分工（只借功能模型/交互，不照搬实现与历史包袱）、14 项架构基线表（决定 + 现状/代码位置）、WordPress 式升级系统（回滚点=宿主内部 DB+文件快照不依赖备份口令；自动更新默认关仅安全更新可选；更新源只认官方签名源+手动离线包；8 步事务流程与验收用例）、架构完成 5 条判据、推进顺序与不做清单。
 - 验证：docs-only 变更；边界门禁、`git diff --check`、fmt / clippy `-D warnings`、`cargo test --workspace`（真实 PG）364 passed / 0 failed / 1 ignored 全绿。

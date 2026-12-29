@@ -10,6 +10,7 @@ use super::backup_schedule::{self, BackupScheduleConfig};
 use super::backup_status::load_backup_status;
 use super::logging::RequestContext;
 use super::site_backup;
+use super::smtp;
 use super::web::PlatformWebState;
 use super::workspace::{audit_workspace, json_error, kernel_error_response, workspace_access};
 use axum::extract::{Path as AxumPath, State};
@@ -52,6 +53,9 @@ struct ConsoleSettingsFile {
     /// 定时备份调度配置（仅声明计划；实际执行由系统定时器调用 ops backup-scheduled）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backup_schedule: Option<BackupScheduleConfig>,
+    /// SMTP 宿主服务配置（口令只写不回显；用于测试发送与后续系统通知）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    smtp: Option<smtp::SmtpConfig>,
 }
 
 fn default_schema() -> u32 {
@@ -112,6 +116,12 @@ fn save_settings(data_dir: &Path, settings: &ConsoleSettingsFile) -> Result<(), 
     let body = serde_json::to_vec_pretty(settings).map_err(|e| format!("序列化设置失败：{e}"))?;
     let tmp = path.with_extension("json.tmp");
     fs::write(&tmp, body).map_err(|e| format!("写入设置失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        // 设置文件可能包含 SMTP 口令等敏感值：仅宿主用户可读写。
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
     fs::rename(&tmp, &path).map_err(|e| format!("替换设置文件失败：{e}"))?;
     Ok(())
 }
@@ -179,6 +189,8 @@ pub fn routes() -> Router<PlatformWebState> {
             get(settings_get).post(settings_set),
         )
         .route("/api/console/maintenance", post(maintenance_set))
+        .route("/api/console/smtp", get(smtp_get).post(smtp_set))
+        .route("/api/console/smtp/test", post(smtp_test))
         .route(
             "/api/console/backup-schedule",
             get(backup_schedule_get).post(backup_schedule_set),
@@ -326,6 +338,183 @@ async fn maintenance_set(
     )
     .await;
     Json(settings_view(&state.data_dir)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SmtpSettingsRequest {
+    host: String,
+    port: u16,
+    security: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    clear_password: bool,
+    from_address: String,
+    #[serde(default)]
+    from_name: Option<String>,
+}
+
+async fn smtp_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可查看邮件设置")
+    {
+        return response;
+    }
+    let config = load_settings(&state.data_dir).smtp;
+    Json(smtp::settings_view(config.as_ref())).into_response()
+}
+
+/// 保存 SMTP 设置（仅实例管理员 + CSRF）：口令只写不回显；清空用户名会同时清除口令。
+async fn smtp_set(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<SmtpSettingsRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可修改邮件设置")
+    {
+        return response;
+    }
+    let mut next = load_settings(&state.data_dir);
+    let config = match smtp::apply_settings(
+        next.smtp.as_ref(),
+        smtp::SmtpSettingsInput {
+            host: request.host,
+            port: request.port,
+            security: request.security,
+            username: request.username,
+            password: request.password,
+            clear_password: request.clear_password,
+            from_address: request.from_address,
+            from_name: request.from_name,
+        },
+    ) {
+        Ok(config) => config,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, "console.smtp", message),
+    };
+    next.schema = CONSOLE_SETTINGS_SCHEMA;
+    next.smtp = Some(config.clone());
+    if let Err(message) = save_settings(&state.data_dir, &next) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", message);
+    }
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            "console.smtp.update",
+            "success",
+            Some(&request_ctx.request_id),
+            Some("smtp"),
+            Some(&config.host),
+            json!({
+                "host": config.host,
+                "port": config.port,
+                "security": config.security.as_str(),
+                "usernameSet": config.username.is_some(),
+                "passwordSet": config.password.is_some(),
+                "fromAddress": config.from_address,
+            }),
+        )
+        .await;
+    Json(smtp::settings_view(Some(&config))).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SmtpTestRequest {
+    to: String,
+}
+
+/// 使用已保存的 SMTP 配置发送测试邮件（仅实例管理员 + CSRF）；不接收临时口令。
+async fn smtp_test(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<SmtpTestRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可发送测试邮件")
+    {
+        return response;
+    }
+    let to = request.to.trim().to_string();
+    if !smtp::is_valid_email(&to) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.smtp",
+            "收件人邮箱格式不合法",
+        );
+    }
+    let Some(config) = load_settings(&state.data_dir).smtp else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "console.smtp-unconfigured",
+            "请先保存 SMTP 设置后再发送测试邮件",
+        );
+    };
+    let site_name = effective_site_name(&state.data_dir);
+    let mail = smtp::build_test_mail(&site_name, &to, smtp::now_unix_secs());
+    let subject = mail.subject.clone();
+    let outcome = tokio::task::spawn_blocking(move || smtp::send_mail(&config, &mail)).await;
+    match outcome {
+        Ok(Ok(message_id)) => {
+            state
+                .auth
+                .record_instance_audit(
+                    Some(&session.account_id),
+                    "account",
+                    "console.smtp.test",
+                    "success",
+                    Some(&request_ctx.request_id),
+                    Some("smtp"),
+                    Some(&to),
+                    json!({ "to": &to, "messageId": &message_id }),
+                )
+                .await;
+            Json(json!({
+                "ok": true,
+                "to": &to,
+                "messageId": &message_id,
+                "subject": &subject,
+            }))
+            .into_response()
+        }
+        Ok(Err(error)) => {
+            state
+                .auth
+                .record_instance_audit(
+                    Some(&session.account_id),
+                    "account",
+                    "console.smtp.test",
+                    "fail",
+                    Some(&request_ctx.request_id),
+                    Some("smtp"),
+                    Some(&to),
+                    json!({ "to": &to, "reason": error.code }),
+                )
+                .await;
+            let status = if error.code == "smtp.config" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            json_error(
+                status,
+                "console.smtp-send",
+                format!("测试邮件发送失败（{}）：{}", error.code, error.message),
+            )
+        }
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "console.smtp-send",
+            "测试邮件发送任务失败",
+        ),
+    }
 }
 
 /// 定时备份调度视图：配置 + 限制 + 最近状态 + 计划判断 + 可复制的部署片段（不含口令）。

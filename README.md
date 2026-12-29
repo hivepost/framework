@@ -62,7 +62,7 @@ themes). Interfaces, layout, and module boundaries may still change.
 - `packages/workspace-core` — workspace encryption/device/object primitives.
 - `packages/workspace-wasm` — WASM build of workspace primitives for browser clients.
 - `packages/host` — generic host/shell: site layout & config, app manifest catalog, theme assembly, HTTP host API, generic product shell assets (`workbench/`).
-- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), workspace app (`/`: workspaces, vault, records, devices, members; single login at `/login`), admin-only site console (`/console` for instance admins: overview, content, themes, plugins/apps with read-only and confirmed write bridges such as `users.manage`, settings incl. usage mode/install profile preview cards, maintenance mode, scheduled backup plan (deploy snippets for systemd timer/cron/schtasks) with status/create/download, restore wizard (import/verify/plan) and optional 2FA (TOTP binding with local QR code; logins ask for a 6-digit code once enabled), command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
+- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), workspace app (`/`: workspaces, vault, records, devices, members; single login at `/login`), admin-only site console (`/console` for instance admins: overview, content, themes, plugins/apps with read-only and confirmed write bridges such as `users.manage`, settings incl. usage mode/install profile preview cards, SMTP mail settings with test send, maintenance mode, scheduled backup plan (deploy snippets for systemd timer/cron/schtasks) with status/create/download, restore wizard (import/verify/plan) and optional 2FA (TOTP binding with local QR code; logins ask for a 6-digit code once enabled), command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
 - `xtask` — repository tooling: validates the site template and builds the deterministic server zip distribution (`cargo run -p xtask -- package-server`).
 
 ## Quick start (site directory, WordPress-style)
@@ -111,6 +111,18 @@ kernel state (`align_state`). The site name (written to `config/hivepost.json` b
 overridable in console settings) is shown on the login page, workspace home, instance admin page and
 console titles; enabling maintenance mode adds a notice to the login page and returns 503 to
 non-instance-admins.
+
+### Mail (SMTP)
+
+- Console → Settings → Mail saves the host SMTP service: server host/port, encryption
+  (`none` / `starttls` / `tls`), optional username + password (AUTH PLAIN/LOGIN), sender address
+  and sender name. The password is stored in `data/console/settings.json` (0600 on Unix), is
+  never returned by the API (only `passwordSet`), and is not echoed in errors or audit detail;
+  leaving it blank on save keeps the stored value, and clearing the username clears the password.
+- "Send test email" posts `POST /api/console/smtp/test` (instance admin + CSRF) and sends a
+  plain-text test message through the saved configuration (subject carries the site name), so
+  connectivity, TLS and authentication can be verified before invites, password resets and
+  backup-failure notifications reuse the same service.
 
 ### Backup and restore
 
@@ -232,7 +244,12 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
 - `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
 
-只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回 `/`），普通成员登录后进入工作区应用 `/`（管理员也可从控制台侧栏「打开工作区」进入）。控制台左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；`Ctrl/⌘ K` 命令面板与亮/暗切换。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
+只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回 `/`），普通成员登录后进入工作区应用 `/`（管理员也可从控制台侧栏「打开工作区」进入）。控制台左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、邮件（SMTP 服务器/端口/加密方式/用户名与密码/发件人，密码只写不回显，可发送纯文本测试邮件）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；`Ctrl/⌘ K` 命令面板与亮/暗切换。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
+
+### 邮件（SMTP）
+
+- 控制台「设置 → 邮件」保存宿主 SMTP 发件服务：服务器地址/端口、加密方式（不加密 / STARTTLS / SSL-TLS）、可选用户名与密码（AUTH PLAIN / LOGIN）、发件人地址与发件人名称。密码保存在 `data/console/settings.json`（Unix 上 0600），接口只返回 `passwordSet` 不回显密码，错误与审计也不含密码；保存时留空口令保持不变，清空用户名会同时清除口令。
+- 「发送测试邮件」调用 `POST /api/console/smtp/test`（仅实例管理员 + CSRF），用已保存配置发出纯文本测试邮件（主题带当前站点名），用于先验证连通性、加密与认证；后续成员邀请、口令重置、备份失败与升级通知复用同一发件服务。
 
 ### 备份与恢复
 
