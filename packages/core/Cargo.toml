@@ -1,6 +1,6 @@
 [package]
 name = "hivepost-core"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "HivePost kernel: facts, manifest, capability broker, action gate, context, vault and reference hosts"
 publish = false

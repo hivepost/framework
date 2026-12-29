@@ -1,6 +1,6 @@
 [package]
 name = "hivepost-workspace-core"
-version = "0.3.1"
+version = "0.3.2"
 edition = "2021"
 description = "HivePost 工作区 E2EE 纯格式与密码学核心（ADR 0102/0107）：无宿主持久化/网络依赖，可编译 native 与 wasm32"
 publish = false
