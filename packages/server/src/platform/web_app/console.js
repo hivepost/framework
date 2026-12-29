@@ -1587,26 +1587,194 @@
     return card;
   }
 
+  function openTotpDialog(alreadyEnabled) {
+    var backdrop = h('div', { class: 'modal-backdrop', role: 'presentation' });
+    var dialog = h('div', {
+      class: 'modal modal-totp', role: 'dialog', 'aria-modal': 'true',
+      'aria-label': alreadyEnabled ? '重新绑定两步验证' : '绑定两步验证'
+    });
+    backdrop.appendChild(dialog);
+    function close() {
+      document.removeEventListener('keydown', onKey);
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    }
+    function onKey(event) {
+      if (event.key === 'Escape') { event.preventDefault(); close(); }
+    }
+    document.addEventListener('keydown', onKey);
+    backdrop.addEventListener('mousedown', function (event) {
+      if (event.target === backdrop) close();
+    });
+
+    function renderStep1() {
+      clear(dialog);
+      dialog.appendChild(h('h2', {
+        class: 'modal-title',
+        text: alreadyEnabled ? '重新绑定两步验证' : '绑定两步验证'
+      }));
+      dialog.appendChild(h('p', {
+        class: 'modal-desc',
+        text: alreadyEnabled
+          ? '为确认本人操作，请重新输入当前登录密码，并输入当前验证器 6 位验证码或恢复码。'
+          : '为确认本人操作，请重新输入当前登录密码（服务器只校验不保存，不是新密码）。'
+      }));
+      var pwInput = h('input', {
+        class: 'input', id: 'totp-dialog-password', type: 'password',
+        maxlength: 128, autocomplete: 'current-password'
+      });
+      var codeInput = alreadyEnabled
+        ? h('input', {
+            class: 'input', id: 'totp-dialog-existing-code', type: 'text',
+            maxlength: 32, autocomplete: 'one-time-code', placeholder: '当前 6 位验证码或恢复码'
+          })
+        : null;
+      var errorLine = h('p', { class: 'modal-error', role: 'alert' });
+      var submitBtn = h('button', { class: 'btn primary', type: 'button', text: '验证并生成二维码' });
+      var cancelBtn = h('button', { class: 'btn ghost', type: 'button', text: '取消', onclick: close });
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'totp-dialog-password', text: '当前登录密码（重新认证，不是新密码）' }),
+        pwInput));
+      if (codeInput) {
+        dialog.appendChild(h('div', { class: 'field' },
+          h('label', { for: 'totp-dialog-existing-code', text: '当前 TOTP 验证码或恢复码（重新绑定必填）' }),
+          codeInput));
+      }
+      dialog.appendChild(errorLine);
+      dialog.appendChild(h('div', { class: 'card-foot modal-foot' },
+        h('span', { class: 'spacer' }), cancelBtn, submitBtn));
+
+      function submit() {
+        var password = pwInput.value;
+        if (!password) { errorLine.textContent = '请输入当前登录密码'; return; }
+        var payload = { password: password };
+        if (codeInput) payload.code = codeInput.value.trim();
+        errorLine.textContent = '';
+        submitBtn.disabled = true;
+        submitBtn.textContent = '正在生成…';
+        api('POST', '/api/auth/totp/setup', payload).then(function (enrollment) {
+          renderStep2(enrollment || {});
+        }).catch(function (err) {
+          submitBtn.disabled = false;
+          submitBtn.textContent = '验证并生成二维码';
+          errorLine.textContent = (err && err.message) || String(err);
+        });
+      }
+      submitBtn.addEventListener('click', submit);
+      pwInput.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); submit(); }
+      });
+      if (codeInput) {
+        codeInput.addEventListener('keydown', function (event) {
+          if (event.key === 'Enter') { event.preventDefault(); submit(); }
+        });
+      }
+      pwInput.focus();
+    }
+
+    function renderStep2(enrollment) {
+      clear(dialog);
+      dialog.appendChild(h('h2', { class: 'modal-title', text: '扫码绑定两步验证' }));
+      dialog.appendChild(h('p', {
+        class: 'modal-desc',
+        text: '用认证器 App 扫描二维码（本地生成，不联网）；也可手动输入密钥。一次性恢复码仅本次显示，请离线保存。'
+      }));
+      if (enrollment.qrSvg) {
+        dialog.appendChild(h('img', {
+          id: 'totp-dialog-qr', class: 'totp-qr', alt: 'TOTP 绑定二维码',
+          width: 200, height: 200,
+          src: 'data:image/svg+xml;charset=utf-8,' + encodeURIComponent(enrollment.qrSvg)
+        }));
+      }
+      var copyBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: '复制密钥',
+        onclick: function () { copyText(enrollment.secret || '', copyBtn); }
+      });
+      dialog.appendChild(h('div', { class: 'totp-secret-row' },
+        h('div', { class: 'totp-secret-main' },
+          h('span', { class: 'totp-label', text: '手动密钥（base32）' }),
+          h('code', { class: 'totp-code', text: enrollment.secret || '' })),
+        copyBtn));
+      if (enrollment.otpauthUri) {
+        dialog.appendChild(h('details', { class: 'totp-more' },
+          h('summary', { text: 'otpauth URI' }),
+          h('code', { class: 'totp-code', text: enrollment.otpauthUri })));
+      }
+      var recovery = enrollment.recoveryCodes || [];
+      if (recovery.length) {
+        dialog.appendChild(h('details', { class: 'totp-more' },
+          h('summary', { text: '一次性恢复码（' + recovery.length + ' 个，仅本次显示）' }),
+          h('ul', { class: 'totp-recovery' }, recovery.map(function (code) {
+            return h('li', null, h('code', { class: 'totp-code', text: code }));
+          }))));
+      }
+      var codeInput = h('input', {
+        class: 'input', id: 'totp-dialog-confirm-code', type: 'text',
+        maxlength: 8, inputmode: 'numeric', autocomplete: 'one-time-code',
+        placeholder: '6 位验证码'
+      });
+      var errorLine = h('p', { class: 'modal-error', role: 'alert' });
+      var confirmBtn = h('button', { class: 'btn primary', type: 'button', text: '确认绑定' });
+      var cancelBtn = h('button', { class: 'btn ghost', type: 'button', text: '取消', onclick: close });
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'totp-dialog-confirm-code', text: '输入认证器当前 6 位验证码以确认绑定' }),
+        codeInput));
+      dialog.appendChild(errorLine);
+      dialog.appendChild(h('div', { class: 'card-foot modal-foot' },
+        h('span', { class: 'spacer' }), cancelBtn, confirmBtn));
+
+      function confirm() {
+        var code = codeInput.value.trim();
+        if (!code) { errorLine.textContent = '请输入 6 位验证码'; return; }
+        errorLine.textContent = '';
+        confirmBtn.disabled = true;
+        confirmBtn.textContent = '正在确认…';
+        api('POST', '/api/auth/totp/confirm', { code: code }).then(function () {
+          close();
+          toast('两步验证已启用', 'success');
+          return loadOverview().catch(function () {}).then(function () { render(); });
+        }).catch(function (err) {
+          confirmBtn.disabled = false;
+          confirmBtn.textContent = '确认绑定';
+          errorLine.textContent = (err && err.message) || String(err);
+        });
+      }
+      confirmBtn.addEventListener('click', confirm);
+      codeInput.addEventListener('keydown', function (event) {
+        if (event.key === 'Enter') { event.preventDefault(); confirm(); }
+      });
+      codeInput.focus();
+    }
+
+    document.body.appendChild(backdrop);
+    renderStep1();
+  }
+
   function sectionAccount() {
     var o = state.overview || {};
     var account = o.account || {};
     var ws = o.workspace || {};
     var links = o.links || {};
+    var totpEnabled = !!account.totpEnabled;
     var dl = h('dl', { class: 'rows' },
       kvRow('用户名', account.username || root.getAttribute('data-user') || '—'),
       kvRow('显示名称', account.displayName || '—'),
       kvRow('工作区', ws.name || '—', roleLabel(ws.role)),
       kvRow('实例管理员', account.instanceAdmin ? '是' : '否'),
-      kvRow('两步验证（TOTP）', account.totpEnabled ? '已开启' : '未开启')
+      kvRow('两步验证（TOTP）', totpEnabled ? '已开启' : '未开启')
     );
     var buttons = [];
+    buttons.push(h('button', {
+      class: 'btn btn-sm', type: 'button', id: 'account-totp-bind',
+      text: totpEnabled ? '重新绑定两步验证' : '绑定两步验证',
+      onclick: function () { openTotpDialog(totpEnabled); }
+    }));
     if (account.instanceAdmin && links.instanceAdmin) {
       buttons.push(h('a', { class: 'btn btn-sm', href: links.instanceAdmin }, '进入实例管理'));
     }
     buttons.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '退出登录', onclick: logout }));
     return h('section', { class: 'card' },
       h('h2', { class: 'card-title', text: '账号与安全' }),
-      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；账号管理在实例管理页进行。' }),
+      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；两步验证（TOTP）可在此绑定或重新绑定，点击后需重新输入登录密码确认本人操作。修改登录密码与更多安全设置在工作台「账号与安全」。' }),
       dl,
       h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), buttons)
     );

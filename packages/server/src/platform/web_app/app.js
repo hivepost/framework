@@ -75,6 +75,7 @@
     loading: false,
     restricted: null,
     totpEnrollment: null,
+    totpSetupOpen: false,
   };
   var wasm = null;
   var idleTimer = null;
@@ -2177,7 +2178,10 @@
     if (!elements.status) renderShell();
     if (elements.lockButton) elements.lockButton.hidden = !local.unlocked;
     if (elements.logoutButton) elements.logoutButton.hidden = false;
-    if (!local.unlocked) local.totpEnrollment = null;
+    if (!local.unlocked) {
+      local.totpEnrollment = null;
+      local.totpSetupOpen = false;
+    }
     var restricted = Boolean(local.restricted);
     if (elements.securityPanel) {
       elements.securityPanel.hidden = false;
@@ -5549,7 +5553,7 @@
         h("p", {
           className: "error",
           role: "alert",
-          text: "实例管理员必须完成 TOTP 2FA 绑定后才能继续使用其他功能。请在下方生成绑定密钥，用认证器 App 添加后输入 6 位验证码确认。",
+          text: "实例管理员必须完成 TOTP 2FA 绑定后才能继续使用其他功能。请在下方点击「绑定 TOTP 两步验证」，按提示重新输入登录密码确认后扫码绑定。",
         })
       );
     }
@@ -5718,6 +5722,7 @@
             try {
               await apiJson("POST", "/api/auth/totp/confirm", { code: code });
               local.totpEnrollment = null;
+              local.totpSetupOpen = false;
               session.totpEnabled = true;
               session.totpSetupRequired = false;
               if (local.restricted === "totp") {
@@ -5745,6 +5750,29 @@
         )
       );
       elements.securityPanel.appendChild(confirmForm);
+    } else if (!local.totpSetupOpen) {
+      elements.securityPanel.appendChild(
+        h("p", {
+          className: "hint",
+          text: "点击下方按钮开始绑定；为确认本人操作，下一步会要求再次输入登录密码（服务器只校验不保存）。",
+        })
+      );
+      elements.securityPanel.appendChild(
+        h(
+          "div",
+          { className: "actions" },
+          h("button", {
+            type: "button",
+            id: "security-totp-open",
+            text: session.totpEnabled ? "重新绑定 TOTP 两步验证" : "绑定 TOTP 两步验证",
+            onclick: function () {
+              setError("");
+              local.totpSetupOpen = true;
+              renderSecurityPanel();
+            },
+          })
+        )
+      );
     } else {
       var totpPw = h("input", {
         id: "security-totp-password",
@@ -5777,6 +5805,16 @@
             type: "submit",
             id: "security-totp-setup-submit",
             text: session.totpEnabled ? "重新生成绑定密钥" : "生成 TOTP 绑定密钥",
+          }),
+          h("button", {
+            type: "button",
+            id: "security-totp-cancel",
+            text: "取消",
+            onclick: function () {
+              setError("");
+              local.totpSetupOpen = false;
+              renderSecurityPanel();
+            },
           })
         )
       );
@@ -5800,6 +5838,7 @@
               var payload = { password: password };
               if (code) payload.code = code;
               local.totpEnrollment = await apiJson("POST", "/api/auth/totp/setup", payload);
+              local.totpSetupOpen = false;
               setStatus("已生成一次性 TOTP 绑定材料；请添加并输入验证码确认。", "ok");
               renderSecurityPanel();
             } catch (error) {

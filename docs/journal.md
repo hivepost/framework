@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2l 两步验证入口移入设置 + 点击绑定后才重新认证
+- 做了什么：控制台「设置 → 账号与安全」卡新增两步验证入口按钮（未开启「绑定两步验证」/已开启「重新绑定两步验证」）；点击弹出分步对话框——第 1 步重新输入当前登录密码（已启用时还需当前验证码/恢复码）→ `POST /api/auth/totp/setup`；第 2 步显示本地生成二维码（`data:image/svg+xml`）、可复制手动密钥、折叠的 otpauth URI 与一次性恢复码，输入 6 位码确认 → `POST /api/auth/totp/confirm` 后刷新总览并提示成功；`/app`（含首次强制引导）的账号与安全面板改为先显示「绑定/重新绑定 TOTP 两步验证」按钮，点击后才展开重新认证表单（可取消），提交成功后才展示二维码与确认表单；引导文案同步改为提示点击按钮；console.css 增绑定对话框/二维码/密钥/恢复码样式。
+- 验证：后端接口与 1D-2k 集成测试不变；`node --check` console.js/app.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：把二维码控制台流程在演示站点实测；发件/通知设置或备份删除清理；需要发布时说一声统一 bump 五包并打 tag（`v0.3.3` 含 1D-2g/2h/2i/2j/2k/2l）。
+
 ## 2026-12-29 · 1D-2k TOTP 绑定二维码 + 登录密码说明
 - 做了什么：新增依赖 `qrcode = { version = "0.14", default-features = false, features = ["svg"] }`；`totp::otpauth_qr_svg` 本地把 `otpauth://` URI 渲染为 ≥200px 的 SVG 二维码（仅图形，不含 URI/密钥明文/脚本/外部图片，超容量返回 `None`）；`/api/auth/totp/setup` 响应新增 `qrSvg`（与 `secret`/`otpauthUri` 同为一次性绑定材料，不写日志/审计）；app.js 绑定材料区显示二维码（`data:image/svg+xml` `<img>`，CSP `img-src data:` 放行）并保留手动密钥/URI；app.css 增 `.totp-qr`；文案澄清——修改口令区注明「当前口令/新口令都是登录密码，不改可留空跳过」，TOTP 区标签改为「登录密码（重新认证，不是新密码）」并补充说明：已登录仍重输密码属于 GitHub/Google/AWS 等敏感账号操作的二次确认惯例（防止离开电脑时被他人绑定/替换 2FA），服务器只校验不保存；README 中英补 TOTP 二维码绑定。
 - 测试：totp 单测新增 `otpauth_qr_svg_is_local_svg_without_uri_text_or_scripts`（本地 SVG、无 `otpauth`/`owner`/`secret=`/`<script`/`<image`、超长 5000 字节返回 None）；`console_settings` 第 1 步 TOTP setup 断言 `qrSvg` 为完整 SVG、含 `viewBox`、无脚本/外部图/明文 URI。`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` app.js/console.js 通过；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。

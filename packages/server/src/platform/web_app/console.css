@@ -382,3 +382,32 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
   white-space: pre; tab-size: 2;
 }
 .copy-fallback { position: fixed; left: -9999px; top: 0; opacity: 0; }
+
+
+/* 两步验证绑定对话框 */
+.modal-totp { max-width: 480px; max-height: calc(100vh - 40px); overflow: auto; }
+.modal-totp .field { margin-top: 12px; }
+.modal-error { min-height: 18px; margin: 10px 0 0; font-size: 12.5px; color: var(--danger); }
+.totp-qr {
+  display: block; margin: 12px auto 8px; padding: 8px;
+  width: 200px; height: 200px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: #ffffff;
+}
+.totp-secret-row {
+  display: flex; align-items: center; gap: 10px; margin-top: 8px;
+  padding: 8px 10px; border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.totp-secret-main { flex: 1; min-width: 0; }
+.totp-label { display: block; font-size: 11.5px; color: var(--ink-3); margin-bottom: 2px; }
+.totp-code {
+  display: block; font-family: var(--mono); font-size: 12px; line-height: 1.55;
+  color: var(--ink-2); overflow-wrap: anywhere;
+}
+.totp-more { margin-top: 10px; }
+.totp-more summary { cursor: pointer; font-size: 12.5px; color: var(--ink-3); }
+.totp-more .totp-code { margin-top: 6px; }
+.totp-recovery {
+  list-style: none; margin: 8px 0 0; padding: 0;
+  display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 4px 12px;
+}
