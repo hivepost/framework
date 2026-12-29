@@ -373,7 +373,7 @@ async fn platform_setup_login_rotation_logout_and_restart_persistence() {
         default_ws, "ws_default",
         "新安装不再创建 legacy_seed ws_default"
     );
-    assert_eq!(created["redirectTo"], "/app?onboarding=totp");
+    assert_eq!(created["redirectTo"], "/admin");
     assert_eq!(created["installProfile"], "personal");
     assert_eq!(created["defaultWorkspaceId"], default_ws);
     assert_eq!(created["agentWorkbench"]["selected"], true);
@@ -502,7 +502,7 @@ async fn platform_setup_login_rotation_logout_and_restart_persistence() {
     assert_eq!(me["installProfile"], "personal");
     assert_eq!(me["defaultWorkspaceId"], default_ws);
     assert_eq!(me["passwordChangeRequired"], false);
-    assert_eq!(me["totpSetupRequired"], false);
+    assert!(me.get("totpSetupRequired").is_none());
     assert_eq!(me["totpEnabled"], true);
     assert!(me.get("devAccount").is_none());
 
@@ -665,7 +665,7 @@ async fn platform_admin_path_roles_csrf_origin_host_and_content_type() {
         Some("/login?next=%2Fops-panel")
     );
     let (cookie, csrf, created) = setup_owner(port, "owner", "Maple-Vault-Pass-2026");
-    assert_eq!(created["redirectTo"], "/app?onboarding=totp");
+    assert_eq!(created["redirectTo"], admin_path);
     let (status, _head, body) = http_request(port, "GET", admin_path, &[("Cookie", &cookie)], None);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("实例管理后台"));

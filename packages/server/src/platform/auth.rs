@@ -133,8 +133,6 @@ pub struct PlatformSession {
     pub expires_at_ms: u64,
     /// 既有实例管理员（`password_policy_version < 1`）登录后必须按新策略改密。
     pub password_change_required: bool,
-    /// 实例管理员尚未确认 TOTP 时受保护接口返回 `auth.totp-setup-required`。
-    pub totp_setup_required: bool,
     pub totp_enabled: bool,
 }
 
@@ -585,7 +583,6 @@ impl PlatformAuth {
             expires_at_ms,
             password_change_required: instance_admin
                 && password_policy_version < PASSWORD_POLICY_VERSION,
-            totp_setup_required: instance_admin && !totp_enabled,
             totp_enabled,
         }))
     }
@@ -1516,10 +1513,10 @@ impl PlatformAuth {
                 })
             })
             .await??;
-        Ok(json!({ "totpEnabled": true, "totpSetupRequired": false }))
+        Ok(json!({ "totpEnabled": true }))
     }
 
-    /// 停用 TOTP（普通账号可选；需口令 + TOTP/恢复码重认证；强制管理员不可自助停用）。
+    /// 停用 TOTP（所有账号均可选；需当前口令 + TOTP/恢复码重认证）。
     pub async fn totp_disable(
         &self,
         session: &PlatformSession,
@@ -1528,12 +1525,6 @@ impl PlatformAuth {
         source: &str,
         request_id: &str,
     ) -> Result<Value, AuthError> {
-        if session.instance_admin {
-            return Err(AuthError::conflict(
-                "auth.totp-state",
-                "实例管理员必须保持 TOTP 启用；如需重置请联系运维执行 admin-reset-totp",
-            ));
-        }
         let bucket_key = throttle_bucket_key(&session.username, source);
         self.check_throttle(&bucket_key).await?;
         let Some(account) = self.find_account(&session.username).await? else {
@@ -1846,7 +1837,6 @@ impl PlatformAuth {
                         expires_at_ms: expires_at_ms.max(0) as u64,
                         password_change_required: instance_admin
                             && password_policy_version < PASSWORD_POLICY_VERSION,
-                        totp_setup_required: false,
                         totp_enabled: true,
                     };
                     Ok(Outcome::Success(IssuedSession {
@@ -2664,7 +2654,6 @@ async fn setup_transaction(
         csrf_token: csrf_token.clone(),
         expires_at_ms: expires_at_ms.max(0) as u64,
         password_change_required: false,
-        totp_setup_required: true,
         totp_enabled: false,
     };
     Ok(Ok(SetupOutcome {
@@ -2770,7 +2759,6 @@ async fn login_transaction(
         expires_at_ms: expires_at_ms.max(0) as u64,
         password_change_required: instance_admin
             && password_policy_version < PASSWORD_POLICY_VERSION,
-        totp_setup_required: instance_admin && !totp_enabled,
         totp_enabled,
     };
     Ok(Ok(IssuedSession {

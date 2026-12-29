@@ -2110,7 +2110,7 @@ async fn sap_07_timeout_panic_boundary_rolls_back_and_keeps_process_healthy() {
         metrics: Arc::new(hivepost_server::platform::metrics::Metrics::new()),
     };
     let router = hivepost_server::platform::web::router(state);
-    // 新管理员会话需先完成 TOTP 绑定才能访问受保护接口（ADR 0110 §4.2）。
+    // 新管理员会话可先完成 TOTP 绑定（可选安全设置），随后访问受保护接口。
     let totp_setup_body = json!({ "password": "BoundaryPass123!" }).to_string();
     let (status, setup_body) = router_request(
         &router,

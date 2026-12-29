@@ -618,20 +618,26 @@ async fn console_apis_manage_theme_and_site_settings() {
         "{head}"
     );
 
-    // 实例管理员首登须先绑定 TOTP（否则 API 返回 auth.totp-setup-required）；绑定后重新登录。
+    // TOTP 为可选设置：未绑定时实例管理员也能正常访问控制台 API（不再强制跳转绑定）。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    // 写请求缺少 CSRF 仍返回 auth.csrf（而不是强制绑定拦截）。
     let restrict_body = json!({ "themeId": "sample-dark" }).to_string();
     let (status, _, body) = http(
         port,
         "POST",
         "/api/themes/active",
         Some(&restrict_body),
-        &[
-            ("Cookie", cookie.as_str()),
-            ("X-Hivepost-CSRF", csrf.as_str()),
-        ],
+        &[("Cookie", cookie.as_str())],
     );
     assert_eq!(status, 403, "{body}");
-    assert_eq!(json_body(&body)["code"], "auth.totp-setup-required");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
     support::auth::enroll_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD, &cookie, &csrf);
     let (status, token, login) =
         support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);

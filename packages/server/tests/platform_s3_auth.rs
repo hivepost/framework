@@ -334,8 +334,8 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
     let resp = setup_admin(port, ADMIN_PASSWORD);
     assert_eq!(resp.status, 200, "{}", resp.text());
     let body = resp.json();
-    assert_eq!(body["redirectTo"], "/app?onboarding=totp");
-    assert_eq!(body["totpSetupRequired"], true);
+    assert_eq!(body["redirectTo"], "/admin");
+    assert!(body.get("totpSetupRequired").is_none());
     assert_eq!(body["totpEnabled"], false);
     assert_eq!(body["passwordChangeRequired"], false);
     let admin = session_from(&resp);
@@ -349,7 +349,7 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
 
     let me = session_get(port, &admin, "/api/auth/me").json();
     assert_eq!(me["totpEnabled"], true);
-    assert_eq!(me["totpSetupRequired"], false);
+    assert!(me.get("totpSetupRequired").is_none());
     assert_eq!(me["passwordChangeRequired"], false);
 
     // 管理员创建账号同样过新策略（普通账号 ≥8、不含用户名/黑名单/弱模式）。
@@ -605,7 +605,7 @@ async fn totp_enrollment_challenge_replay_recovery_disable_and_ops_reset() {
         &admin.csrf,
     );
 
-    // 第二个实例管理员：尚未绑定 TOTP → 受保护接口 403 auth.totp-setup-required。
+    // 第二个实例管理员：TOTP 为可选设置，未绑定时也能直接登录并使用受保护接口。
     let created = session_post(
         port,
         &admin,
@@ -616,27 +616,31 @@ async fn totp_enrollment_challenge_replay_recovery_disable_and_ops_reset() {
     let (status, token2, body2) =
         support::auth::plain_login(port, "admin2", "Spruce-Bay-Pass-2026");
     assert_eq!(status, 200, "{body2}");
-    assert_eq!(body2["totpSetupRequired"], true);
-    assert_eq!(body2["redirectTo"], "/app?onboarding=totp");
+    assert!(body2.get("totpSetupRequired").is_none());
+    assert_eq!(body2["redirectTo"], "/admin");
+    assert_eq!(body2["totpEnabled"], false);
     let admin2 = Session {
         cookie: format!("hivepost_session={token2}"),
         csrf: body2["csrfToken"].as_str().unwrap().to_string(),
     };
-    let blocked = session_get(port, &admin2, "/api/workspaces");
-    assert_eq!(blocked.status, 403, "{}", blocked.text());
-    assert_eq!(blocked.code(), "auth.totp-setup-required");
-    let blocked_plugins = session_get(port, &admin2, "/api/platform/admin/plugins");
-    assert_eq!(blocked_plugins.status, 403);
-    assert_eq!(blocked_plugins.code(), "auth.totp-setup-required");
-    let disable_forced = session_post(
+    let workspaces = session_get(port, &admin2, "/api/workspaces");
+    assert_eq!(workspaces.status, 200, "{}", workspaces.text());
+    let plugins = session_get(port, &admin2, "/api/platform/admin/plugins");
+    assert_eq!(plugins.status, 200, "{}", plugins.text());
+    let disable_before_enroll = session_post(
         port,
         &admin2,
         "/api/auth/totp/disable",
         &json!({ "password": "Spruce-Bay-Pass-2026", "code": "000000" }),
     );
-    // 未绑定 TOTP 的管理员处于有限会话：disable 不在允许列表 → 403 auth.totp-setup-required。
-    assert_eq!(disable_forced.status, 403, "{}", disable_forced.text());
-    assert_eq!(disable_forced.code(), "auth.totp-setup-required");
+    // 未启用 TOTP 时停用请求返回状态冲突（不再有强制绑定拦截）。
+    assert_eq!(
+        disable_before_enroll.status,
+        409,
+        "{}",
+        disable_before_enroll.text()
+    );
+    assert_eq!(disable_before_enroll.code(), "auth.totp-state");
 
     // 绑定：setup → 一次性 secret/otpauthUri/recoveryCodes；错误确认码 401；正确确认 200；重复确认 409。
     let setup_totp = session_post(
@@ -686,17 +690,25 @@ async fn totp_enrollment_challenge_replay_recovery_disable_and_ops_reset() {
     );
     assert_eq!(repeat_confirm.status, 409, "{}", repeat_confirm.text());
     assert_eq!(repeat_confirm.code(), "auth.totp-state");
-    // 强制管理员（已启用 TOTP）不允许自助停用 → 409 auth.totp-state。
-    let forced_disable = session_post(
+    // 管理员也可自助停用 TOTP（需口令 + 恢复码/验证码），停用后可重新绑定。
+    let disable_ok = session_post(
         port,
         &admin2,
         "/api/auth/totp/disable",
         &json!({ "password": "Spruce-Bay-Pass-2026", "code": recovery_codes[9] }),
     );
-    assert_eq!(forced_disable.status, 409, "{}", forced_disable.text());
-    assert_eq!(forced_disable.code(), "auth.totp-state");
+    assert_eq!(disable_ok.status, 200, "{}", disable_ok.text());
+    assert_eq!(disable_ok.json()["totpEnabled"], false);
+    let (secret, recovery_codes) = support::auth::enroll_totp(
+        port,
+        "admin2",
+        "Spruce-Bay-Pass-2026",
+        &admin2.cookie,
+        &admin2.csrf,
+    );
+    let secret_bytes = base32_decode(&secret).unwrap();
     let me2 = session_get(port, &admin2, "/api/auth/me").json();
-    assert_eq!(me2["totpSetupRequired"], false);
+    assert!(me2.get("totpSetupRequired").is_none());
     assert_eq!(me2["totpEnabled"], true);
     assert_eq!(session_get(port, &admin2, "/api/workspaces").status, 200);
 
@@ -937,7 +949,8 @@ async fn totp_enrollment_challenge_replay_recovery_disable_and_ops_reset() {
     let after_reset = support::auth::plain_login(port, "admin2", "Spruce-Bay-Pass-2026");
     assert_eq!(after_reset.0, 200, "{}", after_reset.2);
     assert!(after_reset.2["mfaRequired"].is_null());
-    assert_eq!(after_reset.2["totpSetupRequired"], true);
+    assert!(after_reset.2.get("totpSetupRequired").is_none());
+    assert_eq!(after_reset.2["redirectTo"], "/admin");
 
     // 普通账号可选 TOTP：绑定→登录挑战→停用（需口令+验证码）→恢复为口令直登。
     let worker_created = session_post(

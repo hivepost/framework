@@ -689,8 +689,8 @@ async fn setup_personal_default_creates_e2ee_shell_installs_agent_without_permis
     assert_eq!(resp.status, 200, "{}", resp.text());
     let body = resp.json();
     assert_eq!(body["authenticated"], true);
-    assert_eq!(body["redirectTo"], "/app?onboarding=totp");
-    assert_eq!(body["totpSetupRequired"], true);
+    assert_eq!(body["redirectTo"], "/admin");
+    assert!(body.get("totpSetupRequired").is_none());
     assert_eq!(body["totpEnabled"], false);
     assert_eq!(body["installProfile"], "personal");
     assert_eq!(body["defaultWorkspaceName"], "合成个人工作区");
@@ -810,7 +810,7 @@ async fn setup_personal_default_creates_e2ee_shell_installs_agent_without_permis
     assert_eq!(me["defaultWorkspaceId"], workspace_id);
     assert_eq!(me["agentWorkbenchInstalled"], true);
     assert_eq!(me["passwordChangeRequired"], false);
-    assert_eq!(me["totpSetupRequired"], false);
+    assert!(me.get("totpSetupRequired").is_none());
     assert_eq!(me["totpEnabled"], true);
 
     let profile = session_request(

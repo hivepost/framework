@@ -462,23 +462,16 @@ async fn protected_guard(
             return maintenance_response(&path, &site_name, message.as_deref());
         }
     }
-    // 认证加固有限会话（ADR 0110 §4.2/§5.5）：既有管理员需先改密/绑定 TOTP，
-    // 仅允许 me/password/totp setup-confirm/logout 与页面壳。
-    if !restriction_allowed_path(&method, &path, &state.admin_path) {
-        if session.password_change_required {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "auth.password-change-required",
-                "需先按新密码策略修改密码后才能继续",
-            );
-        }
-        if session.totp_setup_required {
-            return json_error(
-                StatusCode::FORBIDDEN,
-                "auth.totp-setup-required",
-                "实例管理员需先完成 TOTP 绑定后才能继续",
-            );
-        }
+    // 认证加固有限会话（ADR 0110 §4.2）：既有管理员需先按新口令策略改密，
+    // 改密前仅允许 me/password/logout 与页面壳；TOTP 绑定为可选设置，不再强制。
+    if !restriction_allowed_path(&method, &path, &state.admin_path)
+        && session.password_change_required
+    {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "auth.password-change-required",
+            "需先按新密码策略修改密码后才能继续",
+        );
     }
     if !matches!(method, Method::GET | Method::HEAD | Method::OPTIONS) {
         let provided = request
@@ -568,8 +561,6 @@ fn restriction_allowed_path(method: &Method, path: &str, admin_path: &str) -> bo
 fn redirect_for_session(session: &PlatformSession, admin_path: &str) -> String {
     if session.password_change_required {
         "/app?onboarding=password".to_string()
-    } else if session.totp_setup_required {
-        "/app?onboarding=totp".to_string()
     } else if session.instance_admin {
         admin_path.to_string()
     } else {
@@ -879,20 +870,15 @@ async fn instance_public_fields(
             )
         })?
     };
-    let (password_change_required, totp_setup_required, totp_enabled) = match session {
-        Some(session) => (
-            session.password_change_required,
-            session.totp_setup_required,
-            session.totp_enabled,
-        ),
-        None => (false, false, false),
+    let (password_change_required, totp_enabled) = match session {
+        Some(session) => (session.password_change_required, session.totp_enabled),
+        None => (false, false),
     };
     Ok(json!({
         "installProfile": settings.install_profile,
         "defaultWorkspaceId": settings.default_workspace_id,
         "agentWorkbenchInstalled": installed,
         "passwordChangeRequired": password_change_required,
-        "totpSetupRequired": totp_setup_required,
         "totpEnabled": totp_enabled,
     }))
 }
@@ -1298,7 +1284,6 @@ async fn auth_password(
         Ok(()) => Json(json!({
             "ok": true,
             "passwordChangeRequired": false,
-            "totpSetupRequired": session.totp_setup_required,
             "totpEnabled": session.totp_enabled,
         }))
         .into_response(),
@@ -1749,7 +1734,7 @@ const LOGIN_HTML: &str = r#"<!doctype html>
     <input id="totp-code" name="totp-code" type="text" maxlength="32" inputmode="text" autocomplete="one-time-code" spellcheck="false" required>
     <button id="totp-submit" type="submit">验证并登录</button>
   </form>
-  <p class="note">会话 12 小时有效；登录后的写操作会校验 CSRF 令牌。首次部署在完成管理员初始化前不会创建任何默认账号。管理员密码至少 12 个字符且不得为常见弱密码或包含用户名；实例管理员首次登录后需绑定 TOTP 2FA。个人/团队档会创建默认普通工作区；可选择是否安装 Agent 工作台插件（不自动授予权限）。</p>
+  <p class="note">会话 12 小时有效；登录后的写操作会校验 CSRF 令牌。首次部署在完成管理员初始化前不会创建任何默认账号。管理员密码至少 12 个字符且不得为常见弱密码或包含用户名；两步验证（TOTP）为可选安全设置，可在控制台「设置 → 账号与安全」绑定。个人/团队档会创建默认普通工作区；可选择是否安装 Agent 工作台插件（不自动授予权限）。</p>
 </main>
 <script src="__LOGIN_JS__" defer></script>
 </body>

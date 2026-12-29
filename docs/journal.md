@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2o 两步验证改为所有账号可选（取消实例管理员强制绑定）
+- 做了什么：去掉实例管理员首次登录强制绑定 TOTP 的拦截——`PlatformSession` 删除 `totp_setup_required` 字段，`auth.rs` 登录不再置位、`totp_disable` 去掉管理员禁止自助停用限制（所有账号均可用口令+验证码/恢复码停用），`web.rs` 删除受限会话 `auth.totp-setup-required` 拦截与 `onboarding=totp` 跳转、`/api/auth/me` 与改密响应去掉 `totpSetupRequired`；app.js 删除强制绑定引导分支与「管理员必须保持启用」文案，账号与安全面板对所有账号提供绑定/重新绑定/停用；登录页页脚说明与 README 中英同步改为「两步验证为可选安全设置，设置 → 账号与安全绑定，启用后登录需验证码或恢复码」；测试同步更新（未绑定管理员可正常访问受保护接口、管理员可自助停用再重绑、ops 重置后口令直登）。
+- 验证：`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` app.js/console.js 通过；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：重置演示站 owner 的 TOTP 并验证口令直登 + 可选绑定；继续走查界面；发版等口令。
+
 ## 2026-12-29 · 1D-2n 修复控制台空命令面板遮罩拦截点击
 - 做了什么：进入控制台实测发现整页发灰且设置分类按钮点不动——`console.css` 的 `.palette { display: grid; background: rgba(...) }` 覆盖了空 `<div id="console-palette" hidden>` 的用户代理 `hidden` 规则，导致不可见的空命令面板遮罩常驻覆盖全屏拦截点击；`console.css` 增全局 `[hidden] { display: none !important; }`（与 `app.css`/`login.css` 对齐），隐藏的 palette/toast 恢复生效。
 - 验证：浏览器实测控制台概览正常高亮、设置页分类切换与表单可点；`node --check` console.js/app.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
