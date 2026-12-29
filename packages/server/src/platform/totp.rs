@@ -293,6 +293,20 @@ pub fn otpauth_uri_with_issuer(issuer: &str, username: &str, secret: &[u8]) -> S
     )
 }
 
+/// 把 `otpauth://` URI 渲染为 SVG 二维码（本地生成、不联网，仅输出图形，不含明文 URI）。
+/// URI 非法或超出 QR 容量时返回 `None`。
+pub fn otpauth_qr_svg(uri: &str) -> Option<String> {
+    let code = qrcode::QrCode::new(uri.as_bytes()).ok()?;
+    Some(
+        code.render::<qrcode::render::svg::Color>()
+            .min_dimensions(200, 200)
+            .dark_color(qrcode::render::svg::Color("#111827"))
+            .light_color(qrcode::render::svg::Color("#ffffff"))
+            .quiet_zone(true)
+            .build(),
+    )
+}
+
 /// 由平台 HSM 密钥派生 TOTP 密封/恢复码 HMAC 密钥（32B）。
 pub fn derive_totp_key(platform_hsm_key: &[u8; 32]) -> [u8; 32] {
     let hkdf = Hkdf::<Sha256>::new(Some(SEAL_SALT), platform_hsm_key);
@@ -492,6 +506,27 @@ mod tests {
             "{custom}"
         );
         assert_eq!(otpauth_uri_with_issuer("  ", "alice", secret), uri);
+    }
+
+    #[test]
+    fn otpauth_qr_svg_is_local_svg_without_uri_text_or_scripts() {
+        let uri = otpauth_uri_with_issuer("我的站点", "owner", &[7u8; TOTP_SECRET_BYTES]);
+        let svg = otpauth_qr_svg(&uri).expect("应生成 SVG 二维码");
+        assert!(svg.contains("<svg"), "{:.200}", svg);
+        assert!(svg.contains("viewBox"), "{:.200}", svg);
+        assert!(svg.contains("width=\""), "{:.200}", svg);
+        assert!(
+            svg.trim_end().ends_with("</svg>"),
+            "{}",
+            &svg[svg.len().saturating_sub(80)..]
+        );
+        assert!(!svg.contains("<script"));
+        assert!(!svg.contains("<image"));
+        assert!(!svg.contains("otpauth"));
+        assert!(!svg.contains("owner"));
+        assert!(!svg.contains("secret="));
+        // 超出 QR 容量的输入不 panic，返回 None。
+        assert!(otpauth_qr_svg(&"x".repeat(5000)).is_none());
     }
 
     #[test]

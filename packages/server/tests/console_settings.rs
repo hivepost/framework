@@ -226,6 +226,17 @@ async fn console_maintenance_backup_status_and_totp_state() {
         otpauth.contains("issuer=%E8%AE%BE%E7%BD%AE%E6%B5%8B%E8%AF%95%E7%AB%99"),
         "{otpauth}"
     );
+    // TOTP 绑定材料附带本地生成的 SVG 二维码（仅图形，不含 URI/明文密钥）。
+    let qr_svg = totp_setup["qrSvg"].as_str().unwrap_or("");
+    assert!(
+        qr_svg.contains("<svg") && qr_svg.trim_end().ends_with("</svg>"),
+        "应返回 SVG 二维码：{}",
+        qr_svg.chars().take(120).collect::<String>()
+    );
+    assert!(qr_svg.contains("viewBox"), "二维码 SVG 应带 viewBox");
+    assert!(!qr_svg.contains("<script"), "二维码 SVG 不应包含脚本");
+    assert!(!qr_svg.contains("<image"), "二维码 SVG 不应引用外部图片");
+    assert!(!qr_svg.contains("otpauth") && !qr_svg.contains("secret="));
     support::auth::enroll_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD, &cookie, &csrf);
     let (status, token, login) =
         support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);

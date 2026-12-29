@@ -5559,7 +5559,7 @@
     elements.securityPanel.appendChild(
       h("p", {
         className: "hint",
-        text: "实例管理员至少 12 个字符、普通账号至少 8 个字符；不得包含用户名或为常见弱口令/重复序列。修改成功后其他设备会话将失效（保留当前会话）。",
+        text: "这里的当前口令与新口令都是你的登录密码（当前账号密码）。不需要改密码时本节留空跳过即可。实例管理员至少 12 个字符、普通账号至少 8 个字符；不得包含用户名或为常见弱口令/重复序列。修改成功后其他设备会话将失效（保留当前会话）。",
       })
     );
     var pwCur = h("input", {
@@ -5622,7 +5622,7 @@
           }
         },
       },
-      h("label", { for: "security-current-password", text: "当前口令" }),
+      h("label", { for: "security-current-password", text: "当前登录密码" }),
       pwCur,
       h("label", { for: "security-new-password", text: "新口令" }),
       pwNew,
@@ -5642,7 +5642,14 @@
       h("p", {
         className: "hint",
         text:
-          "RFC 6238（SHA-1 / 6 位 / 30 秒）。实例管理员必须保持启用；普通账号可选。重新绑定需当前口令 + 现有验证码或恢复码；停用需重新输入口令与验证码。个人恢复码共 10 个，仅显示一次。",
+          "RFC 6238（SHA-1 / 6 位 / 30 秒）。实例管理员必须保持启用；普通账号可选。重新绑定需登录密码 + 现有验证码或恢复码；停用需重新输入登录密码与验证码。个人恢复码共 10 个，仅显示一次。",
+      })
+    );
+    elements.securityPanel.appendChild(
+      h("p", {
+        className: "hint",
+        text:
+          "为什么已经登录还要再输密码：生成绑定密钥/二维码会拿到新的 2FA 凭据，属于敏感账号操作。行业通行做法（GitHub、Google、AWS 等）是即使已登录也要求重新输入一次登录密码确认本人操作，避免离开电脑时被他人绑定或替换 2FA；服务器只校验不保存该密码。",
       })
     );
 
@@ -5655,7 +5662,22 @@
           text: "请立即在认证器 App 中添加密钥并离线保存恢复码；确认绑定或刷新/锁定后清除页面明文。",
         })
       );
-      elements.securityPanel.appendChild(h("p", { className: "hint", text: "密钥（base32）" }));
+      if (enrollment.qrSvg) {
+        elements.securityPanel.appendChild(
+          h("p", { className: "hint", text: "用认证器 App 扫描二维码（本地生成，不联网）" })
+        );
+        elements.securityPanel.appendChild(
+          h("img", {
+            id: "totp-qr",
+            className: "totp-qr",
+            alt: "TOTP 绑定二维码",
+            width: "200",
+            height: "200",
+            src: "data:image/svg+xml;charset=utf-8," + encodeURIComponent(enrollment.qrSvg),
+          })
+        );
+      }
+      elements.securityPanel.appendChild(h("p", { className: "hint", text: "或手动输入密钥（base32）" }));
       elements.securityPanel.appendChild(
         h("p", { id: "totp-secret", className: "code", text: enrollment.secret })
       );
@@ -5738,7 +5760,7 @@
         spellcheck: "false",
       });
       var setupNodes = [
-        h("label", { for: "security-totp-password", text: "当前口令（重新认证）" }),
+        h("label", { for: "security-totp-password", text: "登录密码（重新认证，不是新密码）" }),
         totpPw,
       ];
       if (session.totpEnabled) {
@@ -5771,7 +5793,7 @@
             totpPw.value = "";
             totpExistingCode.value = "";
             if (!password) {
-              setError("请输入当前口令");
+              setError("请输入当前登录密码");
               return;
             }
             try {

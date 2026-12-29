@@ -4,8 +4,8 @@ use super::metrics::Metrics;
 use super::password_policy::{validate_password_v1, PasswordSubject, PASSWORD_POLICY_VERSION};
 use super::totp::{
     generate_recovery_codes, generate_totp_secret, hash_recovery_codes, open_totp_secret,
-    otpauth_uri_with_issuer, seal_totp_secret, verify_totp_code, verify_totp_or_recovery,
-    TotpVerification, TOTP_ISSUER,
+    otpauth_qr_svg, otpauth_uri_with_issuer, seal_totp_secret, verify_totp_code,
+    verify_totp_or_recovery, TotpVerification, TOTP_ISSUER,
 };
 use super::workspace_e2ee::{
     DEFAULT_QUOTA_MAX_BYTES, DEFAULT_QUOTA_MAX_MEMBERS, DEFAULT_QUOTA_MAX_OBJECTS,
@@ -1412,9 +1412,12 @@ impl PlatformAuth {
                 })
             })
             .await?;
+        let otpauth_uri = otpauth_uri_with_issuer(issuer, &account.username, &secret);
+        let qr_svg = otpauth_qr_svg(&otpauth_uri);
         Ok(json!({
             "secret": hivepost_server_base32(&secret),
-            "otpauthUri": otpauth_uri_with_issuer(issuer, &account.username, &secret),
+            "otpauthUri": otpauth_uri,
+            "qrSvg": qr_svg,
             "recoveryCodes": recovery_codes,
             "issuer": if issuer.trim().is_empty() { TOTP_ISSUER } else { issuer.trim() },
             "digits": 6,

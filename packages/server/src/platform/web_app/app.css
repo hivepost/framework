@@ -375,3 +375,15 @@ button {
 .detail li {
   overflow-wrap: anywhere;
 }
+
+
+.totp-qr {
+  display: block;
+  width: 200px;
+  height: 200px;
+  margin: 8px 0 6px;
+  padding: 8px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: #ffffff;
+}

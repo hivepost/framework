@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2k TOTP 绑定二维码 + 登录密码说明
+- 做了什么：新增依赖 `qrcode = { version = "0.14", default-features = false, features = ["svg"] }`；`totp::otpauth_qr_svg` 本地把 `otpauth://` URI 渲染为 ≥200px 的 SVG 二维码（仅图形，不含 URI/密钥明文/脚本/外部图片，超容量返回 `None`）；`/api/auth/totp/setup` 响应新增 `qrSvg`（与 `secret`/`otpauthUri` 同为一次性绑定材料，不写日志/审计）；app.js 绑定材料区显示二维码（`data:image/svg+xml` `<img>`，CSP `img-src data:` 放行）并保留手动密钥/URI；app.css 增 `.totp-qr`；文案澄清——修改口令区注明「当前口令/新口令都是登录密码，不改可留空跳过」，TOTP 区标签改为「登录密码（重新认证，不是新密码）」并补充说明：已登录仍重输密码属于 GitHub/Google/AWS 等敏感账号操作的二次确认惯例（防止离开电脑时被他人绑定/替换 2FA），服务器只校验不保存；README 中英补 TOTP 二维码绑定。
+- 测试：totp 单测新增 `otpauth_qr_svg_is_local_svg_without_uri_text_or_scripts`（本地 SVG、无 `otpauth`/`owner`/`secret=`/`<script`/`<image`、超长 5000 字节返回 None）；`console_settings` 第 1 步 TOTP setup 断言 `qrSvg` 为完整 SVG、含 `viewBox`、无脚本/外部图/明文 URI。`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` app.js/console.js 通过；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：重启演示站点加载新二进制；备份删除清理或发件/通知设置；需要发布时说一声统一 bump 五包并打 tag（`v0.3.3` 含 1D-2g/2h/2i/2j/2k）。
+
 ## 2026-12-29 · 1D-2j 恢复向导提示完善（备份版本超前 + 恢复计划过期）
 - 做了什么：`backup.rs` `read_manifest` 区分未来格式版本与非法版本——`formatVersion > SERVER_BACKUP_VERSION` 返回 `server-backup.version-ahead`，平台 schema 超前返回 `platform.schema-ahead`，两者消息均带版本号与「请升级程序后再恢复」（schema<=0 归 `server-backup.corrupt`）；console `backup_verify_error` 将两类超前映射 400，响应在保留 `code=console.backup-verify` 的同时新增 `reason`（底层错误码）；`site_backup::RESTORE_PLAN_TTL_MS = 24h`，恢复计划视图加 `expiresAtMs` / `expired`（超期仅提示、不自动删除）；console.js `api()` 透传 `reason`，恢复向导增持久错误横幅（版本超前时提示当前程序版本无法校验/恢复、须先升级程序），计划横幅增「已过期」徽标、有效期行与过期说明，切换/上传/校验成功清空错误。
 - 测试：backup 单测（v99 formatVersion → version-ahead 含 v99/升级提示；future schema → schema-ahead 带版本；schema 0 → corrupt）；`platform_s3_install_profile.rs` 未来 formatVersion 断言更新为 version-ahead；`console_settings.rs` 第 13 步补计划 expired/expiresAtMs、伪造 future-schema/future-format 备份校验 400+reason+升级提示、超期计划 expired=true。`cargo test --workspace`（真实 PG）364 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` 通过；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
