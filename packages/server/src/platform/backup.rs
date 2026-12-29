@@ -2127,16 +2127,26 @@ fn read_manifest(backup_dir: &Path) -> Result<ServerBackupManifest, PlatformErro
     )?;
     let manifest: ServerBackupManifest = serde_json::from_slice(&bytes)
         .map_err(|_| err("server-backup.corrupt", "备份清单不是合法 JSON 或字段非法"))?;
-    if manifest.format != SERVER_BACKUP_FORMAT
-        || !matches!(
-            manifest.format_version,
-            SERVER_BACKUP_VERSION_LEGACY
-                | SERVER_BACKUP_VERSION_V2
-                | SERVER_BACKUP_VERSION_V3
-                | SERVER_BACKUP_VERSION_V4
-                | SERVER_BACKUP_VERSION
-        )
-    {
+    if manifest.format != SERVER_BACKUP_FORMAT {
+        return Err(err("server-backup.unsupported", "备份格式不受支持"));
+    }
+    if manifest.format_version > SERVER_BACKUP_VERSION {
+        return Err(err(
+            "server-backup.version-ahead",
+            format!(
+                "备份格式版本 v{} 高于当前程序支持的 v{SERVER_BACKUP_VERSION}；请升级程序后再恢复",
+                manifest.format_version
+            ),
+        ));
+    }
+    if !matches!(
+        manifest.format_version,
+        SERVER_BACKUP_VERSION_LEGACY
+            | SERVER_BACKUP_VERSION_V2
+            | SERVER_BACKUP_VERSION_V3
+            | SERVER_BACKUP_VERSION_V4
+            | SERVER_BACKUP_VERSION
+    ) {
         return Err(err("server-backup.unsupported", "备份格式或版本不受支持"));
     }
     if manifest.created_at_ms == 0 {
@@ -2146,12 +2156,16 @@ fn read_manifest(backup_dir: &Path) -> Result<ServerBackupManifest, PlatformErro
     {
         return Err(err("server-backup.corrupt", "备份清单组件路径非法"));
     }
-    if manifest.platform.schema_version <= 0
-        || manifest.platform.schema_version > PLATFORM_SCHEMA_VERSION
-    {
+    if manifest.platform.schema_version <= 0 {
+        return Err(err("server-backup.corrupt", "备份清单平台 schema 版本非法"));
+    }
+    if manifest.platform.schema_version > PLATFORM_SCHEMA_VERSION {
         return Err(err(
             "platform.schema-ahead",
-            "备份平台 schema 版本高于当前程序支持范围",
+            format!(
+                "备份平台 schema v{} 高于当前程序支持的 v{PLATFORM_SCHEMA_VERSION}；请升级程序后再恢复",
+                manifest.platform.schema_version
+            ),
         ));
     }
     match manifest.format_version {
@@ -5054,15 +5068,49 @@ mod tests {
             read_manifest(dir.path()).unwrap_err().code,
             "server-backup.corrupt"
         );
-        // 未来格式版本（含旧 v7/v8 程序不认识的 v5 之后版本）fail-closed。
+        // 未来格式版本（含旧 v7/v8 程序不认识的 v5 之后版本）fail-closed：明确版本超前。
         fs::write(
             dir.path().join(MANIFEST_FILE),
             serde_json::to_vec(&manifest(99, 9)).unwrap(),
         )
         .unwrap();
+        let ahead = read_manifest(dir.path()).unwrap_err();
+        assert_eq!(ahead.code, "server-backup.version-ahead");
+        assert!(ahead.message.contains("v99"), "{}", ahead.message);
+        assert!(ahead.message.contains("升级程序"), "{}", ahead.message);
+        // 未来平台 schema 同样给出精确版本与升级提示。
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest(
+                SERVER_BACKUP_VERSION,
+                (PLATFORM_SCHEMA_VERSION + 1) as u32,
+            ))
+            .unwrap(),
+        )
+        .unwrap();
+        let schema_ahead = read_manifest(dir.path()).unwrap_err();
+        assert_eq!(schema_ahead.code, "platform.schema-ahead");
+        assert!(
+            schema_ahead
+                .message
+                .contains(&format!("v{}", PLATFORM_SCHEMA_VERSION + 1)),
+            "{}",
+            schema_ahead.message
+        );
+        assert!(
+            schema_ahead.message.contains("升级程序"),
+            "{}",
+            schema_ahead.message
+        );
+        // schema 版本非法（0）按损坏处理。
+        fs::write(
+            dir.path().join(MANIFEST_FILE),
+            serde_json::to_vec(&manifest(SERVER_BACKUP_VERSION, 0)).unwrap(),
+        )
+        .unwrap();
         assert_eq!(
             read_manifest(dir.path()).unwrap_err().code,
-            "server-backup.unsupported"
+            "server-backup.corrupt"
         );
     }
 

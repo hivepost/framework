@@ -58,6 +58,7 @@
     restoreBackupName: '',
     restorePassword: '',
     restoreReport: null,
+    restoreError: null,
     backupSchedule: null,
     palette: { open: false, query: '', index: 0 }
   };
@@ -131,6 +132,7 @@
     if (!res.ok) {
       var err = new Error((data && (data.error || data.message)) || ('请求失败（' + res.status + '）'));
       if (data && data.code) err.code = data.code;
+      if (data && data.reason) err.reason = data.reason;
       throw err;
     }
     return data;
@@ -1372,6 +1374,7 @@
   async function uploadBackupFile(file, input) {
     if (!file) return;
     state.restoreReport = null;
+    state.restoreError = null;
     try {
       var res = await fetch('/api/console/backups/upload', {
         method: 'POST', credentials: 'same-origin',
@@ -1403,12 +1406,14 @@
     if (!name) { toast('先选择或上传一个备份', 'error'); return; }
     if (!password || password.length < 8) { toast('备份口令至少 8 个字符', 'error'); return; }
     state.restoreReport = null;
+    state.restoreError = null;
     try {
       var res = await api('POST', '/api/console/backups/' + encodeURIComponent(name) + '/verify', { password: password });
       state.restoreReport = (res && res.report) || null;
       toast('备份校验通过', 'success');
     } catch (err) {
-      toast(err.message, 'error');
+      state.restoreError = { message: err.message || String(err), reason: err.reason || '' };
+      toast(isVersionAhead(err.reason) ? '备份版本高于当前程序，请先升级程序' : err.message, 'error');
     }
     render();
   }
@@ -1439,11 +1444,14 @@
       if (res && res.maintenance && state.settings) state.settings.maintenance = res.maintenance;
       state.restorePassword = '';
       state.restoreReport = null;
+      state.restoreError = null;
       toast('已安排恢复并开启维护模式', 'success');
       await loadBackup().catch(function () {});
       render();
     } catch (err) {
-      toast(err.message, 'error');
+      state.restoreError = { message: err.message || String(err), reason: err.reason || '' };
+      toast(isVersionAhead(err.reason) ? '备份版本高于当前程序，请先升级程序' : err.message, 'error');
+      render();
     }
   }
 
@@ -1475,14 +1483,22 @@
       var banner = h('div', { class: 'restore-plan' });
       banner.appendChild(h('div', { class: 'restore-plan-head' },
         h('span', { class: 'badge warn', text: '已安排恢复' }),
+        plan.expired ? h('span', { class: 'badge warn', text: '已过期' }) : null,
         h('strong', { text: plan.backupName })
       ));
       banner.appendChild(h('dl', { class: 'rows' },
         kvRow('备份创建时间', formatTimestamp(plan.backupCreatedAtMs)),
         kvRow('安排人', plan.requestedBy || '—'),
         kvRow('安排时间', formatTimestamp(plan.requestedAtMs)),
+        kvRow('有效期至', formatTimestamp(plan.expiresAtMs)),
         kvRow('备份仍在 backups/', plan.backupExists ? '是' : '否（请重新导入或取消）')
       ));
+      if (plan.expired) {
+        banner.appendChild(h('p', {
+          class: 'schedule-warning',
+          text: '该恢复计划已超过 24 小时未执行：备份与口令可能已变化，建议取消后重新校验备份并再次安排恢复。'
+        }));
+      }
       var cmd = 'hivepost-server-ops restore-site "' + (plan.backupDir || ('backups/' + plan.backupName)) +
         '" --site-dir "' + (plan.siteDir || '.') + '" --password-file <口令文件>';
       banner.appendChild(h('p', { class: 'card-desc', text: '停服后在站点目录执行（口令文件内容为备份口令，仅本地临时保存）：' }));
@@ -1500,6 +1516,7 @@
       onchange: function (event) {
         state.restoreBackupName = event.target.value;
         state.restoreReport = null;
+        state.restoreError = null;
         render();
       }
     });
@@ -1533,6 +1550,17 @@
       h('div', { class: 'restore-actions' }, verifyBtn)
     ));
 
+    var restoreError = state.restoreError;
+    if (restoreError) {
+      var ahead = isVersionAhead(restoreError.reason);
+      card.appendChild(h('p', {
+        class: 'schedule-warning',
+        text: ahead
+          ? '该备份来自更新版本的程序（' + restoreError.reason + '）：当前程序版本 v' + ((state.overview && state.overview.version) || '—') +
+            ' 无法校验或恢复它。请先升级程序后再重试；不要用旧程序恢复该备份。'
+          : restoreError.message
+      }));
+    }
     var report = state.restoreReport;
     if (report) {
       var platform = report.platform || {};

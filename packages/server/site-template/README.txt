@@ -84,6 +84,7 @@ HivePost Server 发行包
     只替换 data/ 与数据库里的平台/应用 schema；config/、themes/、plugins/、apps/、backups/、
     logs/ 保留。恢复前会自动创建安全备份 backups/pre-restore-<毫秒>，失败自动回滚。
   - 恢复后站点版本/数据库 schema 跟随备份，下次启动按覆盖升级规则自动迁移。
+    来自更新版本程序的备份会被拒绝并提示先升级程序；恢复计划超过 24 小时会标记为已过期。
   - 定时备份：控制台「设置 → 备份」保存备份计划（启用、间隔 1–168 小时、保留 1–30 份）并复制
     部署配置（systemd timer / cron / Windows 任务计划）；口令单独放在本机口令文件（建议 600）。
     系统定时器周期运行
@@ -114,7 +115,8 @@ and run `hivepost-server-ops restore-site backups/<name> --site-dir . --password
 (`--database-url` defaults to `config/hivepost.json`). Only `data/` and the platform/app
 database schemas are replaced; `config/`, `themes/`, `plugins/`, `apps/`, `backups/` and
 `logs/` are kept. A safety backup `backups/pre-restore-<ms>` is created first and used for
-automatic rollback on failure.
+automatic rollback on failure. Newer backups (higher platform schema or backup format version) are refused
+with an upgrade hint; restore plans older than 24 hours are flagged as expired.
 
 Scheduled backups: Console -> Settings -> Backup saves a plan (enabled, interval 1-168 hours,
 retention 1-30) and generates copy-ready deployment snippets (systemd timer, cron, Windows

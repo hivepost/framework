@@ -1081,6 +1081,74 @@ async fn console_maintenance_backup_status_and_totp_state() {
             .ends_with("site"),
         "{plan_view}"
     );
+    // 恢复计划有效期 24 小时：未超期 expired=false，expiresAtMs = requestedAtMs + 24h。
+    let requested_at = plan_view["plan"]["requestedAtMs"].as_i64().unwrap();
+    assert_eq!(plan_view["plan"]["expired"], false);
+    assert_eq!(
+        plan_view["plan"]["expiresAtMs"].as_i64().unwrap(),
+        requested_at + 86_400_000
+    );
+
+    // 备份版本高于当前程序：校验返回精确 reason（平台 schema 超前 / 备份格式超前）并提示升级。
+    let manifest_raw = fs::read_to_string(backup_dir.join("manifest.json")).unwrap();
+    for (dir_name, key, value, reason) in [
+        ("future-schema", "schema", 11u64, "platform.schema-ahead"),
+        (
+            "future-format",
+            "format",
+            99u64,
+            "server-backup.version-ahead",
+        ),
+    ] {
+        let dir = site.join("backups").join(dir_name);
+        fs::create_dir_all(&dir).unwrap();
+        let mut manifest: Value = serde_json::from_str(&manifest_raw).unwrap();
+        if key == "schema" {
+            manifest["platform"]["schemaVersion"] = json!(value);
+        } else {
+            manifest["formatVersion"] = json!(value);
+        }
+        fs::write(dir.join("manifest.json"), manifest.to_string()).unwrap();
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &format!("/api/console/backups/{dir_name}/verify"),
+            Some(&good_pw),
+            &admin_headers,
+        );
+        assert_eq!(status, 400, "{body}");
+        let err = json_body(&body);
+        assert_eq!(err["code"], "console.backup-verify", "{body}");
+        assert_eq!(err["reason"], reason, "{body}");
+        assert!(
+            err["error"].as_str().unwrap().contains("升级程序"),
+            "应提示升级程序：{body}"
+        );
+    }
+
+    // 超期恢复计划：requestedAtMs 距今超过 24 小时 → expired=true（仅提示，不自动删除）。
+    let old_plan = hivepost_server::platform::site_backup::RestorePlan {
+        schema: hivepost_server::platform::site_backup::RESTORE_PLAN_SCHEMA,
+        backup_name: uploaded_name.clone(),
+        backup_created_at_ms: created["backup"]["createdAtMs"].as_u64().unwrap(),
+        requested_by: "owner".to_string(),
+        requested_at_ms: 1,
+        program_version: "0.3.2".to_string(),
+    };
+    hivepost_server::platform::site_backup::write_restore_plan(&site.join("data"), &old_plan)
+        .unwrap();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        plan_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let old_view = json_body(&body);
+    assert_eq!(old_view["plan"]["expired"], true);
+    assert_eq!(old_view["plan"]["expiresAtMs"], 86_400_001);
+
     let (status, _, body) = http(port, "DELETE", plan_path, None, &admin_headers);
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["removed"], true);

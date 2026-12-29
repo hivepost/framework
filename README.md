@@ -121,7 +121,9 @@ non-instance-admins.
   check: manifest/checksums, platform decryption, kernel restore check, workspace object closure),
   then confirm "arrange restore". Planning re-verifies the password, writes
   `backups/.restore-plan.json` (no password stored) and turns maintenance mode on; it never
-  touches live data.
+  touches live data. Backups created by a newer program (higher platform schema or backup
+  format version) are refused fail-closed with an explicit upgrade hint in the wizard; a
+  restore plan is flagged as expired after 24 hours (re-verify and re-plan instead).
 - Execution is offline: stop the server and run
 
   ```bash
@@ -235,7 +237,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 ### 备份与恢复
 
 - 控制台「设置 → 备份」：立即生成加密整站备份、下载已有备份 zip，或导入其他站点的备份 zip（原始 `application/zip` 上传，解包上限 256 MiB / 5000 文件；拒绝绝对路径、`..`、反斜杠、符号链接、加密条目与 zip64）。
-- 恢复向导：选择或导入备份 → 用备份口令校验（只读完整校验：清单/校验和、平台解密、内核恢复检查、工作区对象闭包）→ 确认「安排恢复」。安排阶段会重新校验口令、写入 `backups/.restore-plan.json`（不含口令）并开启维护模式，不改动线上数据。
+- 恢复向导：选择或导入备份 → 用备份口令校验（只读完整校验：清单/校验和、平台解密、内核恢复检查、工作区对象闭包）→ 确认「安排恢复」。安排阶段会重新校验口令、写入 `backups/.restore-plan.json`（不含口令）并开启维护模式，不改动线上数据。来自更新版本程序的备份（平台 schema 或备份格式版本更高）按 fail-closed 拒绝，并在恢复向导中明确提示先升级程序；恢复计划超过 24 小时会标记为已过期（建议取消后重新校验并安排）。
 - 执行是离线的：停服后运行
 
   ```bash

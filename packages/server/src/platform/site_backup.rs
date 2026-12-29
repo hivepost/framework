@@ -478,6 +478,8 @@ fn extract_backup_zip_inner(zip: &[u8], dest_dir: &Path) -> Result<(), &'static 
 /// 恢复计划文件名（位于备份目录根部；`list_backups` 只收子目录，不会当备份列出）。
 pub const RESTORE_PLAN_FILE: &str = ".restore-plan.json";
 pub const RESTORE_PLAN_SCHEMA: u32 = 1;
+/// 恢复计划建议有效期（24 小时）：超期仅提示重新校验/安排，不自动删除计划文件。
+pub const RESTORE_PLAN_TTL_MS: u64 = 24 * 60 * 60 * 1000;
 
 /// 已安排的恢复计划：控制台校验并确认后写入，离线 `restore-site` 执行成功后清除。不含口令。
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]

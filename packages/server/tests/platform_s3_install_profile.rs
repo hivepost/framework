@@ -1827,8 +1827,12 @@ async fn backup_v4_25_tables_verify_restore_and_legacy_backups_migrate_to_v8() {
     ]);
     assert!(!ok, "未来 formatVersion 必须拒绝：{stdout}");
     assert!(
-        stderr.contains("server-backup.unsupported")
-            || stdout.contains("server-backup.unsupported"),
-        "未来 formatVersion 应返回 server-backup.unsupported：{stderr}\n{stdout}"
+        stderr.contains("server-backup.version-ahead")
+            || stdout.contains("server-backup.version-ahead"),
+        "未来 formatVersion 应返回 server-backup.version-ahead：{stderr}\n{stdout}"
+    );
+    assert!(
+        stderr.contains("升级程序") || stdout.contains("升级程序"),
+        "未来 formatVersion 应提示升级程序：{stderr}\n{stdout}"
     );
 }

@@ -841,6 +841,8 @@ fn backup_verify_error(error: super::PlatformError) -> Response {
         | "server-backup.corrupt"
         | "server-backup.checksum"
         | "server-backup.unsupported"
+        | "server-backup.version-ahead"
+        | "platform.schema-ahead"
         | "server-backup.invalid"
         | "server-backup.config"
         | "server-backup.kdf"
@@ -851,11 +853,15 @@ fn backup_verify_error(error: super::PlatformError) -> Response {
         | "server-backup.kernel" => StatusCode::BAD_REQUEST,
         _ => StatusCode::INTERNAL_SERVER_ERROR,
     };
-    json_error(
+    (
         status,
-        "console.backup-verify",
-        format!("备份校验失败（{}）：{}", error.code, error.message),
+        Json(json!({
+            "error": format!("备份校验失败（{}）：{}", error.code, error.message),
+            "code": "console.backup-verify",
+            "reason": error.code,
+        })),
     )
+        .into_response()
 }
 
 /// 导入备份 zip（仅实例管理员 + CSRF；请求体为原始 zip 字节，上限见 `MAX_BACKUP_UPLOAD_BYTES`）。
@@ -1029,11 +1035,17 @@ fn restore_plan_payload(data_dir: &Path) -> Value {
         return Value::Null;
     };
     let backup_dir = site_backup::backups_dir(data_dir).join(&plan.backup_name);
+    let expires_at_ms = plan
+        .requested_at_ms
+        .saturating_add(site_backup::RESTORE_PLAN_TTL_MS);
+    let expired = site_backup::now_unix_ms() > expires_at_ms;
     json!({
         "backupName": plan.backup_name,
         "backupCreatedAtMs": plan.backup_created_at_ms,
         "requestedBy": plan.requested_by,
         "requestedAtMs": plan.requested_at_ms,
+        "expiresAtMs": expires_at_ms,
+        "expired": expired,
         "programVersion": plan.program_version,
         "backupExists": site_backup::backup_entry_for_dir(&backup_dir, &plan.backup_name).is_some(),
         "backupDir": backup_dir.display().to_string(),
