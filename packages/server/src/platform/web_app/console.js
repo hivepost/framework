@@ -52,6 +52,7 @@
     settings: null,
     settingsCat: 'site',
     backup: null,
+    backups: [],
     backupError: '',
     palette: { open: false, query: '', index: 0 }
   };
@@ -176,7 +177,15 @@
   async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
   async function loadFacts() { state.facts = await api('GET', '/api/facts?pageSize=50'); }
   async function loadSettings() { state.settings = await api('GET', '/api/console/settings'); }
-  async function loadBackup() { state.backup = await api('GET', '/api/platform/admin/ops/backup-status'); }
+  async function loadBackup() {
+    var results = await Promise.all([
+      api('GET', '/api/platform/admin/ops/backup-status'),
+      api('GET', '/api/console/backups')
+    ]);
+    state.backup = results[0];
+    state.backups = (results[1] && results[1].backups) || [];
+    state.backupError = '';
+  }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
 
   async function ensureRouteData(route) {
@@ -954,51 +963,116 @@
     try { return new Date(ms).toLocaleString(); } catch (_) { return String(ms); }
   }
 
+  function formatBytes(n) {
+    if (typeof n !== 'number' || n < 0) return '—';
+    if (n < 1024) return n + ' B';
+    if (n < 1024 * 1024) return (n / 1024).toFixed(1) + ' KB';
+    if (n < 1024 * 1024 * 1024) return (n / 1024 / 1024).toFixed(1) + ' MB';
+    return (n / 1024 / 1024 / 1024).toFixed(2) + ' GB';
+  }
+
+  async function createBackup(password, input, button) {
+    if (!password || password.length < 8) {
+      toast('备份口令至少 8 个字符', 'error');
+      return;
+    }
+    if (button) { button.disabled = true; button.textContent = '正在备份…'; }
+    try {
+      await api('POST', '/api/console/backups', { password: password });
+      if (input) input.value = '';
+      toast('备份已创建', 'success');
+      await loadBackup().catch(function () {});
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+      if (button) { button.disabled = false; button.textContent = '立即备份'; }
+    }
+  }
+
   function sectionBackup() {
     var o = state.overview || {};
-    var links = o.links || {};
     var canView = !!(o.account && o.account.instanceAdmin);
-    var card = h('section', { class: 'card' });
-    card.appendChild(h('h2', { class: 'card-title', text: '备份状态' }));
-    card.appendChild(h('p', { class: 'card-desc', text: '定时备份调度摘要（只读）：由运维脚本写入 data/ops/backup-status.json，不显示口令、连接串或密钥。' }));
+    var wrap = h('div', null);
+    var statusCard = h('section', { class: 'card' });
+    statusCard.appendChild(h('h2', { class: 'card-title', text: '备份状态' }));
+    statusCard.appendChild(h('p', { class: 'card-desc', text: '定时备份调度摘要（只读）：由运维脚本写入 data/ops/backup-status.json，不显示口令、连接串或密钥。' }));
     if (!canView) {
-      card.appendChild(h('p', { class: 'card-desc', text: '仅实例管理员可查看备份状态。' }));
-      return card;
+      statusCard.appendChild(h('p', { class: 'card-desc', text: '仅实例管理员可查看与创建备份。' }));
+      wrap.appendChild(statusCard);
+      return wrap;
     }
     if (state.backupError) {
-      card.appendChild(h('p', { class: 'card-desc', text: '读取备份状态失败：' + state.backupError }));
-      return card;
+      statusCard.appendChild(h('p', { class: 'card-desc', text: '读取备份状态失败：' + state.backupError }));
+      wrap.appendChild(statusCard);
+      return wrap;
     }
     var b = state.backup;
     if (!b) {
-      card.appendChild(h('p', { class: 'card-desc', text: '正在读取备份状态…' }));
-      return card;
-    }
-    if (!b.configured) {
-      card.appendChild(h('dl', { class: 'rows' },
+      statusCard.appendChild(h('p', { class: 'card-desc', text: '正在读取备份状态…' }));
+    } else if (!b.configured) {
+      statusCard.appendChild(h('dl', { class: 'rows' },
         h('div', { class: 'row' }, h('dt', { text: '调度状态' }), h('dd', null, h('span', { class: 'badge muted', text: '未配置' })))
       ));
-      card.appendChild(h('p', { class: 'card-desc', text: '尚未发现有效的调度状态文件。可用运维程序（hivepost-server-ops）或备份脚本执行备份，并把摘要写入 data/ops/backup-status.json 后在此查看最近一次结果。' }));
-      return card;
+      statusCard.appendChild(h('p', { class: 'card-desc', text: '尚未发现有效的调度状态文件。可由运维脚本定时执行备份并写入 data/ops/backup-status.json；也可以在下方手动立即备份。' }));
+    } else {
+      var ok = b.lastAttemptOk === true;
+      var attemptBadge = h('span', { class: 'badge ' + (ok ? 'ok' : 'warn'), text: ok ? '成功' : '失败' });
+      var rows = [
+        h('div', { class: 'row' }, h('dt', { text: '最近尝试' }), h('dd', null, h('span', { text: formatTimestamp(b.lastAttemptAtMs) }), ' ', attemptBadge)),
+        kvRow('最近成功', formatTimestamp(b.lastSuccessAtMs)),
+        kvRow('最近失败', b.lastFailureAtMs ? formatTimestamp(b.lastFailureAtMs) + (b.lastFailureCode ? '（' + b.lastFailureCode + '）' : '') : '—'),
+        kvRow('备份 ID', b.backupId || '—'),
+        kvRow('校验', b.verified === true ? '已通过' : (b.verified === false ? '未通过' : '—')),
+        kvRow('耗时', typeof b.durationMs === 'number' ? b.durationMs + ' ms' : '—')
+      ];
+      statusCard.appendChild(h('dl', { class: 'rows' }, rows));
     }
-    var ok = b.lastAttemptOk === true;
-    var attemptBadge = h('span', { class: 'badge ' + (ok ? 'ok' : 'warn'), text: ok ? '成功' : '失败' });
-    var rows = [
-      h('div', { class: 'row' }, h('dt', { text: '最近尝试' }), h('dd', null, h('span', { text: formatTimestamp(b.lastAttemptAtMs) }), ' ', attemptBadge)),
-      kvRow('最近成功', formatTimestamp(b.lastSuccessAtMs)),
-      kvRow('最近失败', b.lastFailureAtMs ? formatTimestamp(b.lastFailureAtMs) + (b.lastFailureCode ? '（' + b.lastFailureCode + '）' : '') : '—'),
-      kvRow('备份 ID', b.backupId || '—'),
-      kvRow('校验', b.verified === true ? '已通过' : (b.verified === false ? '未通过' : '—')),
-      kvRow('耗时', typeof b.durationMs === 'number' ? b.durationMs + ' ms' : '—')
-    ];
-    card.appendChild(h('dl', { class: 'rows' }, rows));
-    if (links.instanceAdmin) {
-      card.appendChild(h('div', { class: 'card-foot' },
-        h('span', { class: 'spacer' }),
-        h('a', { class: 'btn btn-sm', href: links.instanceAdmin }, '进入实例管理')
-      ));
+    wrap.appendChild(statusCard);
+
+    var filesCard = h('section', { class: 'card' });
+    filesCard.appendChild(h('h2', { class: 'card-title', text: '手动备份与下载' }));
+    filesCard.appendChild(h('p', { class: 'card-desc', text: '立即创建一份加密整站备份到 backups/，或下载已有备份（zip）。恢复请使用 hivepost-server-ops 离线工具。' }));
+    var passInput = h('input', {
+      class: 'input', id: 'backup-password', type: 'password', maxlength: 256,
+      autocomplete: 'new-password', placeholder: '备份口令（至少 8 个字符）'
+    });
+    var submitBtn = h('button', { class: 'btn primary btn-sm', type: 'submit', text: '立即备份' });
+    var form = h('form', {
+      onsubmit: function (event) {
+        event.preventDefault();
+        createBackup(passInput.value, passInput, submitBtn);
+      }
+    },
+      h('div', { class: 'field' },
+        h('label', { for: 'backup-password', text: '备份口令' }),
+        passInput,
+        h('span', { class: 'help', text: '口令用于加密封印备份，须与工作区保险柜口令一致（未初始化保险柜前无法备份）；仅本次使用、不保存不写日志，忘记无法恢复。' })
+      ),
+      h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), submitBtn)
+    );
+    filesCard.appendChild(form);
+
+    var backups = state.backups || [];
+    if (!backups.length) {
+      filesCard.appendChild(h('div', { class: 'empty', text: 'backups/ 里还没有备份' }));
+    } else {
+      var list = h('dl', { class: 'rows' });
+      backups.forEach(function (item) {
+        var href = '/api/console/backups/' + encodeURIComponent(item.name) + '/download';
+        var link = h('a', { class: 'btn btn-sm', href: href, download: item.name + '.zip' }, '下载');
+        list.appendChild(h('div', { class: 'row' },
+          h('dt', { text: item.name }),
+          h('dd', null,
+            h('span', { text: formatTimestamp(item.createdAtMs) }), ' ',
+            h('span', { class: 'badge muted', text: formatBytes(item.sizeBytes) + ' · ' + item.files + ' 文件' }), ' ',
+            link
+          )
+        ));
+      });
+      filesCard.appendChild(list);
     }
-    return card;
+    wrap.appendChild(filesCard);
+    return wrap;
   }
 
   function sectionAccount() {

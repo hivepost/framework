@@ -5,11 +5,13 @@
 //! 写入要求工作区写权限并记录平台审计事件。
 
 use super::auth::PlatformSession;
+use super::backup::{create_backup, CreateBackupOptions};
 use super::logging::RequestContext;
+use super::site_backup;
 use super::web::PlatformWebState;
 use super::workspace::{audit_workspace, json_error, kernel_error_response, workspace_access};
 use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -172,6 +174,11 @@ pub fn routes() -> Router<PlatformWebState> {
             get(settings_get).post(settings_set),
         )
         .route("/api/console/maintenance", post(maintenance_set))
+        .route(
+            "/api/console/backups",
+            get(backups_list).post(backup_create),
+        )
+        .route("/api/console/backups/{name}/download", get(backup_download))
         .route("/api/themes", get(themes_get))
         .route("/api/themes/active", post(theme_activate))
         .route("/api/themes/settings", post(theme_settings))
@@ -296,6 +303,246 @@ async fn maintenance_set(
     )
     .await;
     Json(settings_view(&state.data_dir)).into_response()
+}
+
+const BACKUP_LIST_LIMIT: usize = 50;
+static BACKUP_CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
+
+fn require_instance_admin(
+    session: &PlatformSession,
+    message: &'static str,
+) -> Result<(), Response> {
+    if session.instance_admin {
+        Ok(())
+    } else {
+        Err(json_error(
+            StatusCode::FORBIDDEN,
+            "console.forbidden",
+            message,
+        ))
+    }
+}
+
+/// 站点目录模式下的数据库连接串（来自 `config/hivepost.json`）；环境变量模式回退读环境变量。
+fn backup_database_url(data_dir: &Path) -> Option<String> {
+    if let Some(root) = site_backup::site_root_from_data_dir(data_dir) {
+        let layout = hivepost_host::site::SiteLayout::new(root);
+        return hivepost_host::site::SiteConfig::load(&layout)
+            .ok()
+            .flatten()
+            .filter(|config| !config.database_url.trim().is_empty())
+            .map(|config| config.database_url);
+    }
+    std::env::var("HIVEPOST_DATABASE_URL")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupCreateRequest {
+    password: String,
+}
+
+async fn backups_list(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可管理备份") {
+        return response;
+    }
+    Json(json!({
+        "backups": site_backup::list_backups(&state.data_dir, BACKUP_LIST_LIMIT),
+    }))
+    .into_response()
+}
+
+async fn backup_create(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<BackupCreateRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可创建备份") {
+        return response;
+    }
+    let password_len = request.password.chars().count();
+    if !(8..=256).contains(&password_len) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.backup",
+            "备份口令需为 8–256 个字符（仅本次使用，不保存）",
+        );
+    }
+    let Ok(_guard) = BACKUP_CREATE_LOCK.try_lock() else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "console.backup-busy",
+            "已有备份任务正在执行，请稍候",
+        );
+    };
+    let Some(database_url) = backup_database_url(&state.data_dir) else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "console.backup-unavailable",
+            "缺少站点配置或数据库连接串，无法一键备份；请使用 hivepost-server-ops 执行备份",
+        );
+    };
+    let plugins_dir = site_backup::site_root_from_data_dir(&state.data_dir)
+        .map(|root| root.join("plugins"))
+        .filter(|dir| dir.is_dir())
+        .unwrap_or_else(crate::ext::default_plugin_sources);
+    let publisher_registry = std::env::var("HIVEPOST_PUBLISHER_REGISTRY")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from)
+        .filter(|path| path.is_file());
+    let backups = site_backup::backups_dir(&state.data_dir);
+    let mut name = site_backup::new_backup_name();
+    let mut attempt = 0;
+    while backups.join(&name).exists() {
+        attempt += 1;
+        if attempt > 100 {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "console.backup",
+                "无法分配备份目录名，请稍后重试",
+            );
+        }
+        name = format!("{}-{attempt}", site_backup::new_backup_name());
+    }
+    let out_dir = backups.join(&name);
+    let report = match create_backup(CreateBackupOptions {
+        data_dir: &state.data_dir,
+        plugins_dir: &plugins_dir,
+        publisher_registry: publisher_registry.as_deref(),
+        database_url: &database_url,
+        password: &request.password,
+        out_dir: &out_dir,
+        host_platform_key: None,
+    })
+    .await
+    {
+        Ok(report) => report,
+        Err(error) => {
+            let status = if error.code.ends_with(".config") {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::INTERNAL_SERVER_ERROR
+            };
+            return json_error(
+                status,
+                "console.backup",
+                format!("创建备份失败（{}）：{}", error.code, error.message),
+            );
+        }
+    };
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            "console.backup.create",
+            "success",
+            Some(&request_ctx.request_id),
+            Some("backup"),
+            Some(&name),
+            json!({ "createdAtMs": report.manifest.created_at_ms }),
+        )
+        .await;
+    let backup = site_backup::list_backups(&state.data_dir, BACKUP_LIST_LIMIT)
+        .into_iter()
+        .find(|entry| entry.name == name);
+    Json(json!({ "ok": true, "backup": backup })).into_response()
+}
+
+fn backup_not_found() -> Response {
+    json_error(
+        StatusCode::NOT_FOUND,
+        "console.backup-not-found",
+        "备份不存在",
+    )
+}
+
+async fn backup_download(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(name): AxumPath<String>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可下载备份") {
+        return response;
+    }
+    if !site_backup::is_valid_backup_name(&name) {
+        return json_error(StatusCode::BAD_REQUEST, "console.backup", "备份名称不合法");
+    }
+    let backups = site_backup::backups_dir(&state.data_dir);
+    let Ok(canonical_base) = fs::canonicalize(&backups) else {
+        return backup_not_found();
+    };
+    let dir = backups.join(&name);
+    let Ok(canonical_dir) = fs::canonicalize(&dir) else {
+        return backup_not_found();
+    };
+    if !canonical_dir.starts_with(&canonical_base)
+        || !canonical_dir
+            .join(site_backup::BACKUP_MANIFEST_FILE)
+            .is_file()
+    {
+        return backup_not_found();
+    }
+    let zip = match tokio::task::spawn_blocking(move || site_backup::zip_backup_dir(&canonical_dir))
+        .await
+    {
+        Ok(Ok(bytes)) => bytes,
+        Ok(Err(code)) => {
+            let status = match code {
+                "console.backup-too-large" => StatusCode::PAYLOAD_TOO_LARGE,
+                "console.backup-empty" => StatusCode::NOT_FOUND,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+            return json_error(status, code, "备份打包失败或超出下载上限");
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "console.backup",
+                "备份打包失败",
+            )
+        }
+    };
+    let bytes = zip.len();
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            "console.backup.download",
+            "success",
+            Some(&request_ctx.request_id),
+            Some("backup"),
+            Some(&name),
+            json!({ "bytes": bytes }),
+        )
+        .await;
+    let disposition = format!("attachment; filename=\"{name}.zip\"");
+    let mut response = (
+        StatusCode::OK,
+        [
+            (header::CONTENT_TYPE, "application/zip"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        zip,
+    )
+        .into_response();
+    if let Ok(value) = axum::http::HeaderValue::from_str(&disposition) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_DISPOSITION, value);
+    }
+    response
 }
 
 async fn overview(

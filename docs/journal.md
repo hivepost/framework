@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2e 控制台备份：列表、立即备份与下载
+- 做了什么：新增 `platform/site_backup.rs`（`<site>/backups` 定位与回退、名称白名单校验、`list_backups` 仅列合法 manifest 目录按时间倒序、stored zip 打包 `zip_backup_dir` 上限 256 MiB / 5000 文件 / 固定时间戳可复现、自实现 CRC32 零新依赖）；console.rs 新增 `GET /api/console/backups`、`POST /api/console/backups`（仅实例管理员 + CSRF + 审计 `console.backup.create`；口令 8–256 字符仅本次使用；复用 `create_backup`，需站点配置 databaseUrl + `<site>/plugins` + 保险柜已初始化且口令一致；互斥 409）、`GET /api/console/backups/{name}/download`（仅实例管理员；名称白名单 + 规范化路径校验 + `spawn_blocking` 打包；`application/zip` + `Content-Disposition` 附件 + no-store；审计 `console.backup.download`；400/403/404/413）；console.js「备份」拆成状态卡 +「手动备份与下载」卡（口令输入、立即备份、列表带时间/体积/文件数与下载按钮；非管理员只读提示）；README 中英更新。
+- 验证：site_backup 单测 4 项（名称校验、清单排序/忽略垃圾/回退、zip 回环与确定性、空目录拒绝）；`console_settings.rs` 扩展（列表空/成员 403/短口令 400/缺 CSRF 403/未初始化保险柜 500 提示/初始化后创建成功落盘 manifest+platform.enc/列表含新备份/下载 zip 头与内容/成员下载 403/非法名 400/不存在 404）。`cargo test --workspace`（真实 PG）351 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check console.js` 通过；边界门禁绿。
+- 提交：hivepost（main）。
+- 下一步：`users.manage` 写桥（宿主确认 + 审计）；备份上传/恢复向导；推 v0.3.2 发布含 1D-2d/1D-2e 的新包。
+
 ## 2026-12-29 · 1D-2d 站点名统一（登录/首页/控制台标题）+ 登录页维护公告
 - 做了什么：站点名三级来源 `console::effective_site_name`：控制台设置覆盖 → 站点配置 `config/hivepost.json` 的 `siteName`（安装向导写入）→ 产品品牌；`WebAppAssets` 五个页面渲染函数接收站点名（HTML 转义）替换 `__BRAND__`（登录 / 工作区首页 / `/app` / 实例管理 / 控制台标题与抬头、`data-brand`）；登录页新增 `__MAINTENANCE_NOTICE__` 槽，维护开启时显示「维护模式已开启」+ 转义后的提示文案（login.css 新增 `.notice`），关闭不渲染；维护提示页标题/抬头改用站点名；`/api/console/overview` 与设置 `defaultSiteName` 改取站点配置（安装后总览不再停留在品牌名）。
 - 测试：web.rs 单测 `pages_render_effective_site_name_and_maintenance_notice_safely`；console.rs 单测 `site_name_falls_back_to_site_config_then_console_override`；`site_install.rs` 总览/重置断言改为安装站点名；`console_settings.rs` 增登录页标题、维护公告转义与关闭隐藏、控制台改名覆盖到登录/控制台/工作区/总览、留空回落站点配置。`cargo test --workspace`（真实 PG）347 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿。

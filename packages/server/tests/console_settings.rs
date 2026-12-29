@@ -522,4 +522,143 @@ async fn console_maintenance_backup_status_and_totp_state() {
     );
     assert_eq!(status, 403, "{body}");
     assert_eq!(json_body(&body)["code"], "auth.forbidden");
+
+    // 11) 手动备份与下载：实例管理员列表/创建/下载；普通成员 403；短口令 400；缺 CSRF 403；
+    //     非法名 400、不存在 404。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/backups",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["backups"].as_array().unwrap().len(), 0);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/backups",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let short_pw = json!({ "password": "short" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/backups",
+        Some(&short_pw),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.backup");
+    let create_body = json!({ "password": "Backup-Pass-Auth-2026!" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/backups",
+        Some(&create_body),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    // 站点保险柜尚未初始化：创建备份 fail-closed（提示先初始化保险柜）。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/backups",
+        Some(&create_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 500, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.backup");
+    assert!(
+        json_body(&body)["error"]
+            .as_str()
+            .unwrap_or("")
+            .contains("保险柜"),
+        "{body}"
+    );
+    // 初始化站点保险柜（与备份口令一致）后再创建备份。
+    let vault_body = json!({ "password": "Backup-Pass-Auth-2026!" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/vault/create",
+        Some(&vault_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "初始化保险柜失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/backups",
+        Some(&create_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建备份失败：{body}");
+    let created = json_body(&body);
+    let backup_name = created["backup"]["name"].as_str().unwrap().to_string();
+    assert!(backup_name.starts_with("backup-"), "{backup_name}");
+    assert!(created["backup"]["sizeBytes"].as_u64().unwrap() > 0);
+    assert!(created["backup"]["files"].as_u64().unwrap() >= 2);
+    let backup_dir = site.join("backups").join(&backup_name);
+    assert!(backup_dir.join("manifest.json").is_file());
+    assert!(backup_dir.join("platform.enc").is_file());
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/backups",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let listed = json_body(&body);
+    assert_eq!(listed["backups"][0]["name"], backup_name.as_str());
+    // 下载：实例管理员得到 zip（stored），普通成员 403，非法名 400，不存在 404。
+    let download_path = format!("/api/console/backups/{backup_name}/download");
+    let (status, head, body) = http(
+        port,
+        "GET",
+        &download_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let low_head = head.to_ascii_lowercase();
+    assert!(low_head.contains("content-type: application/zip"), "{head}");
+    assert!(
+        low_head.contains(&format!(
+            "content-disposition: attachment; filename=\"{backup_name}.zip\""
+        )),
+        "{head}"
+    );
+    assert!(body.starts_with("PK\u{3}\u{4}"), "下载内容应为 zip");
+    assert!(body.contains("manifest.json"), "zip 应包含备份清单");
+    assert!(body.contains("platform.enc"), "zip 应包含平台密文备份");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &download_path,
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/backups/bad%20name/download",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 400, "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/backups/backup-404/download",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 404, "{body}");
 }
