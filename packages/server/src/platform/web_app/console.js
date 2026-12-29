@@ -124,7 +124,9 @@
       throw new Error('未登录');
     }
     if (!res.ok) {
-      throw new Error((data && (data.error || data.message)) || ('请求失败（' + res.status + '）'));
+      var err = new Error((data && (data.error || data.message)) || ('请求失败（' + res.status + '）'));
+      if (data && data.code) err.code = data.code;
+      throw err;
     }
     return data;
   }
@@ -472,6 +474,105 @@
     return wrap;
   }
 
+  function showConfirmDialog(options) {
+    return new Promise(function (resolve) {
+      var backdrop = h('div', { class: 'modal-backdrop', role: 'presentation' });
+      var dialog = h('div', {
+        class: 'modal', role: 'dialog', 'aria-modal': 'true',
+        'aria-label': options.title || '确认操作'
+      });
+      dialog.appendChild(h('h2', { class: 'modal-title', text: options.title || '确认操作' }));
+      if (options.desc) dialog.appendChild(h('p', { class: 'modal-desc', text: options.desc }));
+      if (options.rows && options.rows.length) {
+        var dl = h('dl', { class: 'rows modal-rows' });
+        options.rows.forEach(function (row) { dl.appendChild(kvRow(row[0], row[1])); });
+        dialog.appendChild(dl);
+      }
+      if (options.warning) dialog.appendChild(h('p', { class: 'modal-warning', text: options.warning }));
+      var cancelBtn = h('button', { class: 'btn ghost', type: 'button', text: '取消' });
+      var confirmBtn = h('button', {
+        class: 'btn ' + (options.danger ? 'danger' : 'primary'),
+        type: 'button', text: options.confirmText || '确认'
+      });
+      dialog.appendChild(h('div', { class: 'card-foot modal-foot' },
+        h('span', { class: 'spacer' }), cancelBtn, confirmBtn));
+      backdrop.appendChild(dialog);
+
+      function finish(result) {
+        document.removeEventListener('keydown', onKey);
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+        resolve(result);
+      }
+      function onKey(event) {
+        if (event.key === 'Escape') { event.preventDefault(); finish(false); }
+      }
+      cancelBtn.addEventListener('click', function () { finish(false); });
+      confirmBtn.addEventListener('click', function () { finish(true); });
+      backdrop.addEventListener('mousedown', function (event) {
+        if (event.target === backdrop) finish(false);
+      });
+      document.addEventListener('keydown', onKey);
+      document.body.appendChild(backdrop);
+      confirmBtn.focus();
+    });
+  }
+
+  function usersManageSummary(params) {
+    var action = String(params.action || '');
+    var username = String(params.username || '').trim();
+    var roleLabelOf = function (role) {
+      if (role === 'instance_admin') return '实例管理员';
+      if (role === 'user') return '普通用户';
+      return String(role || '—');
+    };
+    if (action === 'create') {
+      if (!username || !params.password || !params.role) return null;
+      return {
+        title: '创建账号',
+        desc: '将在本站创建新账号；创建后该账号可立即用所设密码登录。',
+        rows: [['用户名', username], ['角色', roleLabelOf(params.role)], ['初始密码', '••••••••（已隐藏）']],
+        confirmText: '创建账号'
+      };
+    }
+    if (action === 'set-role') {
+      if (!username || !params.role) return null;
+      return {
+        title: '修改账号角色',
+        rows: [['用户名', username], ['新角色', roleLabelOf(params.role)]],
+        confirmText: '保存角色'
+      };
+    }
+    if (action === 'set-password') {
+      if (!username || !params.password) return null;
+      return {
+        title: '重置账号密码',
+        desc: '重置后该账号的现有会话将失效，需要使用新密码重新登录。',
+        rows: [['用户名', username], ['新密码', '••••••••（已隐藏）']],
+        confirmText: '重置密码'
+      };
+    }
+    if (action === 'set-disabled') {
+      if (!username || typeof params.disabled !== 'boolean') return null;
+      return {
+        title: params.disabled ? '禁用账号' : '启用账号',
+        rows: [['用户名', username], ['操作', params.disabled ? '禁用（其会话立即失效）' : '重新启用']],
+        confirmText: params.disabled ? '禁用账号' : '启用账号',
+        danger: !!params.disabled
+      };
+    }
+    if (action === 'delete') {
+      if (!username) return null;
+      return {
+        title: '删除账号',
+        rows: [['用户名', username]],
+        confirmText: '删除账号',
+        danger: true,
+        warning: '删除后不可恢复；不能删除当前登录账号或最后一个实例管理员。'
+      };
+    }
+    return null;
+  }
+
   function respondRpc(source, payload) {
     if (!source) return;
     try {
@@ -529,7 +630,7 @@
           data: {
             users: users,
             roles: [{ id: 'instance_admin', label: '实例管理员' }, { id: 'user', label: '普通用户' }],
-            canManage: false,
+            canManage: true,
             me: account.username
           }
         });
@@ -538,9 +639,33 @@
       });
       return;
     }
+    if (apiName === 'users.manage') {
+      var manageAccount = state.overview && state.overview.account;
+      if (!manageAccount || !manageAccount.instanceAdmin) {
+        respondRpc(source, { id: data.id, ok: false, error: '仅实例管理员可管理账号', code: 'console.rpc.forbidden' });
+        return;
+      }
+      var manageParams = data.params || {};
+      if (!usersManageSummary(manageParams)) {
+        respondRpc(source, { id: data.id, ok: false, error: '不支持的账号操作', code: 'console.users' });
+        return;
+      }
+      showConfirmDialog(usersManageSummary(manageParams)).then(function (confirmed) {
+        if (!confirmed) {
+          respondRpc(source, { id: data.id, ok: false, error: '用户已取消', code: 'user.cancelled' });
+          return;
+        }
+        api('POST', '/api/console/users/manage', manageParams).then(function (res) {
+          respondRpc(source, { id: data.id, ok: true, data: res });
+        }).catch(function (err) {
+          respondRpc(source, { id: data.id, ok: false, error: err.message || String(err), code: err.code });
+        });
+      });
+      return;
+    }
     respondRpc(source, {
       id: data.id, ok: false,
-      error: '控制台只读桥暂不支持写操作（' + apiName + '）；账号变更请前往实例管理页',
+      error: '控制台桥暂不支持该接口（' + apiName + '）',
       code: 'console.rpc.readonly'
     });
   }

@@ -179,6 +179,7 @@ pub fn routes() -> Router<PlatformWebState> {
             get(backups_list).post(backup_create),
         )
         .route("/api/console/backups/{name}/download", get(backup_download))
+        .route("/api/console/users/manage", post(users_manage))
         .route("/api/themes", get(themes_get))
         .route("/api/themes/active", post(theme_activate))
         .route("/api/themes/settings", post(theme_settings))
@@ -543,6 +544,153 @@ async fn backup_download(
             .insert(header::CONTENT_DISPOSITION, value);
     }
     response
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UsersManageRequest {
+    action: String,
+    #[serde(default)]
+    username: Option<String>,
+    #[serde(default)]
+    password: Option<String>,
+    #[serde(default)]
+    role: Option<String>,
+    #[serde(default)]
+    disabled: Option<bool>,
+}
+
+const CONSOLE_USER_ROLES: [&str; 2] = ["instance_admin", "user"];
+
+fn users_bridge_view(accounts: Value, actor: &PlatformSession) -> Value {
+    json!({
+        "users": accounts.get("accounts").cloned().unwrap_or_else(|| json!([])),
+        "roles": [
+            { "id": "instance_admin", "label": "实例管理员" },
+            { "id": "user", "label": "普通用户" },
+        ],
+        "canManage": true,
+        "me": actor.username,
+    })
+}
+
+/// 控制台插件 `users.manage` 写桥：仅实例管理员 + CSRF（protected_guard 强制），复用平台账号管理
+/// 服务（含其自我操作/末位管理员护栏与 `account.*` 审计），不在此重复记录口令或敏感参数。
+async fn users_manage(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<UsersManageRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可管理账号") {
+        return response;
+    }
+    let username = request.username.as_deref().map(str::trim).unwrap_or("");
+    let action = request.action.trim();
+    let outcome = match action {
+        "create" => {
+            let role = request.role.as_deref().unwrap_or("");
+            let password = request.password.as_deref().unwrap_or("");
+            if username.is_empty() || password.is_empty() || !CONSOLE_USER_ROLES.contains(&role) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "console.users",
+                    "创建账号需要用户名、初始密码与角色（instance_admin 或 user）",
+                );
+            }
+            let (instance_admin, workspace_role) = if role == "instance_admin" {
+                (true, "workspace_admin")
+            } else {
+                (false, "workspace_viewer")
+            };
+            state
+                .auth
+                .create_account(
+                    &session,
+                    username,
+                    password,
+                    instance_admin,
+                    Some(workspace_role),
+                    &request_ctx.request_id,
+                )
+                .await
+        }
+        "set-role" => {
+            let role = request.role.as_deref().unwrap_or("");
+            if username.is_empty() || !CONSOLE_USER_ROLES.contains(&role) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "console.users",
+                    "修改角色需要用户名与合法角色（instance_admin 或 user）",
+                );
+            }
+            state
+                .auth
+                .set_instance_admin(
+                    &session,
+                    username,
+                    role == "instance_admin",
+                    &request_ctx.request_id,
+                )
+                .await
+        }
+        "set-password" => {
+            let Some(password) = request
+                .password
+                .as_deref()
+                .filter(|value| !value.is_empty())
+            else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "console.users",
+                    "重置密码需要新密码",
+                );
+            };
+            if username.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "console.users", "缺少用户名");
+            }
+            state
+                .auth
+                .set_account_password(&session, username, password, &request_ctx.request_id)
+                .await
+        }
+        "set-disabled" => {
+            let Some(disabled) = request.disabled else {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "console.users",
+                    "缺少 disabled 参数",
+                );
+            };
+            if username.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "console.users", "缺少用户名");
+            }
+            state
+                .auth
+                .set_account_disabled(&session, username, disabled, &request_ctx.request_id)
+                .await
+        }
+        "delete" => {
+            if username.is_empty() {
+                return json_error(StatusCode::BAD_REQUEST, "console.users", "缺少用户名");
+            }
+            state
+                .auth
+                .delete_account(&session, username, &request_ctx.request_id)
+                .await
+        }
+        _ => {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "console.users",
+                "未知操作（支持 create / set-role / set-password / set-disabled / delete）",
+            )
+        }
+    };
+    match outcome {
+        Ok(value) => Json(users_bridge_view(value, &session)).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 async fn overview(

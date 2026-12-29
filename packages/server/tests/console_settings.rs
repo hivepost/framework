@@ -661,4 +661,172 @@ async fn console_maintenance_backup_status_and_totp_state() {
         &[("Cookie", admin_cookie.as_str())],
     );
     assert_eq!(status, 404, "{body}");
+
+    // 12) users.manage 写桥：仅实例管理员 + CSRF；创建/改角色/重置密码/禁用/启用/删除与护栏。
+    let create_user = json!({
+        "action": "create",
+        "username": "ops2",
+        "password": "Willow-Vault-Pass-Auth-2026",
+        "role": "user"
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&create_user),
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&create_user),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    let unknown = json!({ "action": "promote" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&unknown),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.users");
+    let missing = json!({ "action": "create", "username": "ops2" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&missing),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.users");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&create_user),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建账号失败：{body}");
+    let view = json_body(&body);
+    assert_eq!(view["canManage"], true);
+    assert_eq!(view["me"], ADMIN_USERNAME);
+    let ops = view["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "ops2")
+        .expect("users 应包含新账号")
+        .clone();
+    assert_eq!(ops["role"], "user");
+    assert_eq!(ops["disabled"], false);
+    let ops_login =
+        json!({ "username": "ops2", "password": "Willow-Vault-Pass-Auth-2026" }).to_string();
+    let (status, _, body) = http(port, "POST", "/api/auth/login", Some(&ops_login), &[]);
+    assert_eq!(status, 200, "新账号登录失败：{body}");
+    let set_role =
+        json!({ "action": "set-role", "username": "ops2", "role": "instance_admin" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&set_role),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    let ops = view["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|u| u["username"] == "ops2")
+        .unwrap()
+        .clone();
+    assert_eq!(ops["role"], "instance_admin");
+    assert_eq!(ops["instanceAdmin"], true);
+    let set_pw =
+        json!({ "action": "set-password", "username": "ops2", "password": "Birch-Vault-Pass-Auth-2026" })
+            .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&set_pw),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, _) = http(port, "POST", "/api/auth/login", Some(&ops_login), &[]);
+    assert_eq!(status, 401, "旧密码应失效");
+    let new_login =
+        json!({ "username": "ops2", "password": "Birch-Vault-Pass-Auth-2026" }).to_string();
+    let (status, _, body) = http(port, "POST", "/api/auth/login", Some(&new_login), &[]);
+    assert_eq!(status, 200, "新密码登录失败：{body}");
+    let disable =
+        json!({ "action": "set-disabled", "username": "ops2", "disabled": true }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&disable),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, _) = http(port, "POST", "/api/auth/login", Some(&new_login), &[]);
+    assert_ne!(status, 200, "被禁用账号不应登录成功");
+    let enable =
+        json!({ "action": "set-disabled", "username": "ops2", "disabled": false }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&enable),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "POST", "/api/auth/login", Some(&new_login), &[]);
+    assert_eq!(status, 200, "重新启用后应可登录：{body}");
+    let self_disable =
+        json!({ "action": "set-disabled", "username": ADMIN_USERNAME, "disabled": true })
+            .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&self_disable),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.self-action");
+    let self_delete = json!({ "action": "delete", "username": ADMIN_USERNAME }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&self_delete),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    let delete_ops = json!({ "action": "delete", "username": "ops2" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/users/manage",
+        Some(&delete_ops),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    assert!(view["users"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|u| u["username"] != "ops2"));
 }

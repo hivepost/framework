@@ -320,3 +320,23 @@ table.facts tr:first-child td { border-top: 0; }
 .plugin-frame-meta .spacer { flex: 1; }
 .plugin-frame-wrap { border: 1px solid var(--line); border-radius: var(--radius-sm); overflow: hidden; background: var(--bg-subtle); }
 iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); min-height: 480px; border: 0; background: #f6f7f7; }
+
+/* 确认对话框（插件写操作宿主确认） */
+.modal-backdrop {
+  position: fixed; inset: 0; z-index: 60; display: grid; place-items: center;
+  padding: 20px; background: rgba(15, 23, 42, 0.42);
+}
+.modal {
+  width: 100%; max-width: 420px; padding: 20px 22px;
+  background: var(--bg-elev); color: var(--ink);
+  border: 1px solid var(--line); border-radius: var(--radius);
+  box-shadow: 0 18px 48px rgba(15, 23, 42, 0.22);
+}
+.modal-title { margin: 0; font-size: 15px; font-weight: 650; }
+.modal-desc { margin: 6px 0 0; font-size: 12.5px; line-height: 1.6; color: var(--ink-3); }
+.modal-rows { margin-top: 12px; }
+.modal-warning {
+  margin: 12px 0 0; padding: 8px 10px; border-radius: var(--radius-sm);
+  background: var(--danger-soft); color: var(--danger); font-size: 12px; line-height: 1.55;
+}
+.modal-foot { margin-top: 16px; }
