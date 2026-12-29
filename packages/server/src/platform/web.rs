@@ -15,8 +15,8 @@ use std::collections::BTreeSet;
 use std::net::SocketAddr;
 use std::sync::Arc;
 
-/// 平台 Web 统一严格 CSP（ADR 0110 S3-A）：`/login`、`/admin`、`/` 与静态资产无
-/// `'unsafe-inline'`；仅 `/app` 页面在 `script-src` 追加 `'wasm-unsafe-eval'`。
+/// 平台 Web 统一严格 CSP（ADR 0110 S3-A）：`/login`、`/console` 与静态资产无
+/// `'unsafe-inline'`；仅工作区页面 `/` 在 `script-src` 追加 `'wasm-unsafe-eval'`。
 const DEFAULT_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'";
 /// 服务端应用只读页面/资产严格 CSP（ADR 0109 §5.2；无内联脚本/第三方资源）。
@@ -25,10 +25,6 @@ const APP_JS: &str = include_str!("web_app/app.js");
 const APP_CSS: &str = include_str!("web_app/app.css");
 const LOGIN_JS: &str = include_str!("web_app/login.js");
 const LOGIN_CSS: &str = include_str!("web_app/login.css");
-const ADMIN_JS: &str = include_str!("web_app/admin.js");
-const ADMIN_CSS: &str = include_str!("web_app/admin.css");
-const HOME_JS: &str = include_str!("web_app/home.js");
-const HOME_CSS: &str = include_str!("web_app/home.css");
 const CONSOLE_JS: &str = include_str!("web_app/console.js");
 const CONSOLE_CSS: &str = include_str!("web_app/console.css");
 const CONSOLE_HTML: &str = r#"<!doctype html>
@@ -58,10 +54,6 @@ pub struct WebAppAssets {
     app_css_path: String,
     login_js_path: String,
     login_css_path: String,
-    admin_js_path: String,
-    admin_css_path: String,
-    home_js_path: String,
-    home_css_path: String,
     console_js_path: String,
     console_css_path: String,
     wasm: Option<Vec<u8>>,
@@ -98,10 +90,6 @@ impl WebAppAssets {
             app_css_path: content_addressed("app", "css", APP_CSS.as_bytes()),
             login_js_path: content_addressed("login", "js", LOGIN_JS.as_bytes()),
             login_css_path: content_addressed("login", "css", LOGIN_CSS.as_bytes()),
-            admin_js_path: content_addressed("admin", "js", ADMIN_JS.as_bytes()),
-            admin_css_path: content_addressed("admin", "css", ADMIN_CSS.as_bytes()),
-            home_js_path: content_addressed("home", "js", HOME_JS.as_bytes()),
-            home_css_path: content_addressed("home", "css", HOME_CSS.as_bytes()),
             console_js_path: content_addressed("console", "js", CONSOLE_JS.as_bytes()),
             console_css_path: content_addressed("console", "css", CONSOLE_CSS.as_bytes()),
             wasm,
@@ -110,7 +98,7 @@ impl WebAppAssets {
     }
 
     fn asset_url(name: &str) -> String {
-        format!("/app/assets/{name}")
+        format!("/assets/{name}")
     }
 
     pub fn render_page(&self, site_name: &str) -> String {
@@ -147,23 +135,6 @@ impl WebAppAssets {
             .replace("__BRAND__", &escape_html(site_name))
     }
 
-    pub fn render_admin_page(&self, username: &str, site_name: &str) -> String {
-        ADMIN_HTML
-            .replace("__ADMIN_CSS__", &Self::asset_url(&self.admin_css_path))
-            .replace("__ADMIN_JS__", &Self::asset_url(&self.admin_js_path))
-            .replace("__USERNAME__", &escape_html(username))
-            .replace("__BRAND__", &escape_html(site_name))
-    }
-
-    pub fn render_home_page(&self, username: &str, workspace: &str, site_name: &str) -> String {
-        HOME_HTML
-            .replace("__HOME_CSS__", &Self::asset_url(&self.home_css_path))
-            .replace("__HOME_JS__", &Self::asset_url(&self.home_js_path))
-            .replace("__USERNAME__", &escape_html(username))
-            .replace("__WORKSPACE__", &escape_html(workspace))
-            .replace("__BRAND__", &escape_html(site_name))
-    }
-
     pub fn render_console_page(&self, username: &str, workspace: &str, site_name: &str) -> String {
         CONSOLE_HTML
             .replace("__CONSOLE_CSS__", &Self::asset_url(&self.console_css_path))
@@ -188,18 +159,6 @@ impl WebAppAssets {
         if path == self.login_css_path {
             return Some((css, LOGIN_CSS.as_bytes()));
         }
-        if path == self.admin_js_path {
-            return Some((js, ADMIN_JS.as_bytes()));
-        }
-        if path == self.admin_css_path {
-            return Some((css, ADMIN_CSS.as_bytes()));
-        }
-        if path == self.home_js_path {
-            return Some((js, HOME_JS.as_bytes()));
-        }
-        if path == self.home_css_path {
-            return Some((css, HOME_CSS.as_bytes()));
-        }
         if path == self.console_js_path {
             return Some((js, CONSOLE_JS.as_bytes()));
         }
@@ -221,7 +180,6 @@ pub struct PlatformWebState {
     pub db: Arc<super::db::PlatformDb>,
     pub e2ee: Arc<super::workspace_e2ee::WorkspaceE2eeRepository>,
     pub kernel: Arc<std::sync::Mutex<Kernel>>,
-    pub admin_path: String,
     pub cookie_secure: bool,
     pub allowed_hosts: Arc<BTreeSet<String>>,
     pub bind_host_loopback: bool,
@@ -244,13 +202,8 @@ pub struct PeerInfo {
 
 /// 平台模式 Web/认证/最小后台路由（S0-2）；不挂载旧单用户控制台鉴权路径。
 pub fn router(state: PlatformWebState) -> Router {
-    let admin_path = state.admin_path.clone();
-    let admin_route: &'static str = Box::leak(admin_path.clone().into_boxed_str());
     let protected = Router::new()
-        .route("/", get(home_page))
-        .route("/app", get(web_app_page))
-        .route("/app/", get(web_app_page))
-        .route(admin_route, get(admin_page))
+        .route("/", get(web_app_page))
         .route("/console", get(super::console::console_page))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/password", post(auth_password))
@@ -291,7 +244,7 @@ pub fn router(state: PlatformWebState) -> Router {
         ));
     let public = Router::new()
         .route("/login", get(login_page))
-        .route("/app/assets/{*path}", get(web_app_asset))
+        .route("/assets/{*path}", get(web_app_asset))
         .route("/api/auth/me", get(auth_me))
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
@@ -361,10 +314,7 @@ async fn security_guard(
             .extensions_mut()
             .insert(RequestLogContext::default());
     }
-    let is_web_app_page = {
-        let path = request.uri().path();
-        path == "/app" || path == "/app/"
-    };
+    let is_web_app_page = request.uri().path() == "/";
     let is_console_plugin_page = request.uri().path().starts_with("/console/plugin/");
     let is_platform_app_path = request.uri().path().starts_with("/apps/");
     let metrics_guard = super::metrics::RequestMetricsGuard::start(
@@ -434,11 +384,8 @@ async fn protected_guard(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let is_known_page = path == "/"
-        || path == state.admin_path
         || path == "/console"
         || path.starts_with("/console/plugin/")
-        || path == "/app"
-        || path == "/app/"
         || path.starts_with("/apps/");
     let token = cookie_session_token(request.headers());
     let Some(token) = token else {
@@ -453,6 +400,15 @@ async fn protected_guard(
         log_ctx.set_actor(&session.username);
         log_ctx.set_workspace(session.workspace_id.as_deref().unwrap_or("none"));
     }
+    // 控制台页面仅实例管理员可进；普通成员一律回到工作区 `/`。
+    if path == "/console" && !session.instance_admin {
+        return Response::builder()
+            .status(StatusCode::FOUND)
+            .header(header::LOCATION, "/")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     // 维护模式：非实例管理员访问受保护页面/接口一律 503（认证自助接口与实例管理员不受限，
     // 管理员可随时进控制台关闭维护模式）。
     if !session.instance_admin && !path.starts_with("/api/auth/") {
@@ -464,9 +420,7 @@ async fn protected_guard(
     }
     // 认证加固有限会话（ADR 0110 §4.2）：既有管理员需先按新口令策略改密，
     // 改密前仅允许 me/password/logout 与页面壳；TOTP 绑定为可选设置，不再强制。
-    if !restriction_allowed_path(&method, &path, &state.admin_path)
-        && session.password_change_required
-    {
+    if !restriction_allowed_path(&method, &path) && session.password_change_required {
         return json_error(
             StatusCode::FORBIDDEN,
             "auth.password-change-required",
@@ -487,12 +441,18 @@ async fn protected_guard(
             );
         }
     }
-    let admin_only = path == state.admin_path || path.starts_with("/api/platform/admin/");
-    if admin_only && !session.instance_admin {
+    if path.starts_with("/api/platform/admin/") && !session.instance_admin {
         return json_error(
             StatusCode::FORBIDDEN,
             "auth.forbidden",
             "仅实例管理员可访问",
+        );
+    }
+    if path.starts_with("/api/console/") && !session.instance_admin {
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "console.forbidden",
+            "仅实例管理员可访问控制台",
         );
     }
     request.extensions_mut().insert(session);
@@ -538,14 +498,9 @@ fn maintenance_response(path: &str, site_name: &str, message: Option<&str>) -> R
         .into_response()
 }
 
-fn restriction_allowed_path(method: &Method, path: &str, admin_path: &str) -> bool {
+fn restriction_allowed_path(method: &Method, path: &str) -> bool {
     if matches!(*method, Method::GET | Method::HEAD)
-        && (path == "/"
-            || path == admin_path
-            || path == "/console"
-            || path.starts_with("/console/plugin/")
-            || path == "/app"
-            || path == "/app/")
+        && (path == "/" || path == "/console" || path.starts_with("/console/plugin/"))
     {
         return true;
     }
@@ -558,11 +513,11 @@ fn restriction_allowed_path(method: &Method, path: &str, admin_path: &str) -> bo
     )
 }
 
-fn redirect_for_session(session: &PlatformSession, admin_path: &str) -> String {
+fn redirect_for_session(session: &PlatformSession) -> String {
     if session.password_change_required {
-        "/app?onboarding=password".to_string()
+        "/?onboarding=password".to_string()
     } else if session.instance_admin {
-        admin_path.to_string()
+        "/console".to_string()
     } else {
         "/".to_string()
     }
@@ -725,12 +680,8 @@ fn html_response_owned(html: String) -> Response {
     response
 }
 
-fn allowed_login_next_paths(admin_path: &str) -> Vec<String> {
-    let mut paths = vec!["/app".to_string(), "/app/".to_string()];
-    if !admin_path.is_empty() && !paths.iter().any(|path| path == admin_path) {
-        paths.push(admin_path.to_string());
-    }
-    paths
+fn allowed_login_next_paths() -> Vec<String> {
+    vec!["/".to_string(), "/console".to_string()]
 }
 
 fn escape_html(raw: &str) -> String {
@@ -749,8 +700,8 @@ fn escape_html(raw: &str) -> String {
 // -------------------- 页面 --------------------
 
 async fn login_page(State(state): State<PlatformWebState>) -> Response {
-    let allowed = serde_json::to_string(&allowed_login_next_paths(&state.admin_path))
-        .unwrap_or_else(|_| "[\"/app\",\"/app\"]".to_string());
+    let allowed = serde_json::to_string(&allowed_login_next_paths())
+        .unwrap_or_else(|_| "[\"/\",\"/console\"]".to_string());
     let site_name = super::console::effective_site_name(&state.data_dir);
     let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
     let notice = if maintenance {
@@ -808,34 +759,6 @@ fn asset_not_found() -> Response {
         "not found",
     )
         .into_response()
-}
-
-async fn home_page(
-    State(state): State<PlatformWebState>,
-    Extension(session): Extension<PlatformSession>,
-) -> Response {
-    let workspace = session
-        .workspace_name
-        .as_deref()
-        .unwrap_or("尚未加入工作区");
-    let site_name = super::console::effective_site_name(&state.data_dir);
-    html_response_owned(
-        state
-            .web_app
-            .render_home_page(&session.username, workspace, &site_name),
-    )
-}
-
-async fn admin_page(
-    State(state): State<PlatformWebState>,
-    Extension(session): Extension<PlatformSession>,
-) -> Response {
-    let site_name = super::console::effective_site_name(&state.data_dir);
-    html_response_owned(
-        state
-            .web_app
-            .render_admin_page(&session.username, &site_name),
-    )
 }
 
 // -------------------- 认证 API --------------------
@@ -920,7 +843,7 @@ async fn auth_me(
                     "user": user_json(&session, &workspaces),
                     "csrfToken": session.csrf_token,
                     "expiresAtMs": session.expires_at_ms,
-                    "redirectTo": redirect_for_session(&session, &state.admin_path),
+                    "redirectTo": redirect_for_session(&session),
                 });
                 merge_public_fields(&mut body, fields);
                 return Json(body).into_response();
@@ -1123,11 +1046,8 @@ async fn auth_setup(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            let mut body = session_json(&outcome.issued, &state.admin_path);
-            body["redirectTo"] = json!(redirect_for_session(
-                &outcome.issued.session,
-                &state.admin_path
-            ));
+            let mut body = session_json(&outcome.issued);
+            body["redirectTo"] = json!(redirect_for_session(&outcome.issued.session));
             body["installProfile"] = json!(outcome.install_profile.as_str());
             body["defaultWorkspaceId"] = json!(outcome.default_workspace_id);
             body["defaultWorkspaceName"] = json!(outcome.default_workspace_name);
@@ -1182,7 +1102,7 @@ async fn auth_login(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            let mut body = session_json(&issued, &state.admin_path);
+            let mut body = session_json(&issued);
             merge_public_fields(&mut body, fields);
             let mut response = Json(body).into_response();
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
@@ -1231,7 +1151,7 @@ async fn auth_login_totp(
                 Ok(value) => value,
                 Err(response) => return response,
             };
-            let mut body = session_json(&issued, &state.admin_path);
+            let mut body = session_json(&issued);
             merge_public_fields(&mut body, fields);
             let mut response = Json(body).into_response();
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
@@ -1583,7 +1503,7 @@ async fn delete_account(
 
 // -------------------- 辅助 --------------------
 
-fn session_json(issued: &super::auth::IssuedSession, admin_path: &str) -> Value {
+fn session_json(issued: &super::auth::IssuedSession) -> Value {
     json!({
         "authRequired": true,
         "setupRequired": false,
@@ -1591,7 +1511,7 @@ fn session_json(issued: &super::auth::IssuedSession, admin_path: &str) -> Value 
         "user": user_json(&issued.session, &issued.workspaces),
         "csrfToken": issued.csrf_token,
         "expiresAtMs": issued.expires_at_ms,
-        "redirectTo": redirect_for_session(&issued.session, admin_path),
+        "redirectTo": redirect_for_session(&issued.session),
     })
 }
 
@@ -1741,176 +1661,6 @@ const LOGIN_HTML: &str = r#"<!doctype html>
 </html>
 "#;
 
-const ADMIN_HTML: &str = r#"<!doctype html>
-<html lang="zh-CN" data-brand="__BRAND__">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>__BRAND__ 实例管理后台</title>
-<link rel="stylesheet" href="__ADMIN_CSS__">
-</head>
-<body>
-<main>
-<header>
-  <h1>实例管理后台</h1>
-  <div class="header-actions"><span>管理员：<strong>__USERNAME__</strong></span> <a class="button-link" href="/console">站点控制台</a> <a class="button-link" href="/app">进入工作台</a> <button id="logout" type="button">退出登录</button></div>
-</header>
-<p id="admin-error" class="error" role="alert" aria-live="assertive" hidden></p>
-<p id="admin-status" class="status" role="status" aria-live="polite"></p>
-
-<section id="profile-section" aria-labelledby="profile-heading" aria-busy="true">
-  <h2 class="section-title" id="profile-heading">安装档位（使用模式）</h2>
-  <p id="profile-current" class="hint" role="status">正在读取实例档位…</p>
-  <p class="hint">安装时默认使用「个人」档位；进入后台后可按需切换。切换只改变可用功能与默认工作区策略，<strong>不会删除或迁移已有数据</strong>。</p>
-  <p id="legacy-notice" class="notice" hidden>既有实例保留 <code>legacy_seed</code> 合成种子区（ws_default）；真实数据请使用普通工作区，或按需在「设置 → 保险柜（可选）」启用保险柜。</p>
-  <form id="profile-form">
-    <div class="profile-grid" role="radiogroup" aria-label="安装档位">
-      <label class="profile-option" for="profile-personal" data-profile="personal">
-        <input class="profile-radio" type="radio" id="profile-personal" name="installProfile" value="personal">
-        <span class="profile-preview" aria-hidden="true">
-          <svg viewBox="0 0 240 132" role="img" aria-label="个人档界面示意">
-            <rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>
-            <rect class="w-side" x="8" y="8" width="58" height="116" rx="8"/>
-            <rect class="w-line w-strong" x="16" y="18" width="38" height="7" rx="3.5"/>
-            <rect class="w-line" x="16" y="34" width="30" height="6" rx="3"/>
-            <rect class="w-line w-faint" x="16" y="48" width="24" height="6" rx="3"/>
-            <rect class="w-panel" x="76" y="8" width="156" height="32" rx="8"/>
-            <rect class="w-line w-strong" x="88" y="20" width="66" height="8" rx="4"/>
-            <rect class="w-chip" x="182" y="18" width="38" height="12" rx="6"/>
-            <rect class="w-panel" x="76" y="48" width="156" height="32" rx="8"/>
-            <rect class="w-line" x="88" y="60" width="48" height="7" rx="3.5"/>
-            <rect class="w-panel" x="76" y="88" width="156" height="36" rx="8"/>
-            <rect class="w-line w-faint" x="88" y="100" width="96" height="6" rx="3"/>
-            <rect class="w-line w-faint" x="88" y="110" width="72" height="6" rx="3"/>
-          </svg>
-        </span>
-        <span class="profile-option-head">
-          <strong>个人</strong>
-          <span class="profile-badge" data-profile-badge="personal" hidden>当前档位</span>
-        </span>
-        <span class="profile-option-desc">适合一个人使用：默认一个工作区，界面更简洁，隐藏邀请与工作区切换。</span>
-        <span class="profile-option-points">最多 1 个活动普通工作区 · 可另开 1 个保险柜工作区 · 无邀请/切换</span>
-      </label>
-      <label class="profile-option" for="profile-team" data-profile="team">
-        <input class="profile-radio" type="radio" id="profile-team" name="installProfile" value="team">
-        <span class="profile-preview" aria-hidden="true">
-          <svg viewBox="0 0 240 132" role="img" aria-label="团队档界面示意">
-            <rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>
-            <rect class="w-side" x="8" y="8" width="66" height="116" rx="8"/>
-            <rect class="w-line w-strong" x="16" y="16" width="40" height="7" rx="3.5"/>
-            <rect class="w-panel" x="14" y="30" width="54" height="16" rx="5"/>
-            <rect class="w-line w-faint" x="20" y="35" width="34" height="5" rx="2.5"/>
-            <rect class="w-panel" x="14" y="50" width="54" height="16" rx="5"/>
-            <rect class="w-line w-faint" x="20" y="55" width="28" height="5" rx="2.5"/>
-            <rect class="w-panel" x="14" y="70" width="54" height="16" rx="5"/>
-            <rect class="w-line w-faint" x="20" y="75" width="38" height="5" rx="2.5"/>
-            <rect class="w-chip-soft" x="14" y="98" width="54" height="16" rx="5"/>
-            <rect class="w-chip" x="22" y="103" width="38" height="6" rx="3"/>
-            <rect class="w-panel" x="84" y="8" width="148" height="34" rx="8"/>
-            <rect class="w-line w-strong" x="96" y="20" width="60" height="8" rx="4"/>
-            <circle class="w-avatar" cx="196" cy="24" r="7"/>
-            <circle class="w-avatar" cx="184" cy="24" r="7"/>
-            <rect class="w-chip" x="204" y="19" width="22" height="10" rx="5"/>
-            <rect class="w-panel" x="84" y="50" width="70" height="34" rx="8"/>
-            <rect class="w-line w-faint" x="94" y="60" width="44" height="6" rx="3"/>
-            <rect class="w-line w-faint" x="94" y="70" width="30" height="6" rx="3"/>
-            <rect class="w-panel" x="162" y="50" width="70" height="34" rx="8"/>
-            <rect class="w-line w-faint" x="172" y="60" width="44" height="6" rx="3"/>
-            <rect class="w-line w-faint" x="172" y="70" width="30" height="6" rx="3"/>
-            <rect class="w-panel" x="84" y="90" width="148" height="34" rx="8"/>
-            <rect class="w-line w-faint" x="94" y="104" width="110" height="6" rx="3"/>
-          </svg>
-        </span>
-        <span class="profile-option-head">
-          <strong>团队</strong>
-          <span class="profile-badge" data-profile-badge="team" hidden>当前档位</span>
-        </span>
-        <span class="profile-option-desc">适合多人协作：可创建多个工作区、邀请成员并按角色协作。</span>
-        <span class="profile-option-points">多工作区 · 邀请成员与成员管理 · 创建默认团队工作区</span>
-      </label>
-      <label class="profile-option" for="profile-blank" data-profile="blank">
-        <input class="profile-radio" type="radio" id="profile-blank" name="installProfile" value="blank">
-        <span class="profile-preview" aria-hidden="true">
-          <svg viewBox="0 0 240 132" role="img" aria-label="空白档界面示意">
-            <rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>
-            <rect class="w-side" x="8" y="8" width="58" height="116" rx="8"/>
-            <rect class="w-line w-strong" x="16" y="18" width="38" height="7" rx="3.5"/>
-            <rect class="w-line w-faint" x="16" y="34" width="28" height="6" rx="3"/>
-            <rect class="w-dash" x="80" y="16" width="152" height="100" rx="10"/>
-            <circle class="w-plus" cx="156" cy="48" r="14"/>
-            <rect class="w-plus-mark" x="154" y="40" width="4" height="16" rx="2"/>
-            <rect class="w-plus-mark" x="148" y="46" width="16" height="4" rx="2"/>
-            <rect class="w-line w-strong" x="112" y="72" width="88" height="8" rx="4"/>
-            <rect class="w-chip" x="126" y="90" width="60" height="14" rx="7"/>
-          </svg>
-        </span>
-        <span class="profile-option-head">
-          <strong>空白</strong>
-          <span class="profile-badge" data-profile-badge="blank" hidden>当前档位</span>
-        </span>
-        <span class="profile-option-desc">适合想从零开始的人：不预建任何工作区，首次进入后自行创建。</span>
-        <span class="profile-option-points">无默认工作区 · 可自行创建工作区与邀请成员</span>
-      </label>
-    </div>
-    <div class="actions"><button type="submit" id="profile-save">保存档位</button></div>
-  </form>
-</section>
-
-<section id="plugins-section" aria-labelledby="plugins-heading" aria-busy="true">
-  <h2 class="section-title" id="plugins-heading">实例插件</h2>
-  <div id="agent-warning" class="notice warn" role="alert" hidden>
-    <p id="agent-warning-text">已勾选 Agent 工作台但尚未安装/启用，可在此重试安装。</p>
-    <button type="button" id="agent-retry">重试安装并启用 Agent 工作台</button>
-  </div>
-  <p id="plugins-empty" class="hint" hidden>暂无已安装插件。</p>
-  <ul id="plugins-list" class="plugins-list"></ul>
-  <p class="hint">仅从服务端本地 <code>--plugins-dir</code> 安装；Agent 工作台默认不授予任何权限。</p>
-</section>
-
-<section id="ops-section" aria-labelledby="ops-heading" aria-busy="true">
-  <h2 class="section-title" id="ops-heading">备份调度状态</h2>
-  <p class="hint">只读摘要：由 <code>hivepost-server-ops backup-scheduled</code> 在每次定时备份后写入 <code>data_dir/ops/backup-status.json</code>；不显示密码、连接串或密钥。</p>
-  <p id="backup-status-summary" class="hint" role="status">正在读取备份状态…</p>
-</section>
-
-<section id="accounts-section" aria-labelledby="accounts-heading" aria-busy="true">
-  <h2 class="section-title" id="accounts-heading">实例账号</h2>
-  <div class="table-wrap">
-  <table>
-    <caption class="sr-only">实例账号列表</caption>
-    <thead><tr><th scope="col">用户名</th><th scope="col">实例管理员</th><th scope="col">工作区角色</th><th scope="col">状态</th></tr></thead>
-    <tbody id="accounts"><tr><td colspan="4">加载中…</td></tr></tbody>
-  </table>
-  </div>
-</section>
-</main>
-<script src="__ADMIN_JS__" defer></script>
-</body>
-</html>
-"#;
-
-const HOME_HTML: &str = r#"<!doctype html>
-<html lang="zh-CN" data-brand="__BRAND__">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>__BRAND__ 工作区</title>
-<link rel="stylesheet" href="__HOME_CSS__">
-</head>
-<body>
-<main>
-<h1>__BRAND__ 工作区</h1>
-<p>已登录：<strong id="user-name">__USERNAME__</strong></p>
-<p>当前工作区：<span id="workspace-name">__WORKSPACE__</span></p>
-<p>这里是登录后的工作区首页（S0-2 最小骨架；完整工作台与记录能力在后续切片提供）。</p>
-<p><a href="/console">进入站点控制台</a></p>
-<button id="logout" type="button">退出登录</button>
-</main>
-<script src="__HOME_JS__" defer></script>
-</body>
-</html>
-"#;
-
 const APP_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN" data-brand="__BRAND__">
 <head>
@@ -1936,27 +1686,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowed_login_next_paths_whitelist_app_and_admin_only() {
+    fn allowed_login_next_paths_whitelist_workspace_and_console_only() {
         assert_eq!(
-            allowed_login_next_paths("/admin"),
-            vec![
-                "/app".to_string(),
-                "/app/".to_string(),
-                "/admin".to_string()
-            ]
-        );
-        assert_eq!(
-            allowed_login_next_paths("/app"),
-            vec!["/app".to_string(), "/app/".to_string()]
+            allowed_login_next_paths(),
+            vec!["/".to_string(), "/console".to_string()]
         );
         let assets = WebAppAssets::new(None);
-        let html = assets.render_login_page("[\"/app\",\"/app/\",\"/admin\"]", "HivePost", None);
-        assert!(html.contains(
-            "data-allowed-next=\"[&quot;/app&quot;,&quot;/app/&quot;,&quot;/admin&quot;]\""
-        ));
-        assert!(html.contains("/app/assets/login."));
-        assert!(html.contains("src=\"/app/assets/login."));
-        assert!(html.contains("href=\"/app/assets/login."));
+        let html = assets.render_login_page("[\"/\",\"/console\"]", "HivePost", None);
+        assert!(html.contains("data-allowed-next=\"[&quot;/&quot;,&quot;/console&quot;]\""));
+        assert!(html.contains("/assets/login."));
+        assert!(html.contains("src=\"/assets/login."));
+        assert!(html.contains("href=\"/assets/login."));
         assert!(!html.contains("<style"));
         assert!(!html.contains("<script>"));
         assert!(!html.contains("style="));
@@ -1970,7 +1710,7 @@ mod tests {
     fn pages_render_effective_site_name_and_maintenance_notice_safely() {
         let assets = WebAppAssets::new(None);
         let login =
-            assets.render_login_page("[\"/app\"]", "我的 <站点>", Some("升级中 & <b>稍候</b>"));
+            assets.render_login_page("[\"/\"]", "我的 <站点>", Some("升级中 & <b>稍候</b>"));
         assert!(
             login.contains("<title>登录 · 我的 &lt;站点&gt;</title>"),
             "{login}"
@@ -1984,21 +1724,14 @@ mod tests {
         assert!(!login.contains("<b>稍候"), "维护提示文案必须转义：{login}");
         assert!(!login.contains("__MAINTENANCE_NOTICE__"));
         // 未开启维护时不留公告占位。
-        let plain = assets.render_login_page("[\"/app\"]", "HivePost", None);
+        let plain = assets.render_login_page("[\"/\"]", "HivePost", None);
         assert!(!plain.contains("维护模式已开启"));
         assert!(!plain.contains("class=\"notice\""));
         assert!(!plain.contains("__MAINTENANCE_NOTICE__"));
 
         let app = assets.render_page("我的站点");
         assert!(app.contains("<title>我的站点 工作区</title>"), "{app}");
-        let admin = assets.render_admin_page("owner", "我的站点");
-        assert!(
-            admin.contains("<title>我的站点 实例管理后台</title>"),
-            "{admin}"
-        );
-        let home = assets.render_home_page("owner", "默认工作区", "我的站点");
-        assert!(home.contains("<title>我的站点 工作区</title>"), "{home}");
-        assert!(home.contains("<h1>我的站点 工作区</h1>"), "{home}");
+        assert!(app.contains("<h1>我的站点 工作区</h1>"), "{app}");
         let console = assets.render_console_page("owner", "默认工作区", "我的站点");
         assert!(
             console.contains("<title>我的站点 控制台</title>"),
@@ -2009,7 +1742,7 @@ mod tests {
         // 维护提示响应：API 为 503 JSON，页面为 503 提示页。
         let json_resp = maintenance_response("/api/state", "我的站点", Some("升级 & <结束>"));
         assert_eq!(json_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
-        let html_resp = maintenance_response("/app", "我的 <站点>", Some("升级 & <结束>"));
+        let html_resp = maintenance_response("/", "我的 <站点>", Some("升级 & <结束>"));
         assert_eq!(html_resp.status(), StatusCode::SERVICE_UNAVAILABLE);
     }
 
@@ -2017,8 +1750,8 @@ mod tests {
     fn web_app_assets_are_content_addressed_and_whitelisted() {
         let assets = WebAppAssets::new(Some(b"\0asm\x01\0\0\0synthetic".to_vec()));
         let page = assets.render_page("HivePost");
-        assert!(page.contains("/app/assets/app."));
-        assert!(page.contains("/app/assets/hivepost_workspace_wasm."));
+        assert!(page.contains("/assets/app."));
+        assert!(page.contains("/assets/hivepost_workspace_wasm."));
         let js_name = assets.app_js_path.clone();
         let css_name = assets.app_css_path.clone();
         let wasm_name = assets.wasm_path.clone().unwrap();
@@ -2043,26 +1776,6 @@ mod tests {
                 ".box",
             ),
             (
-                assets.admin_js_path.clone(),
-                "text/javascript; charset=utf-8",
-                "api/platform/admin/accounts",
-            ),
-            (
-                assets.admin_css_path.clone(),
-                "text/css; charset=utf-8",
-                ".section-title",
-            ),
-            (
-                assets.home_js_path.clone(),
-                "text/javascript; charset=utf-8",
-                "logout",
-            ),
-            (
-                assets.home_css_path.clone(),
-                "text/css; charset=utf-8",
-                "button",
-            ),
-            (
                 assets.console_js_path.clone(),
                 "text/javascript; charset=utf-8",
                 "console",
@@ -2085,18 +1798,7 @@ mod tests {
             .render_page("HivePost")
             .contains("hivepost_workspace_wasm"));
 
-        let admin_html = assets.render_admin_page("<admin>", "HivePost");
-        assert!(admin_html.contains("/app/assets/admin."));
-        assert!(admin_html.contains("&lt;admin&gt;"));
-        assert!(!admin_html.contains("<style"));
-        assert!(!admin_html.contains("<script>"));
-        assert!(!admin_html.contains("style="));
-        let home_html = assets.render_home_page("alice", "ws_demo", "HivePost");
-        assert!(home_html.contains("/app/assets/home."));
-        assert!(home_html.contains("alice"));
-        assert!(!home_html.contains("<style"));
-        assert!(!home_html.contains("<script>"));
-        for template in [LOGIN_HTML, ADMIN_HTML, HOME_HTML, APP_HTML, CONSOLE_HTML] {
+        for template in [LOGIN_HTML, APP_HTML, CONSOLE_HTML] {
             assert!(!template.contains("<style"));
             assert!(!template.contains("<script>"));
             assert!(!template.contains("style="));

@@ -704,7 +704,7 @@
         }
         requestLock("已退出登录", true);
         session.csrfToken = null;
-        location.replace("/login?next=%2Fapp");
+        location.replace("/login?next=%2F");
       },
     });
     elements.statusBar.appendChild(elements.lockButton);
@@ -5605,7 +5605,7 @@
             session.passwordChangeRequired = false;
             if (local.restricted === "password") {
               setStatus("口令已修改，正在刷新…", "ok");
-              location.replace("/app");
+              location.replace("/");
               return;
             }
             setStatus("口令已修改；其他设备会话已撤销。", "ok");
@@ -5902,7 +5902,7 @@
         return r.json();
       });
       if (!me || !me.authenticated) {
-        location.replace("/login?next=%2Fapp");
+        location.replace("/login?next=%2F");
         return;
       }
       session.accountId = me.user && me.user.id;
@@ -5964,14 +5964,7 @@
       setStatus("已登录：" + session.username + "。", "info");
       render();
       if (local.restricted) {
-        var onboardingHint =
-          new URLSearchParams(location.search).get("onboarding") || local.restricted;
-        setStatus(
-          onboardingHint === "totp"
-            ? "请先完成 TOTP 2FA 绑定。"
-            : "请先按新口令策略修改口令。",
-          "info"
-        );
+        setStatus("请先按新口令策略修改口令。", "info");
         if (elements.securityPanel) {
           try {
             elements.securityPanel.scrollIntoView({ block: "start" });

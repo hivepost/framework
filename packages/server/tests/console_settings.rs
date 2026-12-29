@@ -313,13 +313,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
         &[("Cookie", admin_cookie.as_str())],
     );
     assert_eq!(status, 200);
-    let (status, _, _) = http(
-        port,
-        "GET",
-        "/app",
-        None,
-        &[("Cookie", admin_cookie.as_str())],
-    );
+    let (status, _, _) = http(port, "GET", "/", None, &[("Cookie", admin_cookie.as_str())]);
     assert_eq!(status, 200);
 
     // 6) 创建普通成员并登录。
@@ -362,7 +356,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, head, body) = http(
         port,
         "GET",
-        "/app",
+        "/",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
@@ -389,14 +383,18 @@ async fn console_maintenance_backup_status_and_totp_state() {
             && low_head.contains("frame-ancestors 'none'"),
         "{head}"
     );
-    let (status, _, _) = http(
+    let (status, head, _) = http(
         port,
         "GET",
         "/console",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
-    assert_eq!(status, 503, "维护模式同样拦截非管理员的控制台页面");
+    assert_eq!(
+        status, 302,
+        "控制台仅实例管理员可进，普通成员被送回工作区：{head}"
+    );
+    assert!(head.to_ascii_lowercase().contains("location: /"), "{head}");
     // 认证自助接口不被维护模式拦截。
     let (status, _, body) = http(
         port,
@@ -408,7 +406,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["authenticated"], true);
     // 未登录访问页面仍先跳登录页（不是 503）。
-    let (status, head, _) = http(port, "GET", "/app", None, &[]);
+    let (status, head, _) = http(port, "GET", "/", None, &[]);
     assert_eq!(status, 302, "{head}");
     assert!(
         head.to_ascii_lowercase().contains("location: /login"),
@@ -437,7 +435,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _, _) = http(
         port,
         "GET",
-        "/app",
+        "/",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
@@ -518,7 +516,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _, body) = http(
         port,
         "GET",
-        "/app",
+        "/",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
@@ -1179,14 +1177,15 @@ async fn console_maintenance_backup_status_and_totp_state() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["maintenance"]["enabled"], false);
-    let (status, _, _) = http(
+    let (status, _, body) = http(
         port,
         "GET",
         "/api/console/overview",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
-    assert_eq!(status, 200);
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
 
     // 14) 定时备份调度：默认视图 → 权限/CSRF/校验 → 保存 → 计划视图与部署片段 → 状态联动。
     //     先清掉第 10 步写入的状态文件，从「尚无执行记录」开始验证。

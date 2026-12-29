@@ -2090,7 +2090,6 @@ async fn sap_07_timeout_panic_boundary_rolls_back_and_keeps_process_healthy() {
             ),
         ),
         kernel: Arc::new(std::sync::Mutex::new(kernel)),
-        admin_path: "/admin".to_string(),
         cookie_secure: false,
         allowed_hosts: Arc::new(BTreeSet::from([
             "127.0.0.1:4318".to_string(),

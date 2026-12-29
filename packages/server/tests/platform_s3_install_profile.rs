@@ -689,7 +689,7 @@ async fn setup_personal_default_creates_e2ee_shell_installs_agent_without_permis
     assert_eq!(resp.status, 200, "{}", resp.text());
     let body = resp.json();
     assert_eq!(body["authenticated"], true);
-    assert_eq!(body["redirectTo"], "/admin");
+    assert_eq!(body["redirectTo"], "/console");
     assert!(body.get("totpSetupRequired").is_none());
     assert_eq!(body["totpEnabled"], false);
     assert_eq!(body["installProfile"], "personal");
@@ -1264,9 +1264,12 @@ async fn agent_precheck_failure_degrades_setup_with_failure_audit() {
     )
     .json();
     assert_eq!(profile["agentWorkbenchSelected"], true);
-    let admin = session_request(server.port, &session, "GET", "/admin", None);
-    assert_eq!(admin.status, 200);
-    assert!(admin.text().contains("agent-retry"));
+    // 旧 /admin 已并入控制台；Agent 工作台重试入口由控制台「扩展」页按同一份实例档位数据渲染。
+    let console = session_request(server.port, &session, "GET", "/console", None);
+    assert_eq!(console.status, 200);
+    assert!(console.text().contains("console-root"));
+    let legacy_admin = session_request(server.port, &session, "GET", "/admin", None);
+    assert_eq!(legacy_admin.status, 404);
 }
 
 fn copy_dir(from: &Path, to: &Path) {

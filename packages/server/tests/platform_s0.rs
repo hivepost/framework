@@ -603,12 +603,6 @@ fn invalid_startup_config_refuses_to_start_without_leaking_secrets() {
     assert!(!success, "非法日志级别必须拒绝启动：{stderr}");
     assert!(stderr.contains("HIVEPOST_LOG_LEVEL"), "{stderr}");
     assert!(!stderr.contains("supersecret-pass"), "{stderr}");
-    let (success, _stdout, stderr) = run(&[("HIVEPOST_ADMIN_PATH", "no-leading-slash")]);
-    assert!(!success, "非法后台路径必须拒绝启动：{stderr}");
-    assert!(stderr.contains("HIVEPOST_ADMIN_PATH"), "{stderr}");
-    let (success, _stdout, stderr) = run(&[("HIVEPOST_ADMIN_PATH", "/login")]);
-    assert!(!success, "保留后台路径必须拒绝启动：{stderr}");
-    assert!(stderr.contains("HIVEPOST_ADMIN_PATH"), "{stderr}");
 }
 
 #[test]

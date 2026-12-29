@@ -67,7 +67,6 @@ pub struct SiteRunArgs {
     pub registry_sync_url: Option<String>,
     pub registry_sync_interval_ms: Option<u64>,
     pub registry_envelope: Option<PathBuf>,
-    pub admin_path: String,
     pub logger: Arc<StructuredLogger>,
 }
 
@@ -79,7 +78,6 @@ struct SiteBoot {
     registry_sync_url: Option<String>,
     registry_sync_interval_ms: Option<u64>,
     registry_envelope: Option<PathBuf>,
-    admin_path: String,
     logger: Arc<StructuredLogger>,
 }
 
@@ -91,7 +89,6 @@ impl SiteBoot {
             registry_sync_url: args.registry_sync_url.clone(),
             registry_sync_interval_ms: args.registry_sync_interval_ms,
             registry_envelope: args.registry_envelope.clone(),
-            admin_path: args.admin_path.clone(),
             logger: args.logger.clone(),
         }
     }
@@ -282,7 +279,6 @@ async fn assemble_installed(
         data_dir: &data_dir,
         host,
         port,
-        admin_path: &boot.admin_path,
         cookie_secure,
         hsm_key_hex: &hsm_key_hex,
         logger: boot.logger.clone(),
@@ -677,7 +673,6 @@ async fn install_run(
         data_dir: &state.layout.data_dir(),
         host: &state.host,
         port: state.port,
-        admin_path: &state.boot.admin_path,
         cookie_secure: state.cookie_secure,
         hsm_key_hex: &hsm_key_hex,
         logger: state.boot.logger.clone(),

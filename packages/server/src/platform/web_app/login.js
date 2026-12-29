@@ -63,8 +63,8 @@
   }
 
   function safeNextTarget(next, isAdmin, fallback) {
-    if (next === "/app" || next === "/app/") return next;
-    if (isAdmin && next) return next;
+    if (next === "/") return "/";
+    if (isAdmin && next === "/console") return next;
     return fallback;
   }
 

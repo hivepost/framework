@@ -521,7 +521,6 @@ pub(crate) struct PlatformRouterBoot<'a> {
     pub data_dir: &'a Path,
     pub host: &'a str,
     pub port: u16,
-    pub admin_path: &'a str,
     pub cookie_secure: bool,
     pub hsm_key_hex: &'a str,
     pub logger: Arc<StructuredLogger>,
@@ -559,7 +558,6 @@ pub(crate) async fn build_platform_router(
         db: boot.db.clone(),
         e2ee,
         kernel: Arc::new(std::sync::Mutex::new(boot.kernel)),
-        admin_path: boot.admin_path.to_string(),
         cookie_secure: boot.cookie_secure,
         allowed_hosts,
         bind_host_loopback: is_loopback(boot.host),
@@ -651,7 +649,6 @@ pub async fn run_main() -> ExitCode {
             registry_sync_url: args.registry_sync_url.clone(),
             registry_sync_interval_ms: args.registry_sync_interval_ms,
             registry_envelope: args.registry_envelope.clone(),
-            admin_path: platform_config.admin_path.clone(),
             logger: logger.clone(),
         })
         .await;
@@ -744,7 +741,6 @@ pub async fn run_main() -> ExitCode {
                     data_dir: &data_dir,
                     host: &host,
                     port,
-                    admin_path: &platform_config.admin_path,
                     cookie_secure,
                     hsm_key_hex: &hsm_key_hex,
                     logger,

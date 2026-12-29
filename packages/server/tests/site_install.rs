@@ -605,7 +605,7 @@ async fn console_apis_manage_theme_and_site_settings() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("id=\"console-root\""), "{body}");
-    assert!(body.contains("/app/assets/console."), "{body}");
+    assert!(body.contains("/assets/console."), "{body}");
     assert!(!body.contains("<style"), "{body}");
     assert!(!body.contains("onclick="), "{body}");
     assert!(

@@ -315,13 +315,17 @@ async fn platform_setup_login_rotation_logout_and_restart_persistence() {
         "平台模式不得出现 devAccount"
     );
 
-    // 未登录访问后台页跳转 /login?next=…；后台 API 401。
-    let (status, head, _body) = http_request(port, "GET", "/admin", &[], None);
+    // 未登录访问控制台页跳转 /login?next=…；后台 API 401；旧 /admin 与 /app 已移除。
+    let (status, head, _body) = http_request(port, "GET", "/console", &[], None);
     assert_eq!(status, 302, "{head}");
     assert_eq!(
         header_value(&head, "location").as_deref(),
-        Some("/login?next=%2Fadmin")
+        Some("/login?next=%2Fconsole")
     );
+    for removed in ["/admin", "/app", "/app/"] {
+        let (status, _head, _body) = http_request(port, "GET", removed, &[], None);
+        assert_eq!(status, 404, "{removed} 应已清理");
+    }
     let (status, _head, body) =
         http_request(port, "GET", "/api/platform/admin/accounts", &[], None);
     assert_eq!(status, 401, "{body}");
@@ -373,7 +377,7 @@ async fn platform_setup_login_rotation_logout_and_restart_persistence() {
         default_ws, "ws_default",
         "新安装不再创建 legacy_seed ws_default"
     );
-    assert_eq!(created["redirectTo"], "/admin");
+    assert_eq!(created["redirectTo"], "/console");
     assert_eq!(created["installProfile"], "personal");
     assert_eq!(created["defaultWorkspaceId"], default_ws);
     assert_eq!(created["agentWorkbench"]["selected"], true);
@@ -643,34 +647,33 @@ async fn platform_admin_path_roles_csrf_origin_host_and_content_type() {
     };
     let tmp = tempdir().unwrap();
     let data_dir = tmp.path().join("server-data");
-    let admin_path = "/ops-panel";
+    let admin_path = "/console";
     let server = spawn_server(
         &data_dir,
         "127.0.0.1",
-        &[
-            ("HIVEPOST_DATABASE_URL", db.app_url()),
-            ("HIVEPOST_ADMIN_PATH", admin_path),
-        ],
+        &[("HIVEPOST_DATABASE_URL", db.app_url())],
         false,
     );
     let port = server.port;
 
-    // 自定义后台路径：旧 /admin 404；未登录访问新路径跳转 /login?next=…。
-    let (status, _head, _body) = http_request(port, "GET", "/admin", &[], None);
-    assert_eq!(status, 404);
+    // 旧 /admin 与 /app 已移除（404）；未登录访问 /console 跳转 /login?next=…。
+    for removed in ["/admin", "/app"] {
+        let (status, _head, _body) = http_request(port, "GET", removed, &[], None);
+        assert_eq!(status, 404, "{removed} 应已清理");
+    }
     let (status, head, _body) = http_request(port, "GET", admin_path, &[], None);
     assert_eq!(status, 302, "{head}");
     assert_eq!(
         header_value(&head, "location").as_deref(),
-        Some("/login?next=%2Fops-panel")
+        Some("/login?next=%2Fconsole")
     );
     let (cookie, csrf, created) = setup_owner(port, "owner", "Maple-Vault-Pass-2026");
-    assert_eq!(created["redirectTo"], admin_path);
+    assert_eq!(created["redirectTo"], "/console");
     let (status, _head, body) = http_request(port, "GET", admin_path, &[("Cookie", &cookie)], None);
     assert_eq!(status, 200, "{body}");
-    assert!(body.contains("实例管理后台"));
+    assert!(body.contains("控制台"));
     let (status, _head, _body) = http_request(port, "GET", "/admin", &[("Cookie", &cookie)], None);
-    assert_eq!(status, 404, "配置新路径后旧路径必须 404");
+    assert_eq!(status, 404, "旧 /admin 必须 404");
 
     // 管理员可列出与创建账号；普通账号无实例管理员权限。
     let (status, _head, body) = http_request(
@@ -783,10 +786,10 @@ async fn platform_admin_path_roles_csrf_origin_host_and_content_type() {
     let (status, _head, body) = http_request(port, "GET", "/", &[("Cookie", &member_cookie)], None);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("HivePost 工作区"));
-    let (status, _head, body) =
+    let (status, head, _body) =
         http_request(port, "GET", admin_path, &[("Cookie", &member_cookie)], None);
-    assert_eq!(status, 403, "{body}");
-    assert!(body.contains("auth.forbidden"));
+    assert_eq!(status, 302, "普通成员访问 /console 应回到工作区");
+    assert_eq!(header_value(&head, "location").as_deref(), Some("/"));
     let (status, _head, body) = http_request(
         port,
         "GET",
@@ -918,9 +921,10 @@ async fn platform_last_admin_disable_and_password_reset_revoke_sessions() {
         r#"{"instanceAdmin":false}"#,
     );
     assert_eq!(status, 200, "{body}");
-    let (status, _head, body) =
-        http_request(port, "GET", "/admin", &[("Cookie", &owner_cookie)], None);
-    assert_eq!(status, 403, "{body}");
+    let (status, head, _body) =
+        http_request(port, "GET", "/console", &[("Cookie", &owner_cookie)], None);
+    assert_eq!(status, 302, "降权后的会话立即失去控制台入口");
+    assert_eq!(header_value(&head, "location").as_deref(), Some("/"));
 
     // admin2 现在是最后一个实例管理员：不能被降权。
     let admin2_csrf = csrf_from_me(port, &admin2_cookie);
@@ -1270,11 +1274,10 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
     let port = server.port;
 
     // 登录页：外置内容寻址脚本/样式 + 严格 CSP（无 unsafe-inline / 无 wasm-unsafe-eval）；
-    // next 仅白名单 [/app, /app/, admin_path] 写入 data-allowed-next 由登录脚本读取。
+    // next 仅白名单 [/ , /console] 写入 data-allowed-next 由登录脚本读取。
     let (status, head, login_html) = http_request(port, "GET", "/login", &[], None);
     assert_eq!(status, 200, "{login_html}");
-    assert!(login_html
-        .contains("data-allowed-next=\"[&quot;/app&quot;,&quot;/app/&quot;,&quot;/admin&quot;]\""));
+    assert!(login_html.contains("data-allowed-next=\"[&quot;/&quot;,&quot;/console&quot;]\""));
     assert!(!login_html.contains("<style"));
     assert!(!login_html.contains("<script>"));
     assert!(!login_html.contains("style="));
@@ -1288,7 +1291,7 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .unwrap();
-    assert!(login_js_path.starts_with("/app/assets/login.") && login_js_path.ends_with(".js"));
+    assert!(login_js_path.starts_with("/assets/login.") && login_js_path.ends_with(".js"));
     let (status, head, login_js) = http_request(port, "GET", login_js_path, &[], None);
     assert_eq!(status, 200, "{login_js}");
     assert!(header_value(&head, "content-type")
@@ -1306,7 +1309,7 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .unwrap();
-    assert!(login_css_path.starts_with("/app/assets/login.") && login_css_path.ends_with(".css"));
+    assert!(login_css_path.starts_with("/assets/login.") && login_css_path.ends_with(".css"));
     let (status, head, login_css) = http_request(port, "GET", login_css_path, &[], None);
     assert_eq!(status, 200, "{login_css}");
     assert!(header_value(&head, "content-type")
@@ -1314,24 +1317,20 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         .starts_with("text/css"));
     assert!(login_css.contains(".box"));
 
-    // 未登录访问 /app 与 /app/ 重定向到 /login?next=…（百分号编码）。
-    let (status, head, _body) = http_request(port, "GET", "/app", &[], None);
+    // 未登录访问工作区 / 重定向到 /login?next=…；旧 /app 已清理（404）。
+    let (status, head, _body) = http_request(port, "GET", "/", &[], None);
     assert_eq!(status, 302, "{head}");
     assert_eq!(
         header_value(&head, "location").as_deref(),
-        Some("/login?next=%2Fapp")
+        Some("/login?next=%2F")
     );
-    let (status, head, _body) = http_request(port, "GET", "/app/", &[], None);
-    assert_eq!(status, 302, "{head}");
-    assert_eq!(
-        header_value(&head, "location").as_deref(),
-        Some("/login?next=%2Fapp%2F")
-    );
+    let (status, _head, _body) = http_request(port, "GET", "/app", &[], None);
+    assert_eq!(status, 404);
 
     let (cookie, csrf, _created) = setup_owner(port, "owner", "Maple-Vault-Pass-2026");
 
-    // 已登录访问 /app：严格 CSP（无 unsafe-inline，含 wasm-unsafe-eval）、no-store、无 CORS。
-    let (status, head, app_html) = http_request(port, "GET", "/app", &[("Cookie", &cookie)], None);
+    // 已登录访问工作区 /：严格 CSP（无 unsafe-inline，含 wasm-unsafe-eval）、no-store、无 CORS。
+    let (status, head, app_html) = http_request(port, "GET", "/", &[("Cookie", &cookie)], None);
     assert_eq!(status, 200, "{app_html}");
     let csp = header_value(&head, "content-security-policy").unwrap();
     assert!(
@@ -1348,7 +1347,7 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         .unwrap()
         .contains("camera=()"));
     assert!(header_value(&head, "access-control-allow-origin").is_none());
-    assert!(app_html.contains("/app/assets/app."));
+    assert!(app_html.contains("/assets/app."));
     assert!(app_html.contains("hivepost_workspace_wasm."));
     assert!(!app_html.contains("<script>"));
 
@@ -1367,12 +1366,12 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .unwrap();
-    assert!(js_path.starts_with("/app/assets/app.") && js_path.ends_with(".js"));
-    assert!(css_path.starts_with("/app/assets/app.") && css_path.ends_with(".css"));
+    assert!(js_path.starts_with("/assets/app.") && js_path.ends_with(".js"));
+    assert!(css_path.starts_with("/assets/app.") && css_path.ends_with(".css"));
     assert_eq!(
         wasm_path,
         format!(
-            "/app/assets/hivepost_workspace_wasm.{}.wasm",
+            "/assets/hivepost_workspace_wasm.{}.wasm",
             &hivepost_core::workspace_vault::sha256_hex(b"\0asm\x01\0\0\0synthetic-wasm")[..16]
         )
     );
@@ -1412,16 +1411,16 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
 
     // 资产路径白名单：未知/穿越/编码穿越/子路径一律不返回 200。
     for bad in [
-        "/app/assets/unknown.js",
-        "/app/assets/../app.js",
-        "/app/assets/%2e%2e%2fapp.js",
-        "/app/assets/sub/app.js",
+        "/assets/unknown.js",
+        "/assets/../app.js",
+        "/assets/%2e%2e%2fapp.js",
+        "/assets/sub/app.js",
     ] {
         let (status, _head, _body) = http_request(port, "GET", bad, &[], None);
         assert_ne!(status, 200, "bad asset path must be rejected: {bad}");
     }
 
-    // 非管理员登录用户可访问 /app；/admin 仍仅实例管理员且 CSP 保持既有口径。
+    // 非管理员登录用户可访问工作区 /；控制台 /console 仅实例管理员（成员回到 /）。
     let (status, body) = auth_post(
         port,
         &cookie,
@@ -1434,53 +1433,44 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         login_user(port, "member1", "Cedar-Grove-Pass-2026");
     assert_eq!(status, 200);
     let member_cookie = member_cookie.unwrap();
-    let (status, _head, body) =
-        http_request(port, "GET", "/app", &[("Cookie", &member_cookie)], None);
+    let (status, _head, body) = http_request(port, "GET", "/", &[("Cookie", &member_cookie)], None);
     assert_eq!(status, 200, "{body}");
+    let (status, head, _body) =
+        http_request(port, "GET", "/console", &[("Cookie", &member_cookie)], None);
+    assert_eq!(status, 302, "普通成员访问 /console 回到工作区");
+    assert_eq!(header_value(&head, "location").as_deref(), Some("/"));
     let (status, _head, _body) =
         http_request(port, "GET", "/admin", &[("Cookie", &member_cookie)], None);
-    assert_eq!(status, 403);
-    let (status, head, admin_html) =
-        http_request(port, "GET", "/admin", &[("Cookie", &cookie)], None);
-    assert_eq!(status, 200, "{admin_html}");
-    let admin_csp = header_value(&head, "content-security-policy").unwrap();
-    assert!(admin_csp.contains("script-src 'self'"), "{admin_csp}");
-    assert!(!admin_csp.contains("unsafe-inline"), "{admin_csp}");
-    assert!(!admin_csp.contains("wasm-unsafe-eval"), "{admin_csp}");
-    assert!(!admin_html.contains("<style"));
-    assert!(!admin_html.contains("<script>"));
-    assert!(!admin_html.contains("style="));
-    let admin_js_path = admin_html
+    assert_eq!(status, 404);
+    let (status, head, console_html) =
+        http_request(port, "GET", "/console", &[("Cookie", &cookie)], None);
+    assert_eq!(status, 200, "{console_html}");
+    let console_csp = header_value(&head, "content-security-policy").unwrap();
+    assert!(console_csp.contains("script-src 'self'"), "{console_csp}");
+    assert!(!console_csp.contains("unsafe-inline"), "{console_csp}");
+    assert!(!console_csp.contains("wasm-unsafe-eval"), "{console_csp}");
+    assert!(!console_html.contains("<style"));
+    assert!(!console_html.contains("<script>"));
+    assert!(!console_html.contains("style="));
+    let console_js_path = console_html
         .split("src=\"")
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .unwrap();
-    assert!(admin_js_path.starts_with("/app/assets/admin.") && admin_js_path.ends_with(".js"));
-    let (status, head, admin_js) = http_request(port, "GET", admin_js_path, &[], None);
-    assert_eq!(status, 200, "{admin_js}");
+    assert!(console_js_path.starts_with("/assets/console.") && console_js_path.ends_with(".js"));
+    let (status, head, console_js) = http_request(port, "GET", console_js_path, &[], None);
+    assert_eq!(status, 200, "{console_js}");
     assert!(header_value(&head, "content-type")
         .unwrap()
         .starts_with("text/javascript"));
-    assert!(admin_js.contains("/api/platform/admin/accounts"));
-    let admin_css_path = admin_html
+    assert!(console_js.contains("/api/platform/admin/instance/profile"));
+    let console_css_path = console_html
         .split("href=\"")
         .nth(1)
         .and_then(|rest| rest.split('"').next())
         .unwrap();
-    assert!(admin_css_path.starts_with("/app/assets/admin.") && admin_css_path.ends_with(".css"));
-    let (status, _head, admin_css) = http_request(port, "GET", admin_css_path, &[], None);
-    assert_eq!(status, 200, "{admin_css}");
-    assert!(admin_css.contains(".section-title"));
-
-    // 登录后首页同样外置资产 + 严格 CSP（无内联脚本/样式）。
-    let (status, head, home_html) = http_request(port, "GET", "/", &[("Cookie", &cookie)], None);
-    assert_eq!(status, 200, "{home_html}");
-    assert!(home_html.contains("HivePost 工作区"));
-    assert!(home_html.contains("/app/assets/home."));
-    assert!(!home_html.contains("<style"));
-    assert!(!home_html.contains("<script>"));
-    let home_csp = header_value(&head, "content-security-policy").unwrap();
-    assert!(home_csp.contains("script-src 'self'"), "{home_csp}");
-    assert!(!home_csp.contains("unsafe-inline"), "{home_csp}");
-    assert!(!home_csp.contains("wasm-unsafe-eval"), "{home_csp}");
+    assert!(console_css_path.starts_with("/assets/console.") && console_css_path.ends_with(".css"));
+    let (status, _head, console_css) = http_request(port, "GET", console_css_path, &[], None);
+    assert_eq!(status, 200, "{console_css}");
+    assert!(console_css.contains(".profile-grid"));
 }

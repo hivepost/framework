@@ -264,8 +264,7 @@ pub fn route_template(path: &str) -> &'static str {
     match path {
         "/" => return "/",
         "/login" => return "/login",
-        "/app" | "/app/" => return "/app",
-        "/admin" => return "/admin",
+        "/console" => return "/console",
         "/healthz" => return "/healthz",
         "/readyz" => return "/readyz",
         "/metrics" => return "/metrics",
@@ -284,7 +283,7 @@ pub fn route_template(path: &str) -> &'static str {
         "/api/workspaces" => return "/api/workspaces",
         _ => {}
     }
-    if path.starts_with("/app/assets/") {
+    if path.starts_with("/assets/") {
         return "static";
     }
     if path.starts_with("/apps/") {
@@ -505,8 +504,9 @@ mod tests {
 
     #[test]
     fn route_templates_are_low_cardinality_and_hide_ids() {
-        assert_eq!(route_template("/app"), "/app");
-        assert_eq!(route_template("/app/assets/app.abc.js"), "static");
+        assert_eq!(route_template("/"), "/");
+        assert_eq!(route_template("/console"), "/console");
+        assert_eq!(route_template("/assets/app.abc.js"), "static");
         assert_eq!(
             route_template("/api/workspaces/ws_secretid/objects/record/abc"),
             "/api/workspaces/:id/objects/*"

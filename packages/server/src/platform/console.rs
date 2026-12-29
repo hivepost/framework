@@ -1253,9 +1253,8 @@ async fn overview(
             "activeThemeId": themes["activeThemeId"],
         },
         "links": {
-            "workspace": "/app",
+            "workspace": "/",
             "console": "/console",
-            "instanceAdmin": state.admin_path,
         }
     }))
     .into_response()

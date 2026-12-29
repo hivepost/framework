@@ -131,13 +131,12 @@ fn describe_pg(pg: &PgConfig) -> String {
     format!("{host}:{port}/{dbname}")
 }
 
-/// 启动期平台配置：日志级别、可选数据库与后台路径。`HIVEPOST_DATABASE_URL` 未设置时
+/// 启动期平台配置：日志级别与可选数据库。`HIVEPOST_DATABASE_URL` 未设置时
 /// 保持现有单用户单柜模式（不要求 PG）；一旦设置则所有数据库错误 fail-closed。
 #[derive(Clone)]
 pub struct PlatformConfig {
     pub log_level: LogLevel,
     pub database: Option<DatabaseConfig>,
-    pub admin_path: String,
 }
 
 impl PlatformConfig {
@@ -152,98 +151,9 @@ impl PlatformConfig {
             Ok(raw) if !raw.trim().is_empty() => Some(DatabaseConfig::parse(&raw)?),
             _ => None,
         };
-        let admin_path = parse_admin_path(env::var("HIVEPOST_ADMIN_PATH").ok())?;
         Ok(Self {
             log_level,
             database,
-            admin_path,
         })
-    }
-}
-
-/// 后台路径配置：默认 `/admin`；可配置为单段/多段安全 ASCII 路径，保留路径不可占用。
-pub fn parse_admin_path(raw: Option<String>) -> Result<String, PlatformError> {
-    let path = raw
-        .map(|value| value.trim().to_string())
-        .filter(|value| !value.is_empty())
-        .unwrap_or_else(|| "/admin".to_string());
-    if path.len() > 64 {
-        return Err(PlatformError::config(
-            "HIVEPOST_ADMIN_PATH 过长（最多 64 字符）",
-        ));
-    }
-    if !path.starts_with('/') || path == "/" || path.starts_with("//") || path.ends_with('/') {
-        return Err(PlatformError::config(
-            "HIVEPOST_ADMIN_PATH 必须是以 / 开头的绝对路径，不能为根路径或带尾斜杠",
-        ));
-    }
-    if path.contains(['?', '#', '\\']) || path.chars().any(|ch| ch.is_whitespace()) {
-        return Err(PlatformError::config("HIVEPOST_ADMIN_PATH 含非法字符"));
-    }
-    for segment in path.split('/').skip(1) {
-        if segment.is_empty()
-            || segment.len() > 32
-            || !segment
-                .chars()
-                .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '-' | '_' | '.'))
-            || segment == "."
-            || segment == ".."
-        {
-            return Err(PlatformError::config(
-                "HIVEPOST_ADMIN_PATH 只允许字母、数字、-、_、. 组成的路径段",
-            ));
-        }
-    }
-    const RESERVED: &[&str] = &[
-        "/login",
-        "/api",
-        "/healthz",
-        "/readyz",
-        "/app.js",
-        "/panel-sdk.js",
-        "/style.css",
-        "/favicon.ico",
-    ];
-    if RESERVED.contains(&path.as_str()) || path.starts_with("/api/") {
-        return Err(PlatformError::config(
-            "HIVEPOST_ADMIN_PATH 不能占用平台保留路径",
-        ));
-    }
-    Ok(path)
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn admin_path_defaults_and_validates_reserved_or_unsafe_values() {
-        assert_eq!(parse_admin_path(None).unwrap(), "/admin");
-        assert_eq!(parse_admin_path(Some("  ".into())).unwrap(), "/admin");
-        assert_eq!(
-            parse_admin_path(Some("/ops-panel".into())).unwrap(),
-            "/ops-panel"
-        );
-        assert_eq!(
-            parse_admin_path(Some("/backoffice/v2".into())).unwrap(),
-            "/backoffice/v2"
-        );
-        for invalid in [
-            "admin",
-            "/",
-            "//admin",
-            "/admin/",
-            "/login",
-            "/api/anything",
-            "/healthz",
-            "/ops panel",
-            "/ops?x=1",
-            "/../admin",
-        ] {
-            assert!(
-                parse_admin_path(Some(invalid.into())).is_err(),
-                "应拒绝非法后台路径：{invalid}"
-            );
-        }
     }
 }

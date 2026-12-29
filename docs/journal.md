@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2q 合并入口：/ 为工作区、/console 仅实例管理员、清理 /app 与 /admin
+- 做了什么：单一登录页 `/login` 后按角色分流（实例管理员 → `/console`，普通成员 → `/`，既有管理员需改密 → `/?onboarding=password`）；工作区应用搬到 `/`；`/console` 改为仅实例管理员可进（普通成员 302 回 `/`），`/api/console/*` 非管理员 403 `console.forbidden`；移除 `/app`、`/app/`、`/admin` 路由与旧 admin/home 页面及资产（admin.js/css、home.js/css），静态资源前缀改为 `/assets/`；删除 `HIVEPOST_ADMIN_PATH` / `admin_path` 配置与透传；控制台「设置 → 使用模式」吸收原 `/admin` 的三档预览卡片（读取/切换 `/api/platform/admin/instance/profile`），「扩展」页补回 Agent 工作台安装失败重试卡；登录页 next 白名单收敛为 `["/", "/console"]`；metrics 路由模板与测试同步。
+- 验证：`cargo test --workspace`（真实 PG）364 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` app.js/console.js/login.js/install.js；`xtask verify-template`、边界门禁、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：浏览器走查 `/`、`/console#/settings`（使用模式卡片）并重启演示站；发版等口令。
+
 ## 2026-12-29 · 1D-2p 实例安装档位改为可视化预览卡片
 - 做了什么：`/admin`「安装档位」从下拉框 + `workspaceMode=…/默认工作区 id` 技术文本改为三张可视化选项卡（个人/团队/空白），每张带内联 SVG 界面示意（个人单工作区无邀请、团队多工作区+成员+邀请、空白无工作区+创建工作区）与适用说明/要点；当前档位显示「当前档位」徽标并默认选中，切到其他档位才启用「保存档位」；提示安装默认「个人」档，进入后台随时可切换且不删除迁移数据；admin.css 增卡片/自动适配/选中态/焦点态与示意图配色。
 - 验证：`node --check` admin.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过；浏览器实测 `/admin` 档位卡片与切换按钮状态正常。

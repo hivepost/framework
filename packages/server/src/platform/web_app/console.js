@@ -51,6 +51,8 @@
     facts: null,
     settings: null,
     settingsCat: 'site',
+    profile: null,
+    profileChoice: '',
     backup: null,
     backups: [],
     backupError: '',
@@ -186,6 +188,11 @@
   async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
   async function loadFacts() { state.facts = await api('GET', '/api/facts?pageSize=50'); }
   async function loadSettings() { state.settings = await api('GET', '/api/console/settings'); }
+  async function loadProfile() {
+    var data = await api('GET', '/api/platform/admin/instance/profile');
+    state.profile = data;
+    state.profileChoice = data.installProfile || 'personal';
+  }
   async function loadBackup() {
     var results = await Promise.all([
       api('GET', '/api/platform/admin/ops/backup-status'),
@@ -206,7 +213,13 @@
     try {
       if (route === 'overview') { await Promise.all([state.overview ? null : loadOverview(), loadThemes().catch(function () {})]); }
       else if (route === 'appearance') { await loadThemes(); }
-      else if (route === 'extensions') { await Promise.all([loadKernel(), loadApps()]); }
+      else if (route === 'extensions') {
+        await Promise.all([loadKernel(), loadApps(), state.overview ? null : loadOverview()]);
+        var extAccount = state.overview && state.overview.account;
+        if (extAccount && extAccount.instanceAdmin) {
+          try { await loadProfile(); } catch (_) {}
+        }
+      }
       else if (route === 'content') { await loadFacts(); }
       else if (route === 'settings') {
         await Promise.all([loadSettings(), state.overview ? null : loadOverview()]);
@@ -214,6 +227,7 @@
         if (settingsAccount && settingsAccount.instanceAdmin) {
           try { await loadBackup(); state.backupError = ''; }
           catch (backupErr) { state.backupError = backupErr && backupErr.message ? backupErr.message : String(backupErr); }
+          try { await loadProfile(); } catch (_) { state.profile = null; }
         }
       }
       else if (route === 'section') { await loadSections(); }
@@ -309,7 +323,7 @@
     var ws = state.overview && state.overview.workspace;
     var userName = (account && account.username) || root.getAttribute('data-user') || '';
     var foot = h('div', { class: 'side-foot' },
-      h('a', { class: 'side-link', href: '/app' }, svgIcon('external'), h('span', { text: '打开工作区' })),
+      h('a', { class: 'side-link', href: '/' }, svgIcon('external'), h('span', { text: '打开工作区' })),
       h('div', { class: 'account' },
         h('div', { class: 'avatar', text: (userName || '?').charAt(0).toUpperCase() }),
         h('div', { class: 'account-text' },
@@ -345,7 +359,7 @@
         class: 'top-btn', type: 'button', title: currentScheme() === 'dark' ? '切换为浅色' : '切换为深色',
         'aria-label': '切换亮/暗', onclick: toggleScheme
       }, svgIcon(currentScheme() === 'dark' ? 'sun' : 'moon')),
-      h('a', { class: 'top-btn top-link', href: '/app' }, svgIcon('external'), h('span', { text: '工作区' }))
+      h('a', { class: 'top-btn top-link', href: '/' }, svgIcon('external'), h('span', { text: '工作区' }))
     );
   }
 
@@ -888,6 +902,24 @@
     );
   }
 
+  async function retryAgentWorkbench() {
+    try {
+      var kernel = state.kernel || (await loadKernel());
+      var hasAgent = (kernel.installed || []).some(function (p) {
+        return p.manifest && p.manifest.id === 'agent-workbench';
+      });
+      if (!hasAgent) {
+        await api('POST', '/api/platform/admin/plugins/install', { sourceId: 'agent-workbench' });
+      }
+      await api('POST', '/api/platform/admin/plugins/agent-workbench/enable', {});
+      await reloadAfterPluginChange();
+      toast('Agent 工作台已安装并启用（未自动授予任何权限）', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
   function viewExtensions() {
     var wrap = h('div', null, pageHead('管理', '扩展', '插件向站点注册功能；启用或停用即时生效。'));
     var kernel = state.kernel;
@@ -898,6 +930,26 @@
     var installed = kernel.installed || [];
     var installedIds = {};
     installed.forEach(function (p) { installedIds[(p.manifest && p.manifest.id) || ''] = true; });
+    var profile = state.profile;
+    if (profile && profile.agentWorkbenchSelected) {
+      var agentPlugin = null;
+      installed.forEach(function (p) {
+        if (p.manifest && p.manifest.id === 'agent-workbench') agentPlugin = p;
+      });
+      if (!agentPlugin || !agentPlugin.enabled) {
+        var noticeText = !agentPlugin
+          ? '安装时勾选了 Agent 工作台但尚未安装（可能验签失败或包缺失）。可在此重试安装并启用；不会自动授予任何权限。'
+          : '安装时勾选了 Agent 工作台但尚未启用。可在此重试启用；不会自动授予任何权限。';
+        wrap.appendChild(h('section', { class: 'card' },
+          h('h2', { class: 'card-title', text: 'Agent 工作台待完成' }),
+          h('p', { class: 'card-desc', text: noticeText }),
+          h('div', { class: 'card-foot' },
+            h('span', { class: 'spacer' }),
+            h('button', { class: 'btn primary', type: 'button', id: 'agent-retry', text: '重试安装并启用 Agent 工作台', onclick: retryAgentWorkbench })
+          )
+        ));
+      }
+    }
 
     var appList = (state.apps && state.apps.apps) || [];
     var appsCard = h('section', { class: 'card' },
@@ -982,9 +1034,9 @@
 
   function viewSettings() {
     var wrap = h('div', null, pageHead('系统', '设置', '站点资料、账号与运行环境。'));
-    var labels = { site: '站点与品牌', maintenance: '维护模式', backup: '备份', account: '账号与安全', about: '关于' };
+    var labels = { site: '站点与品牌', mode: '使用模式', maintenance: '维护模式', backup: '备份', account: '账号与安全', about: '关于' };
     var cats = h('div', { class: 'settings-cats' });
-    ['site', 'maintenance', 'backup', 'account', 'about'].forEach(function (id) {
+    ['site', 'mode', 'maintenance', 'backup', 'account', 'about'].forEach(function (id) {
       cats.appendChild(h('button', {
         class: 'cat-btn' + (state.settingsCat === id ? ' is-active' : ''),
         type: 'button',
@@ -994,6 +1046,7 @@
     });
     var panel = h('div', { class: 'settings-main' });
     if (state.settingsCat === 'site') panel.appendChild(sectionSite());
+    else if (state.settingsCat === 'mode') panel.appendChild(sectionMode());
     else if (state.settingsCat === 'maintenance') panel.appendChild(sectionMaintenance());
     else if (state.settingsCat === 'backup') panel.appendChild(sectionBackup());
     else if (state.settingsCat === 'account') panel.appendChild(sectionAccount());
@@ -1034,6 +1087,163 @@
       state.settings = await api('POST', '/api/console/settings', { siteName: value });
       if (state.overview) state.overview.siteName = state.settings.siteName;
       toast('设置已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  var PROFILE_OPTIONS = [
+    {
+      id: 'personal',
+      title: '个人',
+      desc: '适合一个人使用：默认一个工作区，界面更简洁，隐藏邀请与工作区切换。',
+      points: '最多 1 个活动普通工作区 · 可另开 1 个保险柜工作区 · 无邀请/切换',
+      svg: '<svg viewBox="0 0 240 132" role="img" aria-label="个人模式界面示意">' +
+        '<rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>' +
+        '<rect class="w-side" x="8" y="8" width="58" height="116" rx="8"/>' +
+        '<rect class="w-line w-strong" x="16" y="18" width="38" height="7" rx="3.5"/>' +
+        '<rect class="w-line" x="16" y="34" width="30" height="6" rx="3"/>' +
+        '<rect class="w-line w-faint" x="16" y="48" width="24" height="6" rx="3"/>' +
+        '<rect class="w-panel" x="76" y="8" width="156" height="32" rx="8"/>' +
+        '<rect class="w-line w-strong" x="88" y="20" width="66" height="8" rx="4"/>' +
+        '<rect class="w-chip" x="182" y="18" width="38" height="12" rx="6"/>' +
+        '<rect class="w-panel" x="76" y="48" width="156" height="32" rx="8"/>' +
+        '<rect class="w-line" x="88" y="60" width="48" height="7" rx="3.5"/>' +
+        '<rect class="w-panel" x="76" y="88" width="156" height="36" rx="8"/>' +
+        '<rect class="w-line w-faint" x="88" y="100" width="96" height="6" rx="3"/>' +
+        '<rect class="w-line w-faint" x="88" y="110" width="72" height="6" rx="3"/>' +
+        '</svg>'
+    },
+    {
+      id: 'team',
+      title: '团队',
+      desc: '适合多人协作：可创建多个工作区、邀请成员并按角色协作。',
+      points: '多工作区 · 邀请成员与成员管理 · 创建默认团队工作区',
+      svg: '<svg viewBox="0 0 240 132" role="img" aria-label="团队模式界面示意">' +
+        '<rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>' +
+        '<rect class="w-side" x="8" y="8" width="66" height="116" rx="8"/>' +
+        '<rect class="w-line w-strong" x="16" y="16" width="40" height="7" rx="3.5"/>' +
+        '<rect class="w-panel" x="14" y="30" width="54" height="16" rx="5"/>' +
+        '<rect class="w-line w-faint" x="20" y="35" width="34" height="5" rx="2.5"/>' +
+        '<rect class="w-panel" x="14" y="50" width="54" height="16" rx="5"/>' +
+        '<rect class="w-line w-faint" x="20" y="55" width="28" height="5" rx="2.5"/>' +
+        '<rect class="w-panel" x="14" y="70" width="54" height="16" rx="5"/>' +
+        '<rect class="w-line w-faint" x="20" y="75" width="38" height="5" rx="2.5"/>' +
+        '<rect class="w-chip-soft" x="14" y="98" width="54" height="16" rx="5"/>' +
+        '<rect class="w-chip" x="22" y="103" width="38" height="6" rx="3"/>' +
+        '<rect class="w-panel" x="84" y="8" width="148" height="34" rx="8"/>' +
+        '<rect class="w-line w-strong" x="96" y="20" width="60" height="8" rx="4"/>' +
+        '<circle class="w-avatar" cx="196" cy="24" r="7"/>' +
+        '<circle class="w-avatar" cx="184" cy="24" r="7"/>' +
+        '<rect class="w-chip" x="204" y="19" width="22" height="10" rx="5"/>' +
+        '<rect class="w-panel" x="84" y="50" width="70" height="34" rx="8"/>' +
+        '<rect class="w-line w-faint" x="94" y="60" width="44" height="6" rx="3"/>' +
+        '<rect class="w-line w-faint" x="94" y="70" width="30" height="6" rx="3"/>' +
+        '<rect class="w-panel" x="162" y="50" width="70" height="34" rx="8"/>' +
+        '<rect class="w-line w-faint" x="172" y="60" width="44" height="6" rx="3"/>' +
+        '<rect class="w-line w-faint" x="172" y="70" width="30" height="6" rx="3"/>' +
+        '<rect class="w-panel" x="84" y="90" width="148" height="34" rx="8"/>' +
+        '<rect class="w-line w-faint" x="94" y="104" width="110" height="6" rx="3"/>' +
+        '</svg>'
+    },
+    {
+      id: 'blank',
+      title: '空白',
+      desc: '适合想从零开始的人：不预建任何工作区，首次进入后自行创建。',
+      points: '无默认工作区 · 可自行创建工作区与邀请成员',
+      svg: '<svg viewBox="0 0 240 132" role="img" aria-label="空白模式界面示意">' +
+        '<rect class="w-bg" x="0" y="0" width="240" height="132" rx="10"/>' +
+        '<rect class="w-side" x="8" y="8" width="58" height="116" rx="8"/>' +
+        '<rect class="w-line w-strong" x="16" y="18" width="38" height="7" rx="3.5"/>' +
+        '<rect class="w-line w-faint" x="16" y="34" width="28" height="6" rx="3"/>' +
+        '<rect class="w-dash" x="80" y="16" width="152" height="100" rx="10"/>' +
+        '<circle class="w-plus" cx="156" cy="48" r="14"/>' +
+        '<rect class="w-plus-mark" x="154" y="40" width="4" height="16" rx="2"/>' +
+        '<rect class="w-plus-mark" x="148" y="46" width="16" height="4" rx="2"/>' +
+        '<rect class="w-line w-strong" x="112" y="72" width="88" height="8" rx="4"/>' +
+        '<rect class="w-chip" x="126" y="90" width="60" height="14" rx="7"/>' +
+        '</svg>'
+    }
+  ];
+
+  function profileLabel(id) {
+    if (id === 'personal') return '个人';
+    if (id === 'team') return '团队';
+    if (id === 'blank') return '空白';
+    return id || '未知';
+  }
+
+  function sectionMode() {
+    var profile = state.profile;
+    if (!profile) return loadingCard('正在读取使用模式…');
+    var current = profile.installProfile || 'personal';
+    var chosen = state.profileChoice || current;
+    var wrap = h('div', null);
+    var head = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '使用模式（安装档位）' }),
+      h('p', { class: 'card-desc', text: '安装时默认使用「个人」模式；进入后台后可按需切换。切换只改变可用功能与工作区策略，不会删除或迁移已有数据。' }),
+      h('dl', { class: 'rows' },
+        kvRow('当前模式', profileLabel(current) + (profile.workspaceMode === 'single' ? '（单工作区）' : '（多工作区）')),
+        kvRow('默认工作区', profile.defaultWorkspaceId || '尚未创建')
+      )
+    );
+    if (profile.legacySeedPresent) {
+      head.appendChild(h('p', { class: 'help', text: '既有实例保留 legacy_seed 合成种子区；真实数据请使用普通工作区。' }));
+    }
+    wrap.appendChild(head);
+
+    var grid = h('div', { class: 'profile-grid', role: 'radiogroup', 'aria-label': '使用模式' });
+    PROFILE_OPTIONS.forEach(function (opt) {
+      var radio = h('input', {
+        class: 'profile-radio', type: 'radio', id: 'console-profile-' + opt.id,
+        name: 'consoleProfile', value: opt.id
+      });
+      radio.checked = chosen === opt.id;
+      radio.addEventListener('change', function () {
+        if (radio.checked) { state.profileChoice = opt.id; render(); }
+      });
+      var badge = h('span', { class: 'profile-badge', text: '当前模式' });
+      badge.hidden = opt.id !== current;
+      var preview = h('span', { class: 'profile-preview', 'aria-hidden': 'true' });
+      preview.innerHTML = opt.svg;
+      grid.appendChild(h('label', {
+        class: 'profile-option' + (opt.id === current ? ' is-current' : ''),
+        for: 'console-profile-' + opt.id
+      },
+        radio,
+        preview,
+        h('span', { class: 'profile-option-head' }, h('strong', { text: opt.title }), badge),
+        h('span', { class: 'profile-option-desc', text: opt.desc }),
+        h('span', { class: 'profile-option-points', text: opt.points })
+      ));
+    });
+
+    var saveBtn = h('button', { class: 'btn primary', type: 'submit', text: '保存使用模式' });
+    saveBtn.disabled = !chosen || chosen === current;
+    var form = h('form', { class: 'card', onsubmit: function (event) {
+      event.preventDefault();
+      if (!chosen || chosen === current) return;
+      saveProfile(chosen);
+    } },
+      h('h2', { class: 'card-title', text: '选择使用模式' }),
+      h('p', { class: 'card-desc', text: '每张卡片上方是界面示意：选好后再保存生效。多工作区切回「个人」前需先把活动工作区处理到 1 个以内。' }),
+      grid,
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '修改后点击保存生效' }),
+        h('span', { class: 'spacer' }),
+        saveBtn
+      )
+    );
+    wrap.appendChild(form);
+    return wrap;
+  }
+
+  async function saveProfile(value) {
+    try {
+      state.profile = await api('PUT', '/api/platform/admin/instance/profile', { installProfile: value });
+      state.profileChoice = state.profile.installProfile || value;
+      toast('已切换为「' + profileLabel(state.profile.installProfile) + '」模式（不删除数据）', 'success');
       render();
     } catch (err) {
       toast(err.message, 'error');
@@ -1753,7 +1963,6 @@
     var o = state.overview || {};
     var account = o.account || {};
     var ws = o.workspace || {};
-    var links = o.links || {};
     var totpEnabled = !!account.totpEnabled;
     var dl = h('dl', { class: 'rows' },
       kvRow('用户名', account.username || root.getAttribute('data-user') || '—'),
@@ -1768,13 +1977,10 @@
       text: totpEnabled ? '重新绑定两步验证' : '绑定两步验证',
       onclick: function () { openTotpDialog(totpEnabled); }
     }));
-    if (account.instanceAdmin && links.instanceAdmin) {
-      buttons.push(h('a', { class: 'btn btn-sm', href: links.instanceAdmin }, '进入实例管理'));
-    }
     buttons.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '退出登录', onclick: logout }));
     return h('section', { class: 'card' },
       h('h2', { class: 'card-title', text: '账号与安全' }),
-      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；两步验证（TOTP）可在此绑定或重新绑定，点击后需重新输入登录密码确认本人操作。修改登录密码与更多安全设置在工作台「账号与安全」。' }),
+      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；两步验证（TOTP）可在此绑定或重新绑定，点击后需重新输入登录密码确认本人操作。修改登录密码与更多安全设置在「工作区 → 账号与安全」。' }),
       dl,
       h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), buttons)
     );
@@ -1814,7 +2020,7 @@
     ((state.sections && state.sections.sections) || []).forEach(function (sec) {
       list.push({ label: '打开插件视图：' + sec.title, hint: '插件', run: function () { navigate('section', sec.pluginId); } });
     });
-    list.push({ label: '打开工作区', hint: '/app', run: function () { location.href = '/app'; } });
+    list.push({ label: '打开工作区', hint: '/', run: function () { location.href = '/'; } });
     list.push({ label: '退出登录', hint: '账号', run: logout });
     return list;
   }

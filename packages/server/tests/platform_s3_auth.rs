@@ -334,7 +334,7 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
     let resp = setup_admin(port, ADMIN_PASSWORD);
     assert_eq!(resp.status, 200, "{}", resp.text());
     let body = resp.json();
-    assert_eq!(body["redirectTo"], "/admin");
+    assert_eq!(body["redirectTo"], "/console");
     assert!(body.get("totpSetupRequired").is_none());
     assert_eq!(body["totpEnabled"], false);
     assert_eq!(body["passwordChangeRequired"], false);
@@ -486,7 +486,7 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
         support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);
     assert_eq!(status, 200, "{legacy_body}");
     assert_eq!(legacy_body["passwordChangeRequired"], true);
-    assert_eq!(legacy_body["redirectTo"], "/app?onboarding=password");
+    assert_eq!(legacy_body["redirectTo"], "/?onboarding=password");
     let legacy = Session {
         cookie: format!("hivepost_session={token_legacy}"),
         csrf: legacy_body["csrfToken"].as_str().unwrap().to_string(),
@@ -617,7 +617,7 @@ async fn totp_enrollment_challenge_replay_recovery_disable_and_ops_reset() {
         support::auth::plain_login(port, "admin2", "Spruce-Bay-Pass-2026");
     assert_eq!(status, 200, "{body2}");
     assert!(body2.get("totpSetupRequired").is_none());
-    assert_eq!(body2["redirectTo"], "/admin");
+    assert_eq!(body2["redirectTo"], "/console");
     assert_eq!(body2["totpEnabled"], false);
     let admin2 = Session {
         cookie: format!("hivepost_session={token2}"),
@@ -950,7 +950,7 @@ async fn totp_enrollment_challenge_replay_recovery_disable_and_ops_reset() {
     assert_eq!(after_reset.0, 200, "{}", after_reset.2);
     assert!(after_reset.2["mfaRequired"].is_null());
     assert!(after_reset.2.get("totpSetupRequired").is_none());
-    assert_eq!(after_reset.2["redirectTo"], "/admin");
+    assert_eq!(after_reset.2["redirectTo"], "/console");
 
     // 普通账号可选 TOTP：绑定→登录挑战→停用（需口令+验证码）→恢复为口令直登。
     let worker_created = session_post(
