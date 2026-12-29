@@ -6,6 +6,9 @@
 //!   hivepost-server-ops backup-scheduled --site-dir <dir> --password-file <path> [--retention <n>]
 //!       [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
 //!       （环境变量模式改用 --data-dir <dir> --database-url <url>）
+//!   hivepost-server-ops task-run --site-dir <dir> [--password-file <path>] [--task <id>] [--due-only]
+//!       [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+//!       （通用任务调度：不指定 --task 时执行全部到期任务）
 //!   hivepost-server-ops verify <backup-dir> --password-file <path>
 //!   hivepost-server-ops restore <backup-dir> --data-dir <dir> --password-file <path> --database-url <url>
 //!       [--plugins-dir <dir>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>]
@@ -31,6 +34,7 @@ use crate::platform::backup::{
 use crate::platform::backup_schedule::{
     run_scheduled_backup, ScheduledBackupOptions, DEFAULT_RETENTION, MAX_RETENTION, MIN_RETENTION,
 };
+use crate::platform::tasks::TaskRunContext;
 use hivepost_core::kernel::Kernel;
 use hivepost_core::manifest::PermissionTier;
 use std::env;
@@ -42,6 +46,8 @@ const USAGE: &str = "用法：
   hivepost-server-ops backup --data-dir <dir> --out <backup-dir> --password-file <path> --database-url <url> [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops backup-scheduled --site-dir <dir> --password-file <path> [--retention <n>] [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops backup-scheduled --data-dir <dir> --database-url <url> --password-file <path> [--retention <n>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+  hivepost-server-ops task-run --site-dir <dir> [--password-file <path>] [--task <id>] [--due-only] [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
+  hivepost-server-ops task-run --data-dir <dir> --database-url <url> [--password-file <path>] [--task <id>] [--due-only] [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops verify <backup-dir> --password-file <path>
   hivepost-server-ops restore <backup-dir> --data-dir <dir> --password-file <path> --database-url <url> [--plugins-dir <dir>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops restore-site <backup-dir> --site-dir <dir> --password-file <path> [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>] [--skip-pre-restore-backup]
@@ -278,6 +284,105 @@ async fn run_backup_scheduled(args: &ParsedArgs) -> Result<(), String> {
     .await
     .map_err(|error| format!("{}：{}", error.code, error.message))?;
     print_json(&report)
+}
+
+/// 通用任务调度一次性执行器（外部定时器调用）：`--task` 指定单个任务（默认立即执行，
+/// `--due-only` 仅到期时执行）；不指定时执行全部到期任务。输出脱敏 JSON 摘要；任一
+/// 实际执行的任务失败时返回非零退出码（跳过不算失败）。
+async fn run_task_run(args: &ParsedArgs) -> Result<(), String> {
+    if !args.positional.is_empty() {
+        return Err("task-run 不接受位置参数".to_string());
+    }
+    let password = match args.flag("--password-file") {
+        Some(path) => Some(read_password(path)?),
+        None => None,
+    };
+    let (data_dir, database_url, plugins_dir) = if let Some(site) = args.flag("--site-dir") {
+        let site_dir = PathBuf::from(site);
+        let data_dir = site_dir.join("data");
+        if !data_dir.is_dir() {
+            return Err(format!(
+                "站点数据目录不存在（站点未安装或路径不对）：{}",
+                data_dir.display()
+            ));
+        }
+        let database_url = match args
+            .flag("--database-url")
+            .map(str::trim)
+            .filter(|url| !url.is_empty())
+        {
+            Some(url) => url.to_string(),
+            None => {
+                let layout = hivepost_host::site::SiteLayout::new(site_dir.clone());
+                let config = hivepost_host::site::SiteConfig::load(&layout)
+                    .map_err(|error| format!("读取站点配置失败：{error}"))?
+                    .ok_or_else(|| {
+                        "站点尚未安装（缺少 config/hivepost.json）：请用 --database-url 指定数据库连接串"
+                            .to_string()
+                    })?;
+                config.database_url.trim().to_string()
+            }
+        };
+        if database_url.is_empty() {
+            return Err("数据库连接串为空".to_string());
+        }
+        let plugins_dir = args
+            .flag("--plugins-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| {
+                if site_dir.join("plugins").is_dir() {
+                    site_dir.join("plugins")
+                } else {
+                    default_plugins_dir()
+                }
+            });
+        (data_dir, database_url, plugins_dir)
+    } else if let Some(data) = args.flag("--data-dir") {
+        let data_dir = PathBuf::from(data);
+        let database_url = args.required("--database-url")?.to_string();
+        if database_url.trim().is_empty() {
+            return Err("数据库连接串为空".to_string());
+        }
+        let plugins_dir = args
+            .flag("--plugins-dir")
+            .map(PathBuf::from)
+            .unwrap_or_else(default_plugins_dir);
+        (data_dir, database_url, plugins_dir)
+    } else {
+        return Err("需要 --site-dir 或 --data-dir".to_string());
+    };
+    let publisher_registry = args.flag("--publisher-registry").map(PathBuf::from);
+    let task = args
+        .flag("--task")
+        .map(str::trim)
+        .filter(|value| !value.is_empty());
+    let due_only = args.has_switch("--due-only") || task.is_none();
+    let ctx = TaskRunContext {
+        data_dir: &data_dir,
+        plugins_dir: &plugins_dir,
+        database_url: &database_url,
+        password: password.as_deref(),
+        publisher_registry: publisher_registry.as_deref(),
+        host_platform_key: args.flag("--platform-hsm-key"),
+    };
+    let report = crate::platform::tasks::run_tasks(&ctx, task, due_only)
+        .await
+        .map_err(|error| format!("{}：{}", error.code, error.message))?;
+    print_json(&report)?;
+    if report.ok {
+        Ok(())
+    } else {
+        let failed: Vec<String> = report
+            .tasks
+            .iter()
+            .filter(|item| !item.ok && item.skipped_reason.is_none())
+            .map(|item| match item.error_code.as_deref() {
+                Some(code) => format!("{}({code})", item.task_id),
+                None => item.task_id.clone(),
+            })
+            .collect();
+        Err(format!("任务执行失败：{}", failed.join(", ")))
+    }
 }
 
 fn run_verify(args: &ParsedArgs) -> Result<(), String> {
@@ -743,6 +848,23 @@ pub async fn run() -> ExitCode {
             ],
         ) {
             Ok(args) => run_backup_scheduled(&args).await,
+            Err(message) => Err(message),
+        },
+        "task-run" => match ParsedArgs::parse_with_switches(
+            rest,
+            &[
+                "--site-dir",
+                "--data-dir",
+                "--database-url",
+                "--password-file",
+                "--task",
+                "--plugins-dir",
+                "--publisher-registry",
+                "--platform-hsm-key",
+            ],
+            &["--due-only"],
+        ) {
+            Ok(args) => run_task_run(&args).await,
             Err(message) => Err(message),
         },
         "verify" => match ParsedArgs::parse(rest, &["--password-file"]) {

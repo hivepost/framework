@@ -195,6 +195,21 @@ fn compact_log(path: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// 整理通知日志到最多保留最近 200 条，返回移除的旧记录数（供通用任务调用）。
+pub fn compact_notifications(data_dir: &Path) -> Result<usize, String> {
+    let path = log_path(data_dir);
+    if !path.exists() {
+        return Ok(0);
+    }
+    let raw = fs::read_to_string(&path).map_err(|error| error.to_string())?;
+    let count = raw.lines().filter(|line| !line.trim().is_empty()).count();
+    if count <= MAX_STORED_RECORDS {
+        return Ok(0);
+    }
+    compact_log(&path).map_err(|error| error.to_string())?;
+    Ok(count - MAX_STORED_RECORDS)
+}
+
 /// 最近通知记录（按时间倒序，最多 50 条）。
 pub fn recent_notifications(data_dir: &Path, limit: usize) -> Vec<Value> {
     let limit = limit.clamp(1, MAX_RECENT_LIMIT);

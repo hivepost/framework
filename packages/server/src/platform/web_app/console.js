@@ -16,6 +16,7 @@
     appearance: { title: '外观', section: '管理' },
     extensions: { title: '扩展', section: '管理' },
     settings: { title: '设置', section: '系统' },
+    tasks: { title: '任务', section: '系统' },
     health: { title: '站点健康', section: '系统' },
     audit: { title: '审计', section: '系统' }
   };
@@ -34,6 +35,7 @@
     search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
     audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.2 2.8 7.2 7 9 4.2-1.8 7-4.8 7-9V6z"/><path d="M9 12h6M9 9h6M9 15h4"/></svg>',
     health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
+    tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
     external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
@@ -69,6 +71,8 @@
     smtp: null,
     health: null,
     healthError: '',
+    tasks: null,
+    tasksError: '',
     audit: null,
     auditAction: '',
     auditError: '',
@@ -220,6 +224,7 @@
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
   async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
+  async function loadTasks() { state.tasks = await api('GET', '/api/console/tasks'); }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
     params.set('limit', '50');
@@ -261,6 +266,10 @@
       else if (route === 'health') {
         state.healthError = '';
         await loadHealth();
+      }
+      else if (route === 'tasks') {
+        state.tasksError = '';
+        await loadTasks();
       }
       else if (route === 'audit') {
         state.auditError = '';
@@ -317,7 +326,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -412,6 +421,7 @@
     if (state.route === 'appearance') return viewAppearance();
     if (state.route === 'extensions') return viewExtensions();
     if (state.route === 'settings') return viewSettings();
+    if (state.route === 'tasks') return viewTasks();
     if (state.route === 'health') return viewHealth();
     if (state.route === 'audit') return viewAudit();
     return viewOverview();
@@ -785,6 +795,126 @@
     );
     card.appendChild(h('div', { class: 'table-wrap' }, table));
     wrap.appendChild(card);
+    return wrap;
+  }
+
+  /* -------------------- 视图：任务 -------------------- */
+
+  async function refreshTasks() {
+    state.tasksError = '';
+    try {
+      await loadTasks();
+    } catch (err) {
+      state.tasks = null;
+      state.tasksError = err && err.message ? err.message : String(err);
+    }
+    render();
+  }
+
+  function viewTasks() {
+    var wrap = h('div', null, pageHead('系统', '任务', '宿主计划任务：由外部系统定时器统一触发，进程内不常驻守护线程。'));
+    if (state.tasksError) {
+      wrap.appendChild(h('div', { class: 'notice error', text: state.tasksError }));
+    }
+    var data = state.tasks;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在读取计划任务…'));
+      return wrap;
+    }
+    var deploy = data.deploy || {};
+    var cmd = deploy.dueCommand || '';
+    var copyBtn = h('button', { class: 'btn btn-sm', type: 'button', text: '复制命令' });
+    copyBtn.addEventListener('click', function () { copyText(cmd, copyBtn); });
+    var deployCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '外部定时器入口' }),
+        h('span', { class: 'badge accent', text: '按到期自动判断' })
+      ),
+      h('p', { class: 'card-desc', text: '用 systemd timer / cron / Windows 任务计划周期调用下面的命令即可；宿主会按各任务间隔与最近运行记录只执行到期任务，修改备份间隔后无需改定时器。' }),
+      h('code', { class: 'restore-cmd', text: cmd }),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '口令文件只保存在服务器本机（建议 600 权限）' }),
+        h('span', { class: 'spacer' }),
+        copyBtn
+      )
+    );
+    if ((deploy.notes || []).length) {
+      var notes = h('div', { class: 'notice' });
+      (deploy.notes || []).forEach(function (note) { notes.appendChild(h('div', { text: note })); });
+      deployCard.appendChild(notes);
+    }
+    wrap.appendChild(deployCard);
+
+    var tasks = data.tasks || [];
+    var list = h('div', { class: 'item-list' });
+    tasks.forEach(function (task) {
+      var last = task.lastRun || null;
+      var badges = h('span', { class: 'item-title-row' });
+      badges.appendChild(h('span', { class: 'badge ' + (task.enabled ? 'ok' : 'muted'), text: task.enabled ? '已启用' : '未启用' }));
+      if (task.enabled) {
+        badges.appendChild(h('span', { class: 'badge ' + (task.due ? 'warn' : 'muted'), text: task.due ? '已到期' : '等待下次' }));
+      }
+      if (task.needsPassword) badges.appendChild(h('span', { class: 'badge muted', text: '需口令文件' }));
+      var meta = [];
+      if (task.intervalHours) meta.push('每 ' + task.intervalHours + ' 小时');
+      if (task.retention) meta.push('保留 ' + task.retention + ' 份');
+      if (task.enabled && task.nextDueAtMs) meta.push('下次预计 ' + formatTimestamp(task.nextDueAtMs));
+      var lastText = '尚未运行';
+      if (last) {
+        lastText = (last.lastOutcome === 'success' ? '上次成功' : '上次失败') + ' · ' + formatTimestamp(last.lastAttemptAtMs);
+        if (last.lastDurationMs != null) lastText += ' · ' + last.lastDurationMs + ' ms';
+        if (last.lastErrorCode) lastText += ' · ' + last.lastErrorCode;
+      }
+      var body = h('div', { class: 'item-body' },
+        h('div', { class: 'item-title-row' },
+          h('h3', { class: 'item-title', text: task.title || task.id }),
+          h('span', { class: 'item-meta', text: task.id }),
+          badges
+        ),
+        h('p', { class: 'item-desc', text: task.description || '' }),
+        h('div', { class: 'item-meta', text: meta.join(' · ') }),
+        h('div', { class: 'item-meta', text: lastText + (last && last.lastSummary ? ' · ' + last.lastSummary : '') })
+      );
+      list.appendChild(h('div', { class: 'item' }, body));
+    });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '内置任务' }),
+        h('span', { class: 'badge muted', text: tasks.length + ' 项' })
+      ),
+      h('p', { class: 'card-desc', text: '每次运行都会写入 data/ops/task-runs.json 并发布 task.succeeded / task.failed 事件；备份失败事件会触发失败通知。' }),
+      list,
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '运行记录与事件日志仅保留最近若干条' }),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '刷新', onclick: refreshTasks })
+      )
+    ));
+
+    var events = data.recentEvents || [];
+    var eventCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '最近事件' }),
+      h('p', { class: 'card-desc', text: '宿主事件总线最近 10 条记录（倒序）。' })
+    );
+    if (!events.length) {
+      eventCard.appendChild(h('div', { class: 'empty', text: '暂无事件记录' }));
+    } else {
+      var evList = h('div', { class: 'item-list' });
+      events.forEach(function (ev) {
+        var status = ev.kind === 'backup.scheduled.failed' || ev.kind === 'task.failed' ? 'warn' : (ev.kind === 'task.succeeded' || ev.kind === 'backup.scheduled.succeeded' ? 'ok' : 'muted');
+        evList.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title mono', text: ev.kind || '—' }),
+              h('span', { class: 'badge ' + status, text: formatTimestamp(ev.atMs) })
+            ),
+            h('div', { class: 'item-meta mono', text: shortJson(ev.payload) })
+          )
+        ));
+      });
+      eventCard.appendChild(evList);
+    }
+    wrap.appendChild(eventCard);
     return wrap;
   }
 

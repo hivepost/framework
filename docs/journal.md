@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2w 通用任务调度 + 宿主事件总线
+- 做了什么：新增 `platform/events.rs`（宿主事件总线：事件追加到 `data/ops/events.jsonl`（Unix 0600、256KB 自动压缩为最近 200 条）、非法事件名/非对象载荷安全收敛；内置订阅者把 `backup.scheduled.failed` 分发给失败通知服务，不阻断调用方）；新增 `platform/tasks.rs`（内置任务注册表 `backup.scheduled` / `notifications.compact`、统一运行记录 `data/ops/task-runs.json`（0600，原子写入）、到期判断（备份兼容既有 `backup-status.json` 记录）、统一运行报告、每次运行发布 `task.succeeded` / `task.failed`、`tasks_view` 控制台视图与统一外部定时器命令）；`backup_schedule.rs` 改为经事件总线发布 `backup.scheduled.succeeded` / `backup.scheduled.failed`（不再直接调通知）；`notify.rs` 增 `compact_notifications`；`ops.rs` 新增 `task-run --site-dir/--data-dir [--password-file] [--task <id>] [--due-only]`（输出 JSON 报告，实际执行失败时非零退出，跳过不算失败）；`console.rs` 新增 `GET /api/console/tasks`（仅实例管理员）；`console.js` 侧栏「系统 → 任务」页：统一命令复制、内置任务列表（启用/到期徽标、间隔/保留/下次预计、最近运行）、最近事件列表；README 中英同步。
+- 验证：tasks/events 单测 5 项（到期与间隔、兼容备份状态记录、通知整理任务落运行记录与事件且 24h 内不重复、缺口令错误、控制台视图；事件持久化/非法输入/失败事件触发通知记录）；`site_backup_schedule` 集成测试扩展（控制台任务视图、`task-run --due-only` 执行到期通知整理并跳过未到期备份、显式执行备份任务并记录运行/事件且不发失败邮件、`--task --due-only` 跳过、缺口令非零退出 `task.password-required`、未知任务 `task.not-found`、不泄露口令）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：扩展权限/卸载/来源 UI（插件页补权限授予/撤销/拒绝、卸载确认、来源与签名信息）；再做界面中英。
+
 ## 2026-12-30 · 1D-2v 控制台站点健康检查（数据库 / 磁盘 / 邮件 / 备份 / 维护）
 - 做了什么：`console.rs` 新增 `GET /api/console/health`（仅实例管理员）：数据库（`PlatformDb::check_ready`）、数据目录可写（复用 `health::probe_disk` 写后即删探针）、SMTP 与通知接收邮箱（未配置/不完整/缺通知邮箱/完整）、定时备份（启用计划沿用 `schedule_plan_view` 告警，未启用时提示最近失败记录）、维护模式五项检查，返回总体 `status`（error > warning > ok）、版本与 checkedAtMs，只报告状态不回显连接串/口令/邮箱等细节；`console.js` 侧栏「系统 → 站点健康」页：总体状态卡 + 检查项列表（正常/注意/异常徽标、摘要、处理建议）+ 重新检查；`console.css` 增 `badge.err`；命令面板自动收录；README 中英同步。
 - 验证：集成测试 `console_health_reports_checks_and_guards_admin`（初始五项状态与总体 warning、无连接串/口令泄露；完整 SMTP 后总体 ok 且不泄露口令/邮箱；缺通知邮箱 warning；开启维护模式与写入失败备份状态后对应项 warning；普通成员 403）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。

@@ -483,4 +483,200 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     assert!(service.contains("--retention 3"), "{service}");
     assert!(service.contains("--site-dir"), "{service}");
     assert!(!view.to_string().contains(BACKUP_PASSWORD));
+
+    // 8) 通用任务调度：控制台视图、到期执行、显式执行、跳过与错误路径。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/tasks",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let tasks_view = json_body(&body);
+    let tasks = tasks_view["tasks"].as_array().unwrap();
+    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    let backup_task = tasks
+        .iter()
+        .find(|task| task["id"] == "backup.scheduled")
+        .unwrap();
+    assert_eq!(backup_task["enabled"], true);
+    assert_eq!(backup_task["intervalHours"], 24);
+    assert_eq!(backup_task["retention"], 3);
+    assert_eq!(backup_task["due"], false, "刚完成过定时备份，未到下一次");
+    assert!(backup_task["lastRun"]["lastOutcome"] == "success");
+    let compact_task = tasks
+        .iter()
+        .find(|task| task["id"] == "notifications.compact")
+        .unwrap();
+    assert_eq!(compact_task["enabled"], true);
+    assert_eq!(compact_task["needsPassword"], false);
+    assert_eq!(compact_task["due"], true);
+    let due_command = tasks_view["deploy"]["dueCommand"].as_str().unwrap();
+    assert!(due_command.contains("task-run --site-dir"), "{due_command}");
+    assert!(due_command.contains("--due-only"), "{due_command}");
+    assert!(!tasks_view.to_string().contains(BACKUP_PASSWORD));
+
+    // 到期执行：通知整理运行，未到期的备份跳过；退出码 0。
+    let (ok, stdout, stderr) = run_ops(&[
+        "task-run",
+        "--site-dir",
+        site.to_str().unwrap(),
+        "--password-file",
+        password_file.to_str().unwrap(),
+        "--due-only",
+    ]);
+    assert!(ok, "task-run --due-only 失败：{stderr}\n{stdout}");
+    let due_report = json_body(&stdout);
+    assert_eq!(due_report["ok"], true);
+    let due_tasks = due_report["tasks"].as_array().unwrap();
+    let skipped_backup = due_tasks
+        .iter()
+        .find(|task| task["taskId"] == "backup.scheduled")
+        .unwrap();
+    assert_eq!(skipped_backup["ran"], false);
+    assert_eq!(skipped_backup["skippedReason"], "not_due");
+    let ran_compact = due_tasks
+        .iter()
+        .find(|task| task["taskId"] == "notifications.compact")
+        .unwrap();
+    assert_eq!(ran_compact["ran"], true);
+    assert_eq!(ran_compact["ok"], true);
+    assert_eq!(ran_compact["runRecorded"], true);
+    let task_runs_raw = fs::read_to_string(data_dir.join("ops/task-runs.json")).unwrap();
+    let task_runs: Value = serde_json::from_str(&task_runs_raw).unwrap();
+    assert_eq!(task_runs["schema"], 1);
+    assert_eq!(
+        task_runs["tasks"]["notifications.compact"]["lastOutcome"],
+        "success"
+    );
+    let events_raw = fs::read_to_string(data_dir.join("ops/events.jsonl")).unwrap();
+    assert!(events_raw.contains("\"task.succeeded\""), "{events_raw}");
+    assert!(
+        events_raw.contains("\"backup.scheduled.failed\""),
+        "{events_raw}"
+    );
+    assert!(
+        events_raw.contains("\"backup.scheduled.succeeded\""),
+        "{events_raw}"
+    );
+
+    // 再次到期执行：通知整理也不到期，全部跳过。
+    let (ok, stdout, _) = run_ops(&[
+        "task-run",
+        "--site-dir",
+        site.to_str().unwrap(),
+        "--password-file",
+        password_file.to_str().unwrap(),
+        "--due-only",
+    ]);
+    assert!(ok);
+    let again = json_body(&stdout);
+    assert!(again["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|task| task["ran"] == false));
+    assert!(again["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .all(|task| task["skippedReason"] == "not_due"));
+
+    // 显式执行备份任务（忽略到期判断），成功后不发送失败邮件。
+    let (ok, stdout, stderr) = run_ops(&[
+        "task-run",
+        "--site-dir",
+        site.to_str().unwrap(),
+        "--password-file",
+        password_file.to_str().unwrap(),
+        "--task",
+        "backup.scheduled",
+    ]);
+    assert!(
+        ok,
+        "task-run --task backup.scheduled 失败：{stderr}\n{stdout}"
+    );
+    let forced = json_body(&stdout);
+    let forced_backup = &forced["tasks"][0];
+    assert_eq!(forced_backup["taskId"], "backup.scheduled");
+    assert_eq!(forced_backup["ran"], true);
+    assert_eq!(forced_backup["ok"], true);
+    assert_eq!(forced_backup["runRecorded"], true);
+    assert!(forced_backup["summary"]
+        .as_str()
+        .unwrap()
+        .contains("已创建并校验备份"));
+    assert!(forced_backup["detail"]["backupName"]
+        .as_str()
+        .unwrap()
+        .starts_with("scheduled-"));
+    assert_eq!(fake.messages().len(), 1, "成功备份不发送失败通知");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/tasks",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let refreshed = json_body(&body);
+    let refreshed_backup = refreshed["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|task| task["id"] == "backup.scheduled")
+        .unwrap();
+    assert_eq!(refreshed_backup["due"], false);
+    assert_eq!(refreshed_backup["lastRun"]["lastOutcome"], "success");
+    assert!(refreshed["recentEvents"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["kind"] == "task.succeeded"));
+
+    // 显式 + --due-only：刚跑过，跳过 not_due。
+    let (ok, stdout, _) = run_ops(&[
+        "task-run",
+        "--site-dir",
+        site.to_str().unwrap(),
+        "--password-file",
+        password_file.to_str().unwrap(),
+        "--task",
+        "backup.scheduled",
+        "--due-only",
+    ]);
+    assert!(ok);
+    let forced_due = json_body(&stdout);
+    assert_eq!(forced_due["tasks"][0]["ran"], false);
+    assert_eq!(forced_due["tasks"][0]["skippedReason"], "not_due");
+
+    // 缺少口令：显式执行备份任务返回非零并给出错误码。
+    let (ok, stdout, stderr) = run_ops(&[
+        "task-run",
+        "--site-dir",
+        site.to_str().unwrap(),
+        "--task",
+        "backup.scheduled",
+    ]);
+    assert!(!ok, "{stdout}");
+    let missing_password = json_body(&stdout);
+    assert_eq!(missing_password["ok"], false);
+    assert_eq!(
+        missing_password["tasks"][0]["errorCode"],
+        "task.password-required"
+    );
+    assert!(stderr.contains("task.password-required"), "{stderr}");
+    assert!(!stdout.contains(BACKUP_PASSWORD) && !stderr.contains(BACKUP_PASSWORD));
+
+    // 未知任务报错。
+    let (ok, _, stderr) = run_ops(&[
+        "task-run",
+        "--site-dir",
+        site.to_str().unwrap(),
+        "--task",
+        "no.such.task",
+    ]);
+    assert!(!ok);
+    assert!(stderr.contains("task.not-found"), "{stderr}");
 }

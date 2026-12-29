@@ -232,10 +232,10 @@ pub async fn run_scheduled_backup(
             },
         )
         .is_ok();
-        super::notify::notify_backup_failed(
+        super::events::publish_event(
             opts.data_dir,
-            "server-backup.io",
-            "无法准备备份目录",
+            "backup.scheduled.failed",
+            json!({ "failureCode": "server-backup.io", "detail": "无法准备备份目录" }),
             attempt_at_ms,
         );
         return Err(scheduled_err(
@@ -284,6 +284,16 @@ pub async fn run_scheduled_backup(
                 },
             )
             .is_ok();
+            super::events::publish_event(
+                opts.data_dir,
+                "backup.scheduled.succeeded",
+                json!({
+                    "backupId": &name,
+                    "durationMs": duration_ms,
+                    "pruned": pruned.len(),
+                }),
+                attempt_at_ms,
+            );
             Ok(ScheduledBackupReport {
                 ok: true,
                 backup_id: name.clone(),
@@ -311,10 +321,10 @@ pub async fn run_scheduled_backup(
                 },
             )
             .is_ok();
-            super::notify::notify_backup_failed(
+            super::events::publish_event(
                 opts.data_dir,
-                error.code,
-                &error.message,
+                "backup.scheduled.failed",
+                json!({ "failureCode": error.code, "detail": &error.message }),
                 attempt_at_ms,
             );
             Err(scheduled_err(

@@ -86,6 +86,11 @@ pub(crate) fn saved_smtp_config(data_dir: &Path) -> Option<smtp::SmtpConfig> {
     load_settings(data_dir).smtp
 }
 
+/// 读取已保存的定时备份计划（未配置时返回默认关闭值）。
+pub(crate) fn saved_backup_schedule(data_dir: &Path) -> BackupScheduleConfig {
+    load_settings(data_dir).backup_schedule.unwrap_or_default()
+}
+
 fn validate_site_name(raw: &str) -> Result<Option<String>, String> {
     let trimmed = raw.trim();
     if trimmed.is_empty() {
@@ -197,6 +202,7 @@ pub fn routes() -> Router<PlatformWebState> {
         .route("/api/console/maintenance", post(maintenance_set))
         .route("/api/console/audit", get(audit_list))
         .route("/api/console/health", get(health_view))
+        .route("/api/console/tasks", get(tasks_get))
         .route("/api/console/smtp", get(smtp_get).post(smtp_set))
         .route("/api/console/smtp/test", post(smtp_test))
         .route(
@@ -354,6 +360,22 @@ struct AuditQuery {
     action: Option<String>,
     limit: Option<u32>,
     before_id: Option<i64>,
+}
+
+/// 计划任务视图（仅实例管理员）：内置任务注册表、到期状态、最近运行与统一外部定时器命令。
+async fn tasks_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可查看计划任务")
+    {
+        return response;
+    }
+    Json(super::tasks::tasks_view(
+        &state.data_dir,
+        site_backup::now_unix_ms(),
+    ))
+    .into_response()
 }
 
 fn health_check(id: &str, label: &str, status: &str, summary: String, detail: &str) -> Value {

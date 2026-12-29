@@ -62,7 +62,7 @@ themes). Interfaces, layout, and module boundaries may still change.
 - `packages/workspace-core` — workspace encryption/device/object primitives.
 - `packages/workspace-wasm` — WASM build of workspace primitives for browser clients.
 - `packages/host` — generic host/shell: site layout & config, app manifest catalog, theme assembly, HTTP host API, generic product shell assets (`workbench/`).
-- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), workspace app (`/`: workspaces, vault, records, devices, members; single login at `/login`), admin-only site console (`/console` for instance admins: overview, content, themes, plugins/apps with read-only and confirmed write bridges such as `users.manage`, settings incl. usage mode/install profile preview cards, SMTP mail settings with test send, maintenance mode, scheduled backup plan (deploy snippets for systemd timer/cron/schtasks) with status/create/download, restore wizard (import/verify/plan) and optional 2FA (TOTP binding with local QR code; logins ask for a 6-digit code once enabled), audit log viewer (instance + current-workspace management operations with action-prefix filter and id pagination), site health page (database, data directory, SMTP/notification, scheduled backup and maintenance checks with overall status), command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
+- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), workspace app (`/`: workspaces, vault, records, devices, members; single login at `/login`), admin-only site console (`/console` for instance admins: overview, content, themes, plugins/apps with read-only and confirmed write bridges such as `users.manage`, settings incl. usage mode/install profile preview cards, SMTP mail settings with test send, maintenance mode, scheduled backup plan (deploy snippets for systemd timer/cron/schtasks) with status/create/download, restore wizard (import/verify/plan) and optional 2FA (TOTP binding with local QR code; logins ask for a 6-digit code once enabled), audit log viewer (instance + current-workspace management operations with action-prefix filter and id pagination), site health page (database, data directory, SMTP/notification, scheduled backup and maintenance checks with overall status), tasks page (built-in host task registry with due state, last runs, unified external timer command and recent event-bus records), command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
 - `xtask` — repository tooling: validates the site template and builds the deterministic server zip distribution (`cargo run -p xtask -- package-server`).
 
 ## Quick start (site directory, WordPress-style)
@@ -111,6 +111,23 @@ kernel state (`align_state`). The site name (written to `config/hivepost.json` b
 overridable in console settings) is shown on the login page, workspace home, instance admin page and
 console titles; enabling maintenance mode adds a notice to the login page and returns 503 to
 non-instance-admins.
+
+### Scheduled tasks and events
+
+- Generic host scheduler without an in-process daemon: an external system timer calls
+  `hivepost-server-ops task-run --site-dir <site> --password-file <file> --due-only` (or
+  `--data-dir <dir> --database-url <url>`); the host checks each built-in task's interval and
+  last run and executes only due tasks. `--task <id>` runs one task explicitly (`--due-only`
+  still applies the due check).
+- Built-in tasks: `backup.scheduled` (uses the Console → Settings → Backup plan/retention and
+  delegates to the existing scheduled backup runner) and `notifications.compact` (trims the
+  notification log to the latest 200 records once a day). Each run is recorded in
+  `data/ops/task-runs.json` (0600) and publishes `task.succeeded` / `task.failed` to the host
+  event bus (`data/ops/events.jsonl`, bounded). Backup failure events
+  (`backup.scheduled.failed`) are dispatched to the notification subscriber (failure email);
+  success events (`backup.scheduled.succeeded`) are recorded for future subscribers.
+  Console → System → Tasks lists built-in tasks, due state, last run, the copy-ready timer
+  command and recent events. The legacy `backup-scheduled` command remains supported.
 
 ### Mail (SMTP)
 
@@ -249,7 +266,12 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
 - `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
 
-只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回 `/`），普通成员登录后进入工作区应用 `/`（管理员也可从控制台侧栏「打开工作区」进入）。控制台左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、邮件（SMTP 服务器/端口/加密方式/用户名与密码/发件人，密码只写不回显，可发送纯文本测试邮件）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；系统另有「站点健康」页：一键检查 PostgreSQL、数据目录可写性、SMTP 与通知接收邮箱、定时备份状态与维护模式，给出总体状态（正常/需要留意/存在异常）、各检查项摘要与处理建议，响应不泄露连接串/口令/配置细节；「审计」页：查看实例与当前工作区的管理操作记录（时间、范围、操作者、动作、结果、目标、详情），支持动作前缀筛选与按 id 倒序分页加载，仅实例管理员可见；`Ctrl/⌘ K` 命令面板与亮/暗切换。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
+只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回 `/`），普通成员登录后进入工作区应用 `/`（管理员也可从控制台侧栏「打开工作区」进入）。控制台左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、邮件（SMTP 服务器/端口/加密方式/用户名与密码/发件人，密码只写不回显，可发送纯文本测试邮件）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；系统另有「站点健康」页：一键检查 PostgreSQL、数据目录可写性、SMTP 与通知接收邮箱、定时备份状态与维护模式，给出总体状态（正常/需要留意/存在异常）、各检查项摘要与处理建议，响应不泄露连接串/口令/配置细节；「任务」页：展示内置宿主任务、启用/到期状态、最近运行与统一外部定时器命令并列出最近事件；「审计」页：查看实例与当前工作区的管理操作记录（时间、范围、操作者、动作、结果、目标、详情），支持动作前缀筛选与按 id 倒序分页加载，仅实例管理员可见；`Ctrl/⌘ K` 命令面板与亮/暗切换。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
+
+### 计划任务与事件
+
+- 通用宿主任务调度不常驻守护进程：外部系统定时器调用 `hivepost-server-ops task-run --site-dir <站点> --password-file <口令文件> --due-only`（或 `--data-dir <目录> --database-url <连接串>`），由宿主按内置任务的间隔与最近运行记录只执行到期任务；`--task <id>` 可显式执行单个任务（同时带 `--due-only` 时仍先判断是否到期）。
+- 内置任务：`backup.scheduled`（沿用控制台「设置 → 备份」的计划与保留份数，调用既有定时备份执行逻辑）与 `notifications.compact`（每天把通知日志整理为最近 200 条）。每次运行写入 `data/ops/task-runs.json`（0600）并向宿主事件总线发布 `task.succeeded` / `task.failed` 事件（`data/ops/events.jsonl`，限长压缩）；`backup.scheduled.failed` 事件由订阅者发送失败通知邮件，`backup.scheduled.succeeded` 事件供后续订阅者使用。控制台「系统 → 任务」展示内置任务、到期状态、最近运行、可复制的定时器命令与最近事件；旧 `backup-scheduled` 命令继续可用。
 
 ### 邮件（SMTP）
 
