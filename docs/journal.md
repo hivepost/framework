@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2n 修复控制台空命令面板遮罩拦截点击
+- 做了什么：进入控制台实测发现整页发灰且设置分类按钮点不动——`console.css` 的 `.palette { display: grid; background: rgba(...) }` 覆盖了空 `<div id="console-palette" hidden>` 的用户代理 `hidden` 规则，导致不可见的空命令面板遮罩常驻覆盖全屏拦截点击；`console.css` 增全局 `[hidden] { display: none !important; }`（与 `app.css`/`login.css` 对齐），隐藏的 palette/toast 恢复生效。
+- 验证：浏览器实测控制台概览正常高亮、设置页分类切换与表单可点；`node --check` console.js/app.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：继续在演示站走查控制台设置（备份卡/恢复向导/账号与安全）与细节；发版等用户口令。
+
 ## 2026-12-29 · 1D-2m 首次强制绑定 TOTP 引导页聚焦
 - 做了什么：`/app` 在 `restricted === "totp"` 时隐藏「修改口令」整块与通用长说明，标题改为「开启两步验证」，只保留状态、强制提示与「绑定 TOTP 两步验证」按钮；点击按钮展开重新认证表单后自动聚焦登录密码输入框；非受限的账号与安全面板保持修改口令 + TOTP 管理不变。
 - 验证：`node --check` app.js/console.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
