@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2m 首次强制绑定 TOTP 引导页聚焦
+- 做了什么：`/app` 在 `restricted === "totp"` 时隐藏「修改口令」整块与通用长说明，标题改为「开启两步验证」，只保留状态、强制提示与「绑定 TOTP 两步验证」按钮；点击按钮展开重新认证表单后自动聚焦登录密码输入框；非受限的账号与安全面板保持修改口令 + TOTP 管理不变。
+- 验证：`node --check` app.js/console.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：演示站点重建二进制并重启后实测绑定流程；发件/通知设置或备份删除清理；发布等用户口令。
+
 ## 2026-12-29 · 1D-2l 两步验证入口移入设置 + 点击绑定后才重新认证
 - 做了什么：控制台「设置 → 账号与安全」卡新增两步验证入口按钮（未开启「绑定两步验证」/已开启「重新绑定两步验证」）；点击弹出分步对话框——第 1 步重新输入当前登录密码（已启用时还需当前验证码/恢复码）→ `POST /api/auth/totp/setup`；第 2 步显示本地生成二维码（`data:image/svg+xml`）、可复制手动密钥、折叠的 otpauth URI 与一次性恢复码，输入 6 位码确认 → `POST /api/auth/totp/confirm` 后刷新总览并提示成功；`/app`（含首次强制引导）的账号与安全面板改为先显示「绑定/重新绑定 TOTP 两步验证」按钮，点击后才展开重新认证表单（可取消），提交成功后才展示二维码与确认表单；引导文案同步改为提示点击按钮；console.css 增绑定对话框/二维码/密钥/恢复码样式。
 - 验证：后端接口与 1D-2k 集成测试不变；`node --check` console.js/app.js 通过；fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。

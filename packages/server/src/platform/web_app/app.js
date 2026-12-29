@@ -5526,7 +5526,12 @@
     if (!elements.securityPanel) return;
     clearNode(elements.securityPanel);
     elements.securityPanel.hidden = false;
-    elements.securityPanel.appendChild(h("h2", { id: "security-title", text: "账号与安全" }));
+    elements.securityPanel.appendChild(
+      h("h2", {
+        id: "security-title",
+        text: local.restricted === "totp" ? "开启两步验证" : "账号与安全",
+      })
+    );
     elements.securityPanel.appendChild(
       h("p", {
         id: "security-status",
@@ -5558,87 +5563,90 @@
       );
     }
 
-    // 修改口令
-    elements.securityPanel.appendChild(h("h3", { text: "修改口令" }));
-    elements.securityPanel.appendChild(
-      h("p", {
-        className: "hint",
-        text: "这里的当前口令与新口令都是你的登录密码（当前账号密码）。不需要改密码时本节留空跳过即可。实例管理员至少 12 个字符、普通账号至少 8 个字符；不得包含用户名或为常见弱口令/重复序列。修改成功后其他设备会话将失效（保留当前会话）。",
-      })
-    );
-    var pwCur = h("input", {
-      id: "security-current-password",
-      type: "password",
-      autocomplete: "current-password",
-      maxlength: "128",
-    });
-    var pwNew = h("input", {
-      id: "security-new-password",
-      type: "password",
-      autocomplete: "new-password",
-      maxlength: "128",
-    });
-    var pwConfirm = h("input", {
-      id: "security-confirm-password",
-      type: "password",
-      autocomplete: "new-password",
-      maxlength: "128",
-    });
-    var pwForm = h(
-      "form",
-      {
-        id: "security-password-form",
-        className: "inline-form",
-        onsubmit: async function (event) {
-          event.preventDefault();
-          setError("");
-          var currentPassword = pwCur.value;
-          var newPassword = pwNew.value;
-          var confirmPassword = pwConfirm.value;
-          pwCur.value = "";
-          pwNew.value = "";
-          pwConfirm.value = "";
-          if (!currentPassword || !newPassword) {
-            setError("请填写当前口令与新口令");
-            return;
-          }
-          if (newPassword !== confirmPassword) {
-            setError("两次输入的新口令不一致");
-            return;
-          }
-          try {
-            setStatus("正在修改口令…");
-            await apiJson("POST", "/api/auth/password", {
-              currentPassword: currentPassword,
-              newPassword: newPassword,
-            });
-            session.passwordChangeRequired = false;
-            if (local.restricted === "password") {
-              setStatus("口令已修改，正在刷新…", "ok");
-              location.replace("/app");
+    // 强制绑定 TOTP 的首次引导页只聚焦绑定流程，不展示修改口令表单，避免误解。
+    if (local.restricted !== "totp") {
+      // 修改口令
+      elements.securityPanel.appendChild(h("h3", { text: "修改口令" }));
+      elements.securityPanel.appendChild(
+        h("p", {
+          className: "hint",
+          text: "这里的当前口令与新口令都是你的登录密码（当前账号密码）。不需要改密码时本节留空跳过即可。实例管理员至少 12 个字符、普通账号至少 8 个字符；不得包含用户名或为常见弱口令/重复序列。修改成功后其他设备会话将失效（保留当前会话）。",
+        })
+      );
+      var pwCur = h("input", {
+        id: "security-current-password",
+        type: "password",
+        autocomplete: "current-password",
+        maxlength: "128",
+      });
+      var pwNew = h("input", {
+        id: "security-new-password",
+        type: "password",
+        autocomplete: "new-password",
+        maxlength: "128",
+      });
+      var pwConfirm = h("input", {
+        id: "security-confirm-password",
+        type: "password",
+        autocomplete: "new-password",
+        maxlength: "128",
+      });
+      var pwForm = h(
+        "form",
+        {
+          id: "security-password-form",
+          className: "inline-form",
+          onsubmit: async function (event) {
+            event.preventDefault();
+            setError("");
+            var currentPassword = pwCur.value;
+            var newPassword = pwNew.value;
+            var confirmPassword = pwConfirm.value;
+            pwCur.value = "";
+            pwNew.value = "";
+            pwConfirm.value = "";
+            if (!currentPassword || !newPassword) {
+              setError("请填写当前口令与新口令");
               return;
             }
-            setStatus("口令已修改；其他设备会话已撤销。", "ok");
-            renderSecurityPanel();
-          } catch (error) {
-            setError(humanize(error));
-            setStatus("");
-          }
+            if (newPassword !== confirmPassword) {
+              setError("两次输入的新口令不一致");
+              return;
+            }
+            try {
+              setStatus("正在修改口令…");
+              await apiJson("POST", "/api/auth/password", {
+                currentPassword: currentPassword,
+                newPassword: newPassword,
+              });
+              session.passwordChangeRequired = false;
+              if (local.restricted === "password") {
+                setStatus("口令已修改，正在刷新…", "ok");
+                location.replace("/app");
+                return;
+              }
+              setStatus("口令已修改；其他设备会话已撤销。", "ok");
+              renderSecurityPanel();
+            } catch (error) {
+              setError(humanize(error));
+              setStatus("");
+            }
+          },
         },
-      },
-      h("label", { for: "security-current-password", text: "当前登录密码" }),
-      pwCur,
-      h("label", { for: "security-new-password", text: "新口令" }),
-      pwNew,
-      h("label", { for: "security-confirm-password", text: "确认新口令" }),
-      pwConfirm,
-      h(
-        "div",
-        { className: "actions" },
-        h("button", { type: "submit", id: "security-password-submit", text: "修改口令" })
-      )
-    );
-    elements.securityPanel.appendChild(pwForm);
+        h("label", { for: "security-current-password", text: "当前登录密码" }),
+        pwCur,
+        h("label", { for: "security-new-password", text: "新口令" }),
+        pwNew,
+        h("label", { for: "security-confirm-password", text: "确认新口令" }),
+        pwConfirm,
+        h(
+          "div",
+          { className: "actions" },
+          h("button", { type: "submit", id: "security-password-submit", text: "修改口令" })
+        )
+      );
+      elements.securityPanel.appendChild(pwForm);
+    }
 
     // TOTP 绑定 / 重绑 / 停用
     elements.securityPanel.appendChild(h("h3", { text: "TOTP 两步验证（2FA）" }));
@@ -5649,13 +5657,15 @@
           "RFC 6238（SHA-1 / 6 位 / 30 秒）。实例管理员必须保持启用；普通账号可选。重新绑定需登录密码 + 现有验证码或恢复码；停用需重新输入登录密码与验证码。个人恢复码共 10 个，仅显示一次。",
       })
     );
-    elements.securityPanel.appendChild(
-      h("p", {
-        className: "hint",
-        text:
-          "为什么已经登录还要再输密码：生成绑定密钥/二维码会拿到新的 2FA 凭据，属于敏感账号操作。行业通行做法（GitHub、Google、AWS 等）是即使已登录也要求重新输入一次登录密码确认本人操作，避免离开电脑时被他人绑定或替换 2FA；服务器只校验不保存该密码。",
-      })
-    );
+    if (local.restricted !== "totp") {
+      elements.securityPanel.appendChild(
+        h("p", {
+          className: "hint",
+          text:
+            "为什么已经登录还要再输密码：生成绑定密钥/二维码会拿到新的 2FA 凭据，属于敏感账号操作。行业通行做法（GitHub、Google、AWS 等）是即使已登录也要求重新输入一次登录密码确认本人操作，避免离开电脑时被他人绑定或替换 2FA；服务器只校验不保存该密码。",
+        })
+      );
+    }
 
     if (local.totpEnrollment) {
       var enrollment = local.totpEnrollment;
@@ -5850,6 +5860,7 @@
         setupNodes
       );
       elements.securityPanel.appendChild(setupForm);
+      totpPw.focus();
     }
 
     if (session.totpEnabled && session.instanceAdmin) {
