@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2r 架构基线文档（定位 / 参考系 / 升级 / 完成判据）
+- 做了什么：新增 `docs/architecture-baseline.md`：明确双面服务器定位（对外服务面 + 对内 Agent，Agent 为第一方系统应用跑在扩展契约上）、三数据平面与两套身份、WordPress 与 Halo 参考系分工（只借功能模型/交互，不照搬实现与历史包袱）、14 项架构基线表（决定 + 现状/代码位置）、WordPress 式升级系统（回滚点=宿主内部 DB+文件快照不依赖备份口令；自动更新默认关仅安全更新可选；更新源只认官方签名源+手动离线包；8 步事务流程与验收用例）、架构完成 5 条判据、推进顺序与不做清单。
+- 验证：docs-only 变更；边界门禁、`git diff --check`、fmt / clippy `-D warnings`、`cargo test --workspace`（真实 PG）364 passed / 0 failed / 1 ignored 全绿。
+- 提交：hivepost（main）。
+- 下一步：按基线 §6 推进——先服务层基础（SMTP + 通用任务/事件调度 + 审计/站点健康），同时冻结扩展契约 v2；升级系统待扩展版本约束与调度器后落地。
+
 ## 2026-12-29 · 1D-2q 合并入口：/ 为工作区、/console 仅实例管理员、清理 /app 与 /admin
 - 做了什么：单一登录页 `/login` 后按角色分流（实例管理员 → `/console`，普通成员 → `/`，既有管理员需改密 → `/?onboarding=password`）；工作区应用搬到 `/`；`/console` 改为仅实例管理员可进（普通成员 302 回 `/`），`/api/console/*` 非管理员 403 `console.forbidden`；移除 `/app`、`/app/`、`/admin` 路由与旧 admin/home 页面及资产（admin.js/css、home.js/css），静态资源前缀改为 `/assets/`；删除 `HIVEPOST_ADMIN_PATH` / `admin_path` 配置与透传；控制台「设置 → 使用模式」吸收原 `/admin` 的三档预览卡片（读取/切换 `/api/platform/admin/instance/profile`），「扩展」页补回 Agent 工作台安装失败重试卡；登录页 next 白名单收敛为 `["/", "/console"]`；metrics 路由模板与测试同步。
 - 验证：`cargo test --workspace`（真实 PG）364 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` app.js/console.js/login.js/install.js；`xtask verify-template`、边界门禁、`git diff --check` 全绿。
