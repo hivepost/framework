@@ -1093,6 +1093,7 @@ dependencies = [
  "async-trait",
  "axum",
  "base64 0.22.1",
+ "flate2",
  "futures-util",
  "hex",
  "hivepost-core",

@@ -6,6 +6,9 @@
 //!   hivepost-server-ops verify <backup-dir> --password-file <path>
 //!   hivepost-server-ops restore <backup-dir> --data-dir <dir> --password-file <path> --database-url <url>
 //!       [--plugins-dir <dir>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>]
+//!   hivepost-server-ops restore-site <backup-dir> --site-dir <dir> --password-file <path>
+//!       [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>]
+//!       [--publisher-registry-out <path>] [--platform-hsm-key <hex32>] [--skip-pre-restore-backup]
 //!   hivepost-server-ops restore-workspace <backup-dir> --workspace-id <id> --data-dir <dir>
 //!       --password-file <path> --database-url <url>
 //!
@@ -19,8 +22,8 @@ use crate::platform::apps::lifecycle::{
     cli_app_uninstall, cli_app_upgrade,
 };
 use crate::platform::backup::{
-    create_backup, restore_backup, restore_workspace_backup, verify_backup, CreateBackupOptions,
-    RestoreBackupOptions, RestoreWorkspaceOptions,
+    create_backup, restore_backup, restore_site_backup, restore_workspace_backup, verify_backup,
+    CreateBackupOptions, RestoreBackupOptions, RestoreWorkspaceOptions, SiteRestoreOptions,
 };
 use hivepost_core::kernel::Kernel;
 use hivepost_core::manifest::PermissionTier;
@@ -33,6 +36,7 @@ const USAGE: &str = "用法：
   hivepost-server-ops backup --data-dir <dir> --out <backup-dir> --password-file <path> --database-url <url> [--plugins-dir <dir>] [--publisher-registry <path>] [--platform-hsm-key <hex32>]
   hivepost-server-ops verify <backup-dir> --password-file <path>
   hivepost-server-ops restore <backup-dir> --data-dir <dir> --password-file <path> --database-url <url> [--plugins-dir <dir>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>]
+  hivepost-server-ops restore-site <backup-dir> --site-dir <dir> --password-file <path> [--database-url <url>] [--plugins-dir <dir>] [--publisher-registry <path>] [--publisher-registry-out <path>] [--platform-hsm-key <hex32>] [--skip-pre-restore-backup]
   hivepost-server-ops restore-workspace <backup-dir> --workspace-id <id> --data-dir <dir> --password-file <path> --database-url <url>
   hivepost-server-ops app-install --package-dir <dir> --publisher-registry <path> --data-dir <dir> --database-url <url> [--confirm-destructive]
   hivepost-server-ops app-upgrade --package-dir <dir> --publisher-registry <path> --data-dir <dir> --database-url <url> [--confirm-destructive] [--pre-upgrade-backup <backup-dir>]
@@ -212,6 +216,32 @@ async fn run_restore(args: &ParsedArgs) -> Result<(), String> {
         password: &password,
         publisher_registry_out: publisher_out.as_deref(),
         host_platform_key: args.flag("--platform-hsm-key"),
+    })
+    .await
+    .map_err(|error| format!("{}：{}", error.code, error.message))?;
+    print_json(&report)
+}
+
+/// 站点目录原地恢复（停服后执行）：覆盖当前站点的 `data/` 与数据库内容，保留站点配置、
+/// 主题/插件/应用与备份；恢复前自动创建安全备份，失败自动回滚。
+async fn run_restore_site(args: &ParsedArgs) -> Result<(), String> {
+    if args.positional.len() != 1 {
+        return Err("restore-site 需要且只接受一个备份目录参数".to_string());
+    }
+    let backup_dir = PathBuf::from(&args.positional[0]);
+    let site_dir = PathBuf::from(args.required("--site-dir")?);
+    let password = read_password(args.required("--password-file")?)?;
+    let publisher_registry = args.flag("--publisher-registry").map(PathBuf::from);
+    let publisher_registry_out = args.flag("--publisher-registry-out").map(PathBuf::from);
+    let report = restore_site_backup(SiteRestoreOptions {
+        backup_dir: &backup_dir,
+        site_dir: &site_dir,
+        database_url: args.flag("--database-url"),
+        password: &password,
+        publisher_registry: publisher_registry.as_deref(),
+        publisher_registry_out: publisher_registry_out.as_deref(),
+        host_platform_key: args.flag("--platform-hsm-key"),
+        skip_pre_restore_backup: args.has_switch("--skip-pre-restore-backup"),
     })
     .await
     .map_err(|error| format!("{}：{}", error.code, error.message))?;
@@ -619,6 +649,22 @@ pub async fn run() -> ExitCode {
             ],
         ) {
             Ok(args) => run_restore(&args).await,
+            Err(message) => Err(message),
+        },
+        "restore-site" => match ParsedArgs::parse_with_switches(
+            rest,
+            &[
+                "--site-dir",
+                "--password-file",
+                "--database-url",
+                "--plugins-dir",
+                "--publisher-registry",
+                "--publisher-registry-out",
+                "--platform-hsm-key",
+            ],
+            &["--skip-pre-restore-backup"],
+        ) {
+            Ok(args) => run_restore_site(&args).await,
             Err(message) => Err(message),
         },
         "restore-workspace" => match ParsedArgs::parse(

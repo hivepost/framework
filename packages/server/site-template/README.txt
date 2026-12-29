@@ -75,6 +75,16 @@ HivePost Server 发行包
   themes/ 与 apps/ 下的示例文件以文件形式随包覆盖。修改内置插件后再次覆盖升级会被
   发行包里的版本替换（可先另存到自己的目录改名后再用）。
 
+备份与恢复（整站）
+------------------
+  - 控制台「设置 → 备份」可立即创建加密整站备份到 backups/、下载备份 zip，或导入备份 zip；
+    「恢复向导」先校验备份口令，再「安排恢复」（写入 backups/.restore-plan.json 并开启维护模式）。
+  - 真正恢复是离线执行的：停掉 hivepost-server 后，用备份口令文件运行
+      hivepost-server-ops restore-site backups/<备份名> --site-dir . --password-file <口令文件>
+    只替换 data/ 与数据库里的平台/应用 schema；config/、themes/、plugins/、apps/、backups/、
+    logs/ 保留。恢复前会自动创建安全备份 backups/pre-restore-<毫秒>，失败自动回滚。
+  - 恢复后站点版本/数据库 schema 跟随备份，下次启动按覆盖升级规则自动迁移。
+
 English quickstart
 ------------------
 Unzip anywhere and run `hivepost-server` (site root defaults to the executable's
@@ -90,3 +100,12 @@ then start `hivepost-server` again. Site state, database schema and kernel state
 migrated automatically on startup; downgrade starts are refused fail-closed. Files you
 added under `themes/`, `plugins/`, `apps/`, plus `config/hivepost.json` and `data/`, are
 left untouched by the zip.
+
+Backup & restore: the console Backup settings can create, download or import full-site
+backup zips; the restore wizard verifies the backup password and writes
+`backups/.restore-plan.json` (and turns maintenance mode on). To restore, stop the server
+and run `hivepost-server-ops restore-site backups/<name> --site-dir . --password-file <file>`
+(`--database-url` defaults to `config/hivepost.json`). Only `data/` and the platform/app
+database schemas are replaced; `config/`, `themes/`, `plugins/`, `apps/`, `backups/` and
+`logs/` are kept. A safety backup `backups/pre-restore-<ms>` is created first and used for
+automatic rollback on failure.

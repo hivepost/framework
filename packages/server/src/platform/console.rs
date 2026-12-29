@@ -5,7 +5,7 @@
 //! 写入要求工作区写权限并记录平台审计事件。
 
 use super::auth::PlatformSession;
-use super::backup::{create_backup, CreateBackupOptions};
+use super::backup::{create_backup, verify_backup, CreateBackupOptions};
 use super::logging::RequestContext;
 use super::site_backup;
 use super::web::PlatformWebState;
@@ -179,6 +179,19 @@ pub fn routes() -> Router<PlatformWebState> {
             get(backups_list).post(backup_create),
         )
         .route("/api/console/backups/{name}/download", get(backup_download))
+        .route(
+            "/api/console/backups/upload",
+            post(backup_upload).layer(axum::extract::DefaultBodyLimit::max(
+                site_backup::MAX_BACKUP_UPLOAD_BYTES as usize,
+            )),
+        )
+        .route("/api/console/backups/{name}/verify", post(backup_verify))
+        .route(
+            "/api/console/restore/plan",
+            get(restore_plan_get)
+                .post(restore_plan_create)
+                .delete(restore_plan_cancel),
+        )
         .route("/api/console/users/manage", post(users_manage))
         .route("/api/themes", get(themes_get))
         .route("/api/themes/active", post(theme_activate))
@@ -691,6 +704,385 @@ async fn users_manage(
         Ok(value) => Json(users_bridge_view(value, &session)).into_response(),
         Err(error) => error.into_response(),
     }
+}
+
+const BACKUP_PASSWORD_RANGE: std::ops::RangeInclusive<usize> = 8..=256;
+
+fn backup_password_error(password: &str) -> Option<&'static str> {
+    if BACKUP_PASSWORD_RANGE.contains(&password.chars().count()) {
+        None
+    } else {
+        Some("备份口令需为 8–256 个字符")
+    }
+}
+
+/// 解析 `backups/<name>` 为规范化目录并确认其在备份根内且含合法 `manifest.json`。
+fn resolve_backup_dir(data_dir: &Path, name: &str) -> Option<PathBuf> {
+    if !site_backup::is_valid_backup_name(name) {
+        return None;
+    }
+    let backups = site_backup::backups_dir(data_dir);
+    let canonical_base = fs::canonicalize(&backups).ok()?;
+    let canonical_dir = fs::canonicalize(backups.join(name)).ok()?;
+    if !canonical_dir.starts_with(&canonical_base)
+        || !canonical_dir
+            .join(site_backup::BACKUP_MANIFEST_FILE)
+            .is_file()
+    {
+        return None;
+    }
+    Some(canonical_dir)
+}
+
+/// 备份校验/解密类失败统一映射：口令错误或备份损坏是调用方可修正的 400，其余 500。
+fn backup_verify_error(error: super::PlatformError) -> Response {
+    let status = match error.code {
+        "server-backup.password"
+        | "server-backup.corrupt"
+        | "server-backup.checksum"
+        | "server-backup.unsupported"
+        | "server-backup.invalid"
+        | "server-backup.config"
+        | "server-backup.kdf"
+        | "server-backup.too-large"
+        | "server-backup.missing-registry"
+        | "server-backup.workspace-not-found"
+        | "server-backup.migration-history"
+        | "server-backup.kernel" => StatusCode::BAD_REQUEST,
+        _ => StatusCode::INTERNAL_SERVER_ERROR,
+    };
+    json_error(
+        status,
+        "console.backup-verify",
+        format!("备份校验失败（{}）：{}", error.code, error.message),
+    )
+}
+
+/// 导入备份 zip（仅实例管理员 + CSRF；请求体为原始 zip 字节，上限见 `MAX_BACKUP_UPLOAD_BYTES`）。
+/// 安全解包到 `backups/uploaded-<ms>/`；拒绝危险路径、链接/加密条目与超大/损坏压缩包。
+async fn backup_upload(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可导入备份") {
+        return response;
+    }
+    if body.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.backup",
+            "上传的备份 zip 为空",
+        );
+    }
+    if body.len() as u64 > site_backup::MAX_BACKUP_UPLOAD_BYTES {
+        return json_error(
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "console.backup-too-large",
+            "备份 zip 超出上传大小上限（解包后上限 256 MiB）",
+        );
+    }
+    let backups = site_backup::backups_dir(&state.data_dir);
+    if let Err(error) = fs::create_dir_all(&backups) {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "console.io",
+            format!("创建备份目录失败：{error}"),
+        );
+    }
+    let base_name = site_backup::new_upload_name();
+    let mut name = base_name.clone();
+    let mut attempt = 0u32;
+    while backups.join(&name).exists() {
+        attempt += 1;
+        if attempt > 100 {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "console.backup",
+                "无法分配导入备份目录名，请稍后重试",
+            );
+        }
+        name = format!("{base_name}-{attempt}");
+    }
+    let out_dir = backups.join(&name);
+    let bytes = body.to_vec();
+    let dir_for_task = out_dir.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || site_backup::extract_backup_zip(&bytes, &dir_for_task))
+            .await;
+    match outcome {
+        Ok(Ok(())) => {
+            let Some(entry) = site_backup::backup_entry_for_dir(&out_dir, &name) else {
+                let _ = fs::remove_dir_all(&out_dir);
+                return json_error(StatusCode::BAD_REQUEST, "console.backup", "备份清单不可读");
+            };
+            state
+                .auth
+                .record_instance_audit(
+                    Some(&session.account_id),
+                    "account",
+                    "console.backup.upload",
+                    "success",
+                    Some(&request_ctx.request_id),
+                    Some("backup"),
+                    Some(&name),
+                    json!({ "sizeBytes": entry.size_bytes, "files": entry.files }),
+                )
+                .await;
+            Json(json!({ "ok": true, "backup": entry })).into_response()
+        }
+        Ok(Err(code)) => {
+            let (status, message) = match code {
+                "console.backup-too-large" => (
+                    StatusCode::PAYLOAD_TOO_LARGE,
+                    "备份 zip 解包后超出上限（256 MiB 或 5000 个文件）",
+                ),
+                "console.backup-unsupported" => (
+                    StatusCode::BAD_REQUEST,
+                    "备份 zip 使用了不支持的压缩方式，或包含加密条目/符号链接",
+                ),
+                "console.backup-not-a-backup" => (
+                    StatusCode::BAD_REQUEST,
+                    "zip 不是 HivePost 服务器备份（缺少合法的 manifest.json）",
+                ),
+                "console.backup-target-exists" => (StatusCode::CONFLICT, "目标备份目录已存在"),
+                "console.backup-io" => (StatusCode::INTERNAL_SERVER_ERROR, "写入备份目录失败"),
+                _ => (StatusCode::BAD_REQUEST, "备份 zip 已损坏或包含不安全的路径"),
+            };
+            json_error(status, "console.backup", message)
+        }
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "console.backup",
+            "备份解包任务失败",
+        ),
+    }
+}
+
+/// 校验备份（仅实例管理员 + CSRF）：完整离线校验（清单/摘要/口令/内核恢复/对象闭包），只读不落盘。
+async fn backup_verify(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(name): AxumPath<String>,
+    Json(request): Json<BackupCreateRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可校验备份") {
+        return response;
+    }
+    if !site_backup::is_valid_backup_name(&name) {
+        return json_error(StatusCode::BAD_REQUEST, "console.backup", "备份名称不合法");
+    }
+    if let Some(message) = backup_password_error(&request.password) {
+        return json_error(StatusCode::BAD_REQUEST, "console.backup", message);
+    }
+    let Some(dir) = resolve_backup_dir(&state.data_dir, &name) else {
+        return backup_not_found();
+    };
+    let password = request.password.clone();
+    let dir_for_task = dir.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || verify_backup(&dir_for_task, &password)).await;
+    match outcome {
+        Ok(Ok(report)) => {
+            let entry = site_backup::backup_entry_for_dir(&dir, &name);
+            state
+                .auth
+                .record_instance_audit(
+                    Some(&session.account_id),
+                    "account",
+                    "console.backup.verify",
+                    "success",
+                    Some(&request_ctx.request_id),
+                    Some("backup"),
+                    Some(&name),
+                    json!({
+                        "schemaVersion": report.platform.schema_version,
+                        "factCount": report.kernel.fact_count,
+                    }),
+                )
+                .await;
+            Json(json!({ "ok": true, "report": report, "backup": entry })).into_response()
+        }
+        Ok(Err(error)) => backup_verify_error(error),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "console.backup-verify",
+            "备份校验任务失败",
+        ),
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestorePlanRequest {
+    backup_name: String,
+    password: String,
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// 恢复计划对外视图（含离线命令需要的备份目录与站点目录绝对路径；仅实例管理员可见）。
+fn restore_plan_payload(data_dir: &Path) -> Value {
+    let Some(plan) = site_backup::read_restore_plan(data_dir) else {
+        return Value::Null;
+    };
+    let backup_dir = site_backup::backups_dir(data_dir).join(&plan.backup_name);
+    json!({
+        "backupName": plan.backup_name,
+        "backupCreatedAtMs": plan.backup_created_at_ms,
+        "requestedBy": plan.requested_by,
+        "requestedAtMs": plan.requested_at_ms,
+        "programVersion": plan.program_version,
+        "backupExists": site_backup::backup_entry_for_dir(&backup_dir, &plan.backup_name).is_some(),
+        "backupDir": backup_dir.display().to_string(),
+        "siteDir": site_backup::site_root_from_data_dir(data_dir).map(|root| root.display().to_string()),
+    })
+}
+
+async fn restore_plan_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可查看恢复计划")
+    {
+        return response;
+    }
+    Json(json!({ "plan": restore_plan_payload(&state.data_dir) })).into_response()
+}
+
+/// 安排恢复（仅实例管理员 + CSRF）：重新校验备份（口令必须正确）→ 写入恢复计划 →
+/// 开启维护模式。只做安排，不改动站点数据；真正覆盖由停服后的 `hivepost-server-ops restore-site` 执行。
+async fn restore_plan_create(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<RestorePlanRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可安排恢复") {
+        return response;
+    }
+    if !request.confirm {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.restore-plan",
+            "安排恢复需要明确确认（confirm=true）",
+        );
+    }
+    let backup_name = request.backup_name.trim().to_string();
+    if !site_backup::is_valid_backup_name(&backup_name) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.restore-plan",
+            "备份名称不合法",
+        );
+    }
+    if let Some(message) = backup_password_error(&request.password) {
+        return json_error(StatusCode::BAD_REQUEST, "console.restore-plan", message);
+    }
+    let Some(dir) = resolve_backup_dir(&state.data_dir, &backup_name) else {
+        return backup_not_found();
+    };
+    if let Some(existing) = site_backup::read_restore_plan(&state.data_dir) {
+        if existing.backup_name != backup_name {
+            return json_error(
+                StatusCode::CONFLICT,
+                "console.restore-plan-exists",
+                format!(
+                    "已有待执行的恢复任务（备份 {}），请先取消再安排新的恢复",
+                    existing.backup_name
+                ),
+            );
+        }
+    }
+    let password = request.password.clone();
+    let dir_for_task = dir.clone();
+    let outcome =
+        tokio::task::spawn_blocking(move || verify_backup(&dir_for_task, &password)).await;
+    let report = match outcome {
+        Ok(Ok(report)) => report,
+        Ok(Err(error)) => return backup_verify_error(error),
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "console.backup-verify",
+                "备份校验任务失败",
+            )
+        }
+    };
+    let Some(entry) = site_backup::backup_entry_for_dir(&dir, &backup_name) else {
+        return backup_not_found();
+    };
+    let plan = site_backup::RestorePlan {
+        schema: site_backup::RESTORE_PLAN_SCHEMA,
+        backup_name: backup_name.clone(),
+        backup_created_at_ms: entry.created_at_ms,
+        requested_by: session.username.clone(),
+        requested_at_ms: site_backup::now_unix_ms(),
+        program_version: env!("CARGO_PKG_VERSION").to_string(),
+    };
+    if let Err(code) = site_backup::write_restore_plan(&state.data_dir, &plan) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, code, "写入恢复计划失败");
+    }
+    let mut settings = load_settings(&state.data_dir);
+    settings.schema = CONSOLE_SETTINGS_SCHEMA;
+    settings.maintenance_enabled = true;
+    if let Err(message) = save_settings(&state.data_dir, &settings) {
+        let _ = site_backup::clear_restore_plan(&state.data_dir);
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", message);
+    }
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            "console.restore.plan",
+            "success",
+            Some(&request_ctx.request_id),
+            Some("backup"),
+            Some(&backup_name),
+            json!({
+                "backupCreatedAtMs": entry.created_at_ms,
+                "schemaVersion": report.platform.schema_version,
+            }),
+        )
+        .await;
+    let view = settings_view(&state.data_dir);
+    Json(json!({
+        "ok": true,
+        "plan": restore_plan_payload(&state.data_dir),
+        "maintenance": view.get("maintenance").cloned().unwrap_or(Value::Null),
+    }))
+    .into_response()
+}
+
+async fn restore_plan_cancel(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可取消恢复计划")
+    {
+        return response;
+    }
+    let removed = site_backup::clear_restore_plan(&state.data_dir);
+    if removed {
+        state
+            .auth
+            .record_instance_audit(
+                Some(&session.account_id),
+                "account",
+                "console.restore.plan.cancel",
+                "success",
+                Some(&request_ctx.request_id),
+                Some("backup"),
+                None,
+                json!({}),
+            )
+            .await;
+    }
+    Json(json!({ "ok": true, "plan": Value::Null, "removed": removed })).into_response()
 }
 
 async fn overview(

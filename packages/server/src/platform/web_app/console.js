@@ -54,6 +54,10 @@
     backup: null,
     backups: [],
     backupError: '',
+    restorePlan: null,
+    restoreBackupName: '',
+    restorePassword: '',
+    restoreReport: null,
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -182,10 +186,12 @@
   async function loadBackup() {
     var results = await Promise.all([
       api('GET', '/api/platform/admin/ops/backup-status'),
-      api('GET', '/api/console/backups')
+      api('GET', '/api/console/backups'),
+      api('GET', '/api/console/restore/plan')
     ]);
     state.backup = results[0];
     state.backups = (results[1] && results[1].backups) || [];
+    state.restorePlan = (results[2] && results[2].plan) || null;
     state.backupError = '';
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
@@ -1197,7 +1203,208 @@
       filesCard.appendChild(list);
     }
     wrap.appendChild(filesCard);
+    wrap.appendChild(sectionRestore());
     return wrap;
+  }
+
+  function includesLabel(inc) {
+    if (!inc) return '—';
+    var parts = [];
+    if (inc.publisherRegistry) parts.push('发布者信任根');
+    if (inc.hostPlatformKey) parts.push('平台 HSM 密钥');
+    if (inc.appData) parts.push('应用数据');
+    if (inc.appPackages) parts.push('应用包');
+    return parts.length ? parts.join('、') : '基础（内核 + 平台数据）';
+  }
+
+  async function uploadBackupFile(file, input) {
+    if (!file) return;
+    state.restoreReport = null;
+    try {
+      var res = await fetch('/api/console/backups/upload', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/zip', 'X-Hivepost-CSRF': state.csrf },
+        body: file
+      });
+      var data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (res.status === 401) { location.replace('/login?next=' + encodeURIComponent('/console')); throw new Error('未登录'); }
+      if (!res.ok) {
+        var err = new Error((data && (data.error || data.message)) || ('上传失败（' + res.status + '）'));
+        if (data && data.code) err.code = data.code;
+        throw err;
+      }
+      state.restoreBackupName = (data.backup && data.backup.name) || '';
+      state.restorePassword = '';
+      toast('备份已导入：' + state.restoreBackupName, 'success');
+      await loadBackup().catch(function () {});
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+    }
+    if (input) input.value = '';
+    render();
+  }
+
+  async function verifyRestoreBackup() {
+    var name = state.restoreBackupName;
+    var password = state.restorePassword;
+    if (!name) { toast('先选择或上传一个备份', 'error'); return; }
+    if (!password || password.length < 8) { toast('备份口令至少 8 个字符', 'error'); return; }
+    state.restoreReport = null;
+    try {
+      var res = await api('POST', '/api/console/backups/' + encodeURIComponent(name) + '/verify', { password: password });
+      state.restoreReport = (res && res.report) || null;
+      toast('备份校验通过', 'success');
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+    render();
+  }
+
+  async function planRestore() {
+    var name = state.restoreBackupName;
+    var password = state.restorePassword;
+    var report = state.restoreReport;
+    if (!name || !report) { toast('请先校验备份', 'error'); return; }
+    var platform = report.platform || {};
+    var confirmed = await showConfirmDialog({
+      title: '安排恢复',
+      desc: '将对备份 ' + name + ' 安排整站恢复：开启维护模式并写入恢复计划；真正覆盖数据要等停止服务后运行离线恢复命令。',
+      rows: [
+        ['目标备份', name],
+        ['备份创建时间', formatTimestamp(report.createdAtMs)],
+        ['平台 schema', 'v' + (platform.schemaVersion || '—')],
+        ['备份格式', (report.format || '—') + ' · v' + (report.formatVersion || '—')]
+      ],
+      confirmText: '安排恢复',
+      danger: true,
+      warning: '恢复会以该备份覆盖当前站点的数据库与 data/（config/ themes/ plugins/ apps/ backups/ 保留）；执行前会自动创建恢复前安全备份。'
+    });
+    if (!confirmed) return;
+    try {
+      var res = await api('POST', '/api/console/restore/plan', { backupName: name, password: password, confirm: true });
+      state.restorePlan = (res && res.plan) || null;
+      if (res && res.maintenance && state.settings) state.settings.maintenance = res.maintenance;
+      state.restorePassword = '';
+      state.restoreReport = null;
+      toast('已安排恢复并开启维护模式', 'success');
+      await loadBackup().catch(function () {});
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function cancelRestorePlan() {
+    var confirmed = await showConfirmDialog({
+      title: '取消恢复安排',
+      desc: '仅取消待执行的恢复计划；维护模式不会自动关闭，可在「维护模式」里单独关闭。',
+      confirmText: '取消安排'
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/restore/plan');
+      state.restorePlan = null;
+      toast('已取消恢复安排', 'success');
+      await loadBackup().catch(function () {});
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function sectionRestore() {
+    var card = h('section', { class: 'card' });
+    card.appendChild(h('h2', { class: 'card-title', text: '恢复向导' }));
+    card.appendChild(h('p', { class: 'card-desc', text: '选择或导入备份 → 用备份口令校验 → 安排恢复（自动开启维护模式）。真正覆盖数据在停服后用 hivepost-server-ops restore-site 离线执行，执行前会自动创建恢复前安全备份，失败自动回滚。' }));
+
+    var plan = state.restorePlan;
+    if (plan) {
+      var banner = h('div', { class: 'restore-plan' });
+      banner.appendChild(h('div', { class: 'restore-plan-head' },
+        h('span', { class: 'badge warn', text: '已安排恢复' }),
+        h('strong', { text: plan.backupName })
+      ));
+      banner.appendChild(h('dl', { class: 'rows' },
+        kvRow('备份创建时间', formatTimestamp(plan.backupCreatedAtMs)),
+        kvRow('安排人', plan.requestedBy || '—'),
+        kvRow('安排时间', formatTimestamp(plan.requestedAtMs)),
+        kvRow('备份仍在 backups/', plan.backupExists ? '是' : '否（请重新导入或取消）')
+      ));
+      var cmd = 'hivepost-server-ops restore-site "' + (plan.backupDir || ('backups/' + plan.backupName)) +
+        '" --site-dir "' + (plan.siteDir || '.') + '" --password-file <口令文件>';
+      banner.appendChild(h('p', { class: 'card-desc', text: '停服后在站点目录执行（口令文件内容为备份口令，仅本地临时保存）：' }));
+      banner.appendChild(h('code', { class: 'restore-cmd', text: cmd }));
+      banner.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '取消恢复安排', onclick: cancelRestorePlan })
+      ));
+      card.appendChild(banner);
+    }
+
+    var backups = state.backups || [];
+    var select = h('select', {
+      class: 'select', id: 'restore-backup',
+      onchange: function (event) {
+        state.restoreBackupName = event.target.value;
+        state.restoreReport = null;
+        render();
+      }
+    });
+    select.appendChild(h('option', { value: '', text: backups.length ? '选择 backups/ 里的备份…' : '暂无备份' }));
+    backups.forEach(function (item) {
+      var opt = h('option', { value: item.name, text: item.name + ' · ' + formatTimestamp(item.createdAtMs) + ' · ' + formatBytes(item.sizeBytes) });
+      if (item.name === state.restoreBackupName) opt.selected = true;
+      select.appendChild(opt);
+    });
+    var fileInput = h('input', {
+      class: 'input', id: 'restore-upload', type: 'file', accept: '.zip,application/zip',
+      onchange: function (event) { uploadBackupFile(event.target.files && event.target.files[0], event.target); }
+    });
+    card.appendChild(h('div', { class: 'field' },
+      h('label', { for: 'restore-backup', text: '1）选择备份或导入备份 zip' }),
+      select,
+      fileInput,
+      h('span', { class: 'help', text: '可导入从其他站点下载的备份 zip（仅接受 HivePost 服务器备份，解包后上限 256 MiB / 5000 文件）。' })
+    ));
+
+    var pwInput = h('input', {
+      class: 'input', id: 'restore-password', type: 'password', maxlength: 256, autocomplete: 'off',
+      placeholder: '备份口令（创建该备份时的保险柜口令）',
+      oninput: function (event) { state.restorePassword = event.target.value; }
+    });
+    pwInput.value = state.restorePassword || '';
+    var verifyBtn = h('button', { class: 'btn btn-sm', type: 'button', text: '校验备份', onclick: verifyRestoreBackup });
+    card.appendChild(h('div', { class: 'field' },
+      h('label', { for: 'restore-password', text: '2）输入备份口令并校验' }),
+      pwInput,
+      h('div', { class: 'restore-actions' }, verifyBtn)
+    ));
+
+    var report = state.restoreReport;
+    if (report) {
+      var platform = report.platform || {};
+      var kernel = report.kernel || {};
+      var tables = platform.tables || {};
+      card.appendChild(h('div', { class: 'field' },
+        h('label', { text: '3）校验结果（' + state.restoreBackupName + '）' }),
+        h('dl', { class: 'rows' },
+          kvRow('备份创建时间', formatTimestamp(report.createdAtMs)),
+          kvRow('备份格式', (report.format || '—') + ' · v' + (report.formatVersion || '—')),
+          kvRow('平台 schema', 'v' + (platform.schemaVersion || '—')),
+          kvRow('内核事实数', typeof kernel.factCount === 'number' ? String(kernel.factCount) : '—'),
+          kvRow('数据表', Object.keys(tables).length + ' 张'),
+          kvRow('包含内容', includesLabel(platform.includes))
+        )
+      ));
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn primary btn-sm', type: 'button', text: '安排恢复…', onclick: planRestore })
+      ));
+    } else if (state.restoreBackupName) {
+      card.appendChild(h('p', { class: 'help', text: '选中备份并输入口令后点击「校验备份」；校验通过才会出现「安排恢复」。' }));
+    }
+    return card;
   }
 
   function sectionAccount() {

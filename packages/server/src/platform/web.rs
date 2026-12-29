@@ -641,6 +641,20 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
     {
         return true;
     }
+    // 备份导入是唯一允许的 application/zip 例外（仅该路由；仍需会话 + 实例管理员 + CSRF）。
+    if *request.method() == Method::POST
+        && request.uri().path() == "/api/console/backups/upload"
+        && content_type.is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/zip")
+        })
+    {
+        return true;
+    }
     let has_body = request
         .headers()
         .get(header::CONTENT_LENGTH)

@@ -223,6 +223,17 @@ async fn run_installed(
             "首次启动：请打开 /login 初始化首个实例管理员（无默认账号）；远程或非回环绑定部署需设置 HIVEPOST_SETUP_TOKEN 并提交 X-Hivepost-Setup-Token，完成后立即清除该环境变量。"
         );
     }
+    if let Some(plan) = crate::platform::site_backup::read_restore_plan(&layout.data_dir()) {
+        let backup_dir =
+            crate::platform::site_backup::backups_dir(&layout.data_dir()).join(&plan.backup_name);
+        println!(
+            "提示：检测到已安排的恢复任务（备份 {}，安排人 {}）；请停服后执行：hivepost-server-ops restore-site \"{}\" --site-dir \"{}\" --password-file <口令文件>",
+            plan.backup_name,
+            plan.requested_by,
+            backup_dir.display(),
+            layout.root().display()
+        );
+    }
     if let Err(e) = axum::serve(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),

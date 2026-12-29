@@ -2952,6 +2952,360 @@ pub async fn restore_backup(
     })
 }
 
+/// 站点目录模式原地恢复参数（已安装站点：`<site>/config/hivepost.json` + `<site>/data` +
+/// `<site>/plugins` + `<site>/backups`）。要求先停服；`config/`、`themes/`、`plugins/`、`apps/`、
+/// `backups/`、`logs/` 保留，只替换 `data/` 与数据库里的平台/应用 schema。
+pub struct SiteRestoreOptions<'a> {
+    pub backup_dir: &'a Path,
+    pub site_dir: &'a Path,
+    /// 覆盖站点配置里的 `databaseUrl`；`None` 时从 `<site>/config/hivepost.json` 读取。
+    pub database_url: Option<&'a str>,
+    pub password: &'a str,
+    pub publisher_registry: Option<&'a Path>,
+    pub publisher_registry_out: Option<&'a Path>,
+    pub host_platform_key: Option<&'a str>,
+    /// 跳过恢复前安全备份（不推荐：失败时无法自动回滚数据库）。
+    pub skip_pre_restore_backup: bool,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SiteRestoreReport {
+    pub format: String,
+    pub format_version: u32,
+    pub created_at_ms: u64,
+    pub schema_version: i32,
+    pub fact_count: usize,
+    pub restored_files: usize,
+    pub tables: BTreeMap<String, usize>,
+    pub data_dir: String,
+    /// 恢复前自动创建的安全备份目录名（`backups/` 下）；跳过时为 `None`。
+    pub safety_backup: Option<String>,
+    /// 恢复前的旧数据目录已清理。
+    pub previous_data_removed: bool,
+    /// 已清除控制台写入的恢复计划。
+    pub restore_plan_cleared: bool,
+}
+
+/// 清理恢复目标库里的平台 schema 与全部应用 schema（仅 `hivepost_platform` 与 `hivepost_app_*`）。
+/// 设置 `lock_timeout`：站点仍在运行时尽快失败并提示先停服。
+async fn drop_restore_target_schemas(database_url: &str) -> Result<(), PlatformError> {
+    let config = DatabaseConfig::parse(database_url).map_err(|error| {
+        err(
+            "server-backup.config",
+            format!("数据库连接配置非法：{}", error.message),
+        )
+    })?;
+    let client = connect_verified(&config).await?;
+    client
+        .batch_execute("SET lock_timeout = '5s'")
+        .await
+        .map_err(|error| pg_error(&config, "设置数据库锁超时失败", error))?;
+    let rows = client
+        .query(
+            "SELECT nspname FROM pg_namespace \
+             WHERE nspname = 'hivepost_platform' OR nspname LIKE 'hivepost\\_app\\_%'",
+            &[],
+        )
+        .await
+        .map_err(|error| pg_error(&config, "查询待清理的旧 schema 失败", error))?;
+    for row in rows {
+        let schema: String = row.get(0);
+        if schema != "hivepost_platform" && !schema.starts_with("hivepost_app_") {
+            continue;
+        }
+        client
+            .batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                quote_pg_ident(&schema)
+            ))
+            .await
+            .map_err(|error| {
+                pg_error(
+                    &config,
+                    &format!("清理旧 schema {schema} 失败（站点是否仍在运行？请先停止服务）"),
+                    error,
+                )
+            })?;
+    }
+    Ok(())
+}
+
+/// 恢复失败后的自动回滚：优先从恢复前安全备份恢复数据库与 data/；没有安全备份时只放回原
+/// 数据目录并明确说明数据库可能需要人工恢复。
+async fn rollback_site_restore(
+    data_dir: &Path,
+    pre_restore_data: &Path,
+    safety_dir: Option<&Path>,
+    database_url: &str,
+    plugins_dir: &Path,
+    password: &str,
+    host_platform_key: Option<&str>,
+) -> Result<(), String> {
+    if data_dir.exists() {
+        let _ = fs::remove_dir_all(data_dir);
+    }
+    if let Some(safety_dir) = safety_dir {
+        let rollback: Result<(), PlatformError> = async {
+            drop_restore_target_schemas(database_url).await?;
+            restore_backup(RestoreBackupOptions {
+                backup_dir: safety_dir,
+                data_dir,
+                plugins_dir,
+                database_url,
+                password,
+                publisher_registry_out: None,
+                host_platform_key,
+            })
+            .await
+            .map(|_| ())
+        }
+        .await;
+        match rollback {
+            Ok(()) => {
+                let _ = fs::remove_dir_all(pre_restore_data);
+                return Ok(());
+            }
+            Err(error) => {
+                // 安全备份回滚也失败：把原数据目录放回原位，保留安全备份与备份源供人工处理。
+                let _ = fs::rename(pre_restore_data, data_dir);
+                return Err(format!(
+                    "从恢复前安全备份自动回滚失败（{}：{}）；原数据目录已保留在 {}，安全备份保留在 {}，数据库可能需要人工恢复",
+                    error.code,
+                    error.message,
+                    pre_restore_data.display(),
+                    safety_dir.display()
+                ));
+            }
+        }
+    }
+    match fs::rename(pre_restore_data, data_dir) {
+        Ok(()) => Err(format!(
+            "未创建恢复前安全备份（跳过安全备份），原数据目录已放回 {}，但数据库 schema 可能已被清空，请从其他备份人工恢复",
+            data_dir.display()
+        )),
+        Err(error) => Err(format!(
+            "原数据目录放回失败：{error}；原数据保留在 {}",
+            pre_restore_data.display()
+        )),
+    }
+}
+
+/// 站点目录原地恢复（覆盖升级式的整站恢复）：
+/// 1. 只读完整校验备份（口令错误/备份损坏时不动任何现有数据）；
+/// 2. 用同一口令创建恢复前安全备份（`backups/pre-restore-<ms>`，可用 `skip_pre_restore_backup` 跳过）；
+/// 3. 移开 `<site>/data`，清理目标库的平台/应用 schema，复用 [`restore_backup`] 导入备份；
+/// 4. 成功后清理旧数据目录与恢复计划；失败时从安全备份自动回滚。
+///
+/// 恢复的是备份里的 `data/` 与数据库内容；`config/hivepost.json`、`themes/`、`plugins/`、`apps/`、
+/// `backups/`、`logs/` 保持不动。恢复后站点版本/数据库 schema 版本跟随备份，下次启动由
+/// `site_upgrade` 与平台迁移自动续迁（备份比当前程序新时按既有规则 fail-closed）。
+pub async fn restore_site_backup(
+    opts: SiteRestoreOptions<'_>,
+) -> Result<SiteRestoreReport, PlatformError> {
+    if opts.password.is_empty() {
+        return Err(err("server-backup.config", "恢复口令不能为空"));
+    }
+    let site_dir = opts.site_dir;
+    let data_dir = site_dir.join("data");
+    if !site_dir.is_dir() {
+        return Err(err(
+            "server-backup.config",
+            format!("站点目录不存在：{}", site_dir.display()),
+        ));
+    }
+    if !data_dir.is_dir() {
+        return Err(err(
+            "server-backup.config",
+            format!(
+                "站点数据目录不存在（站点未安装或不是站点目录）：{}",
+                data_dir.display()
+            ),
+        ));
+    }
+    let backup_dir = opts.backup_dir;
+    if !backup_dir
+        .join(super::site_backup::BACKUP_MANIFEST_FILE)
+        .is_file()
+    {
+        return Err(err(
+            "server-backup.config",
+            "恢复源不是合法备份目录（缺少 manifest.json）",
+        ));
+    }
+    if let (Ok(canonical_backup), Ok(canonical_data)) =
+        (fs::canonicalize(backup_dir), fs::canonicalize(&data_dir))
+    {
+        if canonical_backup.starts_with(&canonical_data) {
+            return Err(err(
+                "server-backup.config",
+                "恢复源不能位于站点 data/ 目录内（会被恢复过程替换）",
+            ));
+        }
+    }
+    let database_url = match opts
+        .database_url
+        .map(str::trim)
+        .filter(|url| !url.is_empty())
+    {
+        Some(url) => url.to_string(),
+        None => {
+            let layout = hivepost_host::site::SiteLayout::new(site_dir.to_path_buf());
+            let config = hivepost_host::site::SiteConfig::load(&layout)
+                .map_err(|error| {
+                    err(
+                        "server-backup.config",
+                        format!("读取站点配置失败：{error}"),
+                    )
+                })?
+                .ok_or_else(|| {
+                    err(
+                        "server-backup.config",
+                        "站点尚未安装（缺少 config/hivepost.json）：请用 --database-url 指定数据库连接串",
+                    )
+                })?;
+            config.database_url.trim().to_string()
+        }
+    };
+    if database_url.is_empty() {
+        return Err(err("server-backup.config", "数据库连接串为空"));
+    }
+    let plugins_dir = if site_dir.join("plugins").is_dir() {
+        site_dir.join("plugins")
+    } else {
+        crate::ext::default_plugin_sources()
+    };
+
+    // 1) 只读校验：口令错误/备份损坏在触碰任何现有数据前失败。
+    verify_backup(backup_dir, opts.password)?;
+
+    // 2) 恢复前安全备份（同口令：需与当前站点保险柜口令一致）。
+    let stamp = now_ms();
+    let safety_backup: Option<String> = if opts.skip_pre_restore_backup {
+        None
+    } else {
+        let backups_dir = site_dir.join("backups");
+        let mut name = format!("pre-restore-{stamp}");
+        let mut attempt = 0u32;
+        while backups_dir.join(&name).exists() {
+            attempt += 1;
+            if attempt > 100 {
+                return Err(err(
+                    "server-backup.io",
+                    "无法分配恢复前安全备份目录名，请稍后重试",
+                ));
+            }
+            name = format!("pre-restore-{stamp}-{attempt}");
+        }
+        let out_dir = backups_dir.join(&name);
+        create_backup(CreateBackupOptions {
+            data_dir: &data_dir,
+            plugins_dir: &plugins_dir,
+            publisher_registry: opts.publisher_registry,
+            database_url: &database_url,
+            password: opts.password,
+            out_dir: &out_dir,
+            host_platform_key: opts.host_platform_key,
+        })
+        .await
+        .map_err(|error| {
+            err(
+                error.code,
+                format!(
+                    "恢复前安全备份失败（现有数据未改动；确认当前站点保险柜口令与恢复口令一致，或用 --skip-pre-restore-backup 跳过）：{}",
+                    error.message
+                ),
+            )
+        })?;
+        Some(name)
+    };
+
+    // 3) 移开现有数据目录（同目录改名，失败即中止且未触碰数据库）。
+    let mut pre_restore_data = site_dir.join(format!("data.pre-restore-{stamp}"));
+    let mut attempt = 0u32;
+    while pre_restore_data.exists() {
+        attempt += 1;
+        if attempt > 100 {
+            return Err(err(
+                "server-backup.io",
+                "无法分配恢复暂存数据目录名，请稍后重试",
+            ));
+        }
+        pre_restore_data = site_dir.join(format!("data.pre-restore-{stamp}-{attempt}"));
+    }
+    fs::rename(&data_dir, &pre_restore_data).map_err(|error| {
+        err(
+            "server-backup.io",
+            format!("移开现有数据目录失败（请先停止站点服务并确认文件未被占用）：{error}"),
+        )
+    })?;
+
+    // 4) 清空目标库 schema 并导入备份；失败则自动回滚。
+    let attempt_result: Result<RestoreReport, PlatformError> = async {
+        drop_restore_target_schemas(&database_url).await?;
+        restore_backup(RestoreBackupOptions {
+            backup_dir,
+            data_dir: &data_dir,
+            plugins_dir: &plugins_dir,
+            database_url: &database_url,
+            password: opts.password,
+            publisher_registry_out: opts.publisher_registry_out,
+            host_platform_key: opts.host_platform_key,
+        })
+        .await
+    }
+    .await;
+
+    match attempt_result {
+        Ok(report) => {
+            let _ = fs::remove_dir_all(&pre_restore_data);
+            let restore_plan_cleared = super::site_backup::clear_restore_plan(&data_dir);
+            Ok(SiteRestoreReport {
+                format: report.format,
+                format_version: report.format_version,
+                created_at_ms: report.created_at_ms,
+                schema_version: report.platform.schema_version,
+                fact_count: report.kernel.fact_count,
+                restored_files: report.kernel.restored_files,
+                tables: report.platform.tables,
+                data_dir: report.data_dir,
+                safety_backup,
+                previous_data_removed: true,
+                restore_plan_cleared,
+            })
+        }
+        Err(error) => {
+            let safety_dir = safety_backup
+                .as_ref()
+                .map(|name| site_dir.join("backups").join(name));
+            let rollback = rollback_site_restore(
+                &data_dir,
+                &pre_restore_data,
+                safety_dir.as_deref(),
+                &database_url,
+                &plugins_dir,
+                opts.password,
+                opts.host_platform_key,
+            )
+            .await;
+            let detail = match &rollback {
+                Ok(()) => format!(
+                    "已从恢复前安全备份自动回滚，站点保持恢复前状态（安全备份：backups/{}）",
+                    safety_backup.as_deref().unwrap_or("pre-restore-*")
+                ),
+                Err(message) => message.clone(),
+            };
+            Err(err(
+                "server-backup.site-restore",
+                format!(
+                    "站点恢复失败（{}：{}）；{}",
+                    error.code, error.message, detail
+                ),
+            ))
+        }
+    }
+}
+
 fn row_i64(row: &Value, field: &str, context: &str) -> Result<i64, PlatformError> {
     row.get(field).and_then(Value::as_i64).ok_or_else(|| {
         err(

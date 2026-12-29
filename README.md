@@ -62,7 +62,7 @@ themes). Interfaces, layout, and module boundaries may still change.
 - `packages/workspace-core` — workspace encryption/device/object primitives.
 - `packages/workspace-wasm` — WASM build of workspace primitives for browser clients.
 - `packages/host` — generic host/shell: site layout & config, app manifest catalog, theme assembly, HTTP host API, generic product shell assets (`workbench/`).
-- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), site console (`/console`: overview, content, themes, plugins/apps with read-only and confirmed write bridges such as `users.manage`, settings incl. maintenance mode, backup status/create/download and 2FA status, command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
+- `packages/server` — generic server host: PostgreSQL platform foundation (migrations, auth/session, workspaces, app platform), backup & restore, site-directory install wizard (`--site-dir`, WordPress-style `config/hivepost.json` + `data/` + `themes/` + `plugins/` + `apps/`), site console (`/console`: overview, content, themes, plugins/apps with read-only and confirmed write bridges such as `users.manage`, settings incl. maintenance mode, backup status/create/download, restore wizard (import/verify/plan) and 2FA status, command palette and light/dark), `hivepost-server` and `hivepost-server-ops` binaries; `site-template/` holds the packaged sample config/theme/app and README.
 - `xtask` — repository tooling: validates the site template and builds the deterministic server zip distribution (`cargo run -p xtask -- package-server`).
 
 ## Quick start (site directory, WordPress-style)
@@ -111,6 +111,29 @@ kernel state (`align_state`). The site name (written to `config/hivepost.json` b
 overridable in console settings) is shown on the login page, workspace home, instance admin page and
 console titles; enabling maintenance mode adds a notice to the login page and returns 503 to
 non-instance-admins.
+
+### Backup and restore
+
+- Console → Settings → Backup: create an encrypted full-site backup, download any backup as a zip,
+  or import a backup zip from another site (raw `application/zip` upload, unpacked limit 256 MiB /
+  5000 files; absolute/`..`/backslash paths, symlinks, encrypted entries and zip64 are rejected).
+- Restore wizard: pick or import a backup, verify it with the backup password (full read-only
+  check: manifest/checksums, platform decryption, kernel restore check, workspace object closure),
+  then confirm "arrange restore". Planning re-verifies the password, writes
+  `backups/.restore-plan.json` (no password stored) and turns maintenance mode on; it never
+  touches live data.
+- Execution is offline: stop the server and run
+
+  ```bash
+  hivepost-server-ops restore-site <site>/backups/<name> --site-dir <site> --password-file <file>
+  ```
+
+  `--database-url` defaults to `config/hivepost.json`. `config/`, `themes/`, `plugins/`, `apps/`,
+  `backups/` and `logs/` are kept; only `data/` and the `hivepost_platform` / `hivepost_app_*`
+  schemas are replaced. A safety backup is created first (`backups/pre-restore-<ms>`, same password,
+  skippable with `--skip-pre-restore-backup`); failures roll back from it automatically. After
+  success the restore plan is cleared; data and schema follow the backup, and older versions are
+  migrated on the next start (newer backups are refused fail-closed).
 
 ### CI and releases
 
@@ -197,7 +220,19 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
 - `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
 
-登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；设置含站点资料、维护模式、备份状态（可立即生成加密整站备份并下载已有备份 zip，仅实例管理员）、账号与安全（2FA 状态）；`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区首页、实例管理与控制台标题。
+登录后进入站点控制台 `/console`（左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；设置含站点资料、维护模式、备份（备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（2FA 状态）；`Ctrl/⌘ K` 命令面板与亮/暗切换）；工作区页面在 `/app`，实例账号管理在 `/admin`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区首页、实例管理与控制台标题。
+
+### 备份与恢复
+
+- 控制台「设置 → 备份」：立即生成加密整站备份、下载已有备份 zip，或导入其他站点的备份 zip（原始 `application/zip` 上传，解包上限 256 MiB / 5000 文件；拒绝绝对路径、`..`、反斜杠、符号链接、加密条目与 zip64）。
+- 恢复向导：选择或导入备份 → 用备份口令校验（只读完整校验：清单/校验和、平台解密、内核恢复检查、工作区对象闭包）→ 确认「安排恢复」。安排阶段会重新校验口令、写入 `backups/.restore-plan.json`（不含口令）并开启维护模式，不改动线上数据。
+- 执行是离线的：停服后运行
+
+  ```bash
+  hivepost-server-ops restore-site <站点>/backups/<name> --site-dir <站点> --password-file <口令文件>
+  ```
+
+  `--database-url` 缺省读 `config/hivepost.json`。保留 `config/`、`themes/`、`plugins/`、`apps/`、`backups/`、`logs/`，只替换 `data/` 与 `hivepost_platform` / `hivepost_app_*` schema。恢复前自动创建安全备份（`backups/pre-restore-<ms>`，同口令，可用 `--skip-pre-restore-backup` 跳过），失败自动回滚；成功后清除恢复计划，数据与 schema 跟随备份，较旧版本在下次启动时自动迁移（比当前程序新的备份按既有规则 fail-closed）。
 
 ### 状态
 

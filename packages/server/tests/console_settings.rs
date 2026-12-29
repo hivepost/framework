@@ -110,6 +110,40 @@ fn http(
     (status, head.to_string(), body.to_string())
 }
 
+fn http_bytes(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+    headers: &[(&str, &str)],
+) -> (u16, String, String) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n",
+        body.len()
+    )
+    .into_bytes();
+    for (key, value) in headers {
+        request.extend_from_slice(format!("{key}: {value}\r\n").as_bytes());
+    }
+    request.extend_from_slice(b"\r\n");
+    request.extend_from_slice(body);
+    stream.write_all(&request).unwrap();
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let text = String::from_utf8_lossy(&response).to_string();
+    let (head, body) = text.split_once("\r\n\r\n").unwrap_or((&text, ""));
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head.to_string(), body.to_string())
+}
+
 fn json_body(body: &str) -> Value {
     serde_json::from_str(body).unwrap_or_else(|e| panic!("响应不是 JSON（{e}）：{body}"))
 }
@@ -855,4 +889,223 @@ async fn console_maintenance_backup_status_and_totp_state() {
         .unwrap()
         .iter()
         .all(|u| u["username"] != "ops2"));
+
+    // 13) 恢复向导：导入备份 zip → 校验（错口令 400 / 正口令报告）→ 安排恢复（写计划 + 开启维护）
+    //     → 查询与取消计划。
+    let backup_dir = site.join("backups").join(&backup_name);
+    let zip_bytes = hivepost_server::platform::site_backup::zip_backup_dir(&backup_dir).unwrap();
+    let (status, _, body) = http_bytes(
+        port,
+        "POST",
+        "/api/console/backups/upload",
+        "application/zip",
+        &zip_bytes,
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http_bytes(
+        port,
+        "POST",
+        "/api/console/backups/upload",
+        "application/zip",
+        &zip_bytes,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    let (status, _, body) = http_bytes(
+        port,
+        "POST",
+        "/api/console/backups/upload",
+        "application/zip",
+        b"not a zip at all",
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.backup");
+    let (status, _, body) = http_bytes(
+        port,
+        "POST",
+        "/api/console/backups/upload",
+        "application/zip",
+        &zip_bytes,
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "导入备份失败：{body}");
+    let imported = json_body(&body);
+    let uploaded_name = imported["backup"]["name"].as_str().unwrap().to_string();
+    assert!(uploaded_name.starts_with("uploaded-"), "{uploaded_name}");
+    assert_eq!(
+        imported["backup"]["createdAtMs"],
+        created["backup"]["createdAtMs"]
+    );
+    assert!(imported["backup"]["files"].as_u64().unwrap() >= 2);
+
+    // 校验：成员 403；错口令 400 console.backup-verify；非法名 400；不存在 404；正确口令返回报告。
+    let verify_path = format!("/api/console/backups/{uploaded_name}/verify");
+    let wrong_pw = json!({ "password": "Wrong-Pass-Auth-2026" }).to_string();
+    let good_pw = json!({ "password": "Backup-Pass-Auth-2026!" }).to_string();
+    let (status, _, body) = http(port, "POST", &verify_path, Some(&good_pw), &member_headers);
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(port, "POST", &verify_path, Some(&wrong_pw), &admin_headers);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.backup-verify");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/backups/bad%20name/verify",
+        Some(&good_pw),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/backups/backup-404/verify",
+        Some(&good_pw),
+        &admin_headers,
+    );
+    assert_eq!(status, 404, "{body}");
+    let (status, _, body) = http(port, "POST", &verify_path, Some(&good_pw), &admin_headers);
+    assert_eq!(status, 200, "校验备份失败：{body}");
+    let verified = json_body(&body);
+    assert_eq!(verified["ok"], true);
+    assert_eq!(verified["report"]["format"], "hivepost-server-backup");
+    assert_eq!(verified["report"]["platform"]["schemaVersion"], 10);
+    assert!(
+        verified["report"]["platform"]["tables"]["accounts"]
+            .as_u64()
+            .unwrap()
+            >= 1,
+        "校验报告应含平台表统计：{body}"
+    );
+    assert!(verified["report"]["kernel"]["factCount"].is_number());
+
+    // 安排恢复：成员 403；缺 confirm 400；错口令 400 不写计划；成功后写计划并开启维护模式。
+    let plan_path = "/api/console/restore/plan";
+    let plan_body = json!({
+        "backupName": uploaded_name,
+        "password": "Backup-Pass-Auth-2026!",
+        "confirm": true
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", plan_path, Some(&plan_body), &member_headers);
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let no_confirm = json!({
+        "backupName": uploaded_name,
+        "password": "Backup-Pass-Auth-2026!"
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", plan_path, Some(&no_confirm), &admin_headers);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.restore-plan");
+    let wrong_plan = json!({
+        "backupName": uploaded_name,
+        "password": "Wrong-Pass-Auth-2026",
+        "confirm": true
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", plan_path, Some(&wrong_plan), &admin_headers);
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.backup-verify");
+    assert!(
+        !site.join("backups/.restore-plan.json").exists(),
+        "校验失败不得写入恢复计划"
+    );
+    let (status, _, body) = http(
+        port,
+        "GET",
+        plan_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["plan"], Value::Null);
+    let (status, _, body) = http(port, "POST", plan_path, Some(&plan_body), &admin_headers);
+    assert_eq!(status, 200, "安排恢复失败：{body}");
+    let planned = json_body(&body);
+    assert_eq!(planned["ok"], true);
+    assert_eq!(planned["plan"]["backupName"], uploaded_name.as_str());
+    assert_eq!(planned["plan"]["requestedBy"], ADMIN_USERNAME);
+    assert_eq!(planned["plan"]["backupExists"], true);
+    assert_eq!(planned["maintenance"]["enabled"], true);
+    assert!(site.join("backups/.restore-plan.json").is_file());
+    // 维护模式生效：普通成员被 503 拦截（包含刚开启维护后）。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(json_body(&body)["code"], "site.maintenance");
+    // 已有计划时不能直接换另一份备份（409），同备份重复安排幂等成功。
+    let other_plan = json!({
+        "backupName": backup_name,
+        "password": "Backup-Pass-Auth-2026!",
+        "confirm": true
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", plan_path, Some(&other_plan), &admin_headers);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.restore-plan-exists");
+    let (status, _, body) = http(port, "POST", plan_path, Some(&plan_body), &admin_headers);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["plan"]["backupName"],
+        uploaded_name.as_str()
+    );
+    let (status, _, body) = http(
+        port,
+        "GET",
+        plan_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let plan_view = json_body(&body);
+    let backup_dir_text = plan_view["plan"]["backupDir"].as_str().unwrap();
+    assert!(
+        backup_dir_text.ends_with(&format!("backups/{uploaded_name}"))
+            || backup_dir_text.ends_with(&format!("backups\\{uploaded_name}")),
+        "{backup_dir_text}"
+    );
+    assert!(
+        plan_view["plan"]["siteDir"]
+            .as_str()
+            .unwrap()
+            .ends_with("site"),
+        "{plan_view}"
+    );
+    let (status, _, body) = http(port, "DELETE", plan_path, None, &admin_headers);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["removed"], true);
+    assert!(!site.join("backups/.restore-plan.json").exists());
+    // 幂等：没有计划时再次取消返回 removed=false。
+    let (status, _, body) = http(port, "DELETE", plan_path, None, &admin_headers);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["removed"], false);
+    // 取消计划不会自动关闭维护模式；手动关闭后普通成员恢复访问。
+    let disable_maintenance = json!({ "enabled": false, "message": "" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&disable_maintenance),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["maintenance"]["enabled"], false);
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 200);
 }
