@@ -220,6 +220,7 @@ button.btn:disabled { opacity: 0.55; cursor: default; }
 .badge.ok { border-color: transparent; background: var(--ok-soft); color: var(--ok); }
 .badge.accent { border-color: transparent; background: var(--accent-soft); color: var(--accent); }
 .badge.warn { border-color: transparent; background: var(--warn-soft); color: var(--warn); }
+.badge.err { border-color: transparent; background: var(--danger-soft); color: var(--danger); }
 .badge.muted { color: var(--ink-3); }
 
 /* 列表 */

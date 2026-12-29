@@ -16,6 +16,7 @@
     appearance: { title: '外观', section: '管理' },
     extensions: { title: '扩展', section: '管理' },
     settings: { title: '设置', section: '系统' },
+    health: { title: '站点健康', section: '系统' },
     audit: { title: '审计', section: '系统' }
   };
   var NAV = [
@@ -32,6 +33,7 @@
     settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 .95-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55.95H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>',
     search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
     audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.2 2.8 7.2 7 9 4.2-1.8 7-4.8 7-9V6z"/><path d="M9 12h6M9 9h6M9 15h4"/></svg>',
+    health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
     external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
@@ -65,6 +67,8 @@
     restoreError: null,
     backupSchedule: null,
     smtp: null,
+    health: null,
+    healthError: '',
     audit: null,
     auditAction: '',
     auditError: '',
@@ -215,6 +219,7 @@
     state.backupError = '';
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
+  async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
     params.set('limit', '50');
@@ -253,6 +258,10 @@
         }
       }
       else if (route === 'section') { await loadSections(); }
+      else if (route === 'health') {
+        state.healthError = '';
+        await loadHealth();
+      }
       else if (route === 'audit') {
         state.auditError = '';
         await loadAudit(true);
@@ -308,7 +317,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'audit' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -403,6 +412,7 @@
     if (state.route === 'appearance') return viewAppearance();
     if (state.route === 'extensions') return viewExtensions();
     if (state.route === 'settings') return viewSettings();
+    if (state.route === 'health') return viewHealth();
     if (state.route === 'audit') return viewAudit();
     return viewOverview();
   }
@@ -775,6 +785,74 @@
     );
     card.appendChild(h('div', { class: 'table-wrap' }, table));
     wrap.appendChild(card);
+    return wrap;
+  }
+
+  /* -------------------- 视图：站点健康 -------------------- */
+
+  async function refreshHealth() {
+    state.healthError = '';
+    try {
+      await loadHealth();
+    } catch (err) {
+      state.health = null;
+      state.healthError = err && err.message ? err.message : String(err);
+    }
+    render();
+  }
+
+  function viewHealth() {
+    var wrap = h('div', null, pageHead('系统', '站点健康', '数据库、磁盘、邮件通知、定时备份与对外服务的快速体检。'));
+    if (state.healthError) {
+      wrap.appendChild(h('div', { class: 'notice error', text: state.healthError }));
+    }
+    var data = state.health;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在检查站点健康…'));
+      return wrap;
+    }
+    var overall = data.status || 'warning';
+    var labels = { ok: '一切正常', warning: '需要留意', error: '存在异常' };
+    var classes = { ok: 'ok', warning: 'warn', error: 'err' };
+    var refreshBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: '重新检查',
+      onclick: function () { state.health = null; render(); refreshHealth(); }
+    });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '总体状态' }),
+        h('span', { class: 'badge ' + (classes[overall] || 'muted'), text: labels[overall] || overall })
+      ),
+      h('p', { class: 'card-desc', text: '最近检查：' + formatTimestamp(data.checkedAtMs) + ' · 版本 v' + (data.version || '—') + '。检查不会修改数据，只做连通性与可写性探测。' }),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '发现异常时请先处理后刷新本页确认' }),
+        h('span', { class: 'spacer' }),
+        refreshBtn
+      )
+    ));
+    var checks = data.checks || [];
+    var list = h('div', { class: 'item-list' });
+    checks.forEach(function (check) {
+      var st = check.status || 'warning';
+      var badge = h('span', {
+        class: 'badge ' + (classes[st] || 'muted'),
+        text: { ok: '正常', warning: '注意', error: '异常' }[st] || st
+      });
+      var body = h('div', { class: 'item-body' },
+        h('div', { class: 'item-title-row' },
+          h('h3', { class: 'item-title', text: check.label || check.id || '检查项' }),
+          badge
+        ),
+        h('p', { class: 'item-desc', text: check.summary || '' })
+      );
+      if (check.detail) body.appendChild(h('div', { class: 'item-meta', text: check.detail }));
+      list.appendChild(h('div', { class: 'item' }, body));
+    });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '检查项' }),
+      h('p', { class: 'card-desc', text: '共 ' + checks.length + ' 项；警告项不阻断服务，异常项建议立即处理。' }),
+      list
+    ));
     return wrap;
   }
 

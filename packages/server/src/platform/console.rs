@@ -196,6 +196,7 @@ pub fn routes() -> Router<PlatformWebState> {
         )
         .route("/api/console/maintenance", post(maintenance_set))
         .route("/api/console/audit", get(audit_list))
+        .route("/api/console/health", get(health_view))
         .route("/api/console/smtp", get(smtp_get).post(smtp_set))
         .route("/api/console/smtp/test", post(smtp_test))
         .route(
@@ -353,6 +354,181 @@ struct AuditQuery {
     action: Option<String>,
     limit: Option<u32>,
     before_id: Option<i64>,
+}
+
+fn health_check(id: &str, label: &str, status: &str, summary: String, detail: &str) -> Value {
+    json!({
+        "id": id,
+        "label": label,
+        "status": status,
+        "summary": summary,
+        "detail": detail,
+    })
+}
+
+/// 站点健康检查（仅实例管理员）：数据库、数据目录、SMTP/通知、定时备份、维护模式。
+/// 只做只读探针与写后即删的磁盘探针，不返回连接串、口令或路径。
+async fn health_view(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可查看站点健康")
+    {
+        return response;
+    }
+    let now_ms = site_backup::now_unix_ms();
+    let settings = load_settings(&state.data_dir);
+
+    let db_ok = state.db.check_ready().await;
+    let disk_dir = state.data_dir.clone();
+    let disk_ok = tokio::task::spawn_blocking(move || crate::health::probe_disk(&disk_dir))
+        .await
+        .unwrap_or(false);
+
+    let mut checks = Vec::new();
+    checks.push(if db_ok {
+        health_check("database", "数据库", "ok", "PostgreSQL 连接正常".into(), "")
+    } else {
+        health_check(
+            "database",
+            "数据库",
+            "error",
+            "PostgreSQL 暂不可用".into(),
+            "请检查数据库服务与连接配置；/readyz 会返回 503。",
+        )
+    });
+    checks.push(if disk_ok {
+        health_check("disk", "数据目录", "ok", "数据目录可写".into(), "")
+    } else {
+        health_check(
+            "disk",
+            "数据目录",
+            "error",
+            "数据目录不可写或磁盘已满".into(),
+            "请检查站点 data/ 目录权限与磁盘剩余空间。",
+        )
+    });
+
+    let smtp_check = match settings.smtp.as_ref() {
+        None => health_check(
+            "smtp",
+            "邮件通知",
+            "warning",
+            "未配置 SMTP：测试发送与系统通知不可用".into(),
+            "在「设置 → 邮件」填写 SMTP 服务器、发件人与通知接收邮箱。",
+        ),
+        Some(config) => {
+            let configured = smtp::settings_view(Some(config))["configured"]
+                .as_bool()
+                .unwrap_or(false);
+            if !configured {
+                health_check(
+                    "smtp",
+                    "邮件通知",
+                    "warning",
+                    "SMTP 配置不完整".into(),
+                    "在「设置 → 邮件」补全服务器地址、端口与发件人地址。",
+                )
+            } else if config.notify_address.is_none() {
+                health_check(
+                    "smtp",
+                    "邮件通知",
+                    "warning",
+                    "已配置 SMTP，但未设置通知接收邮箱".into(),
+                    "在「设置 → 邮件」填写通知接收邮箱后，定时备份失败等通知才会发信。",
+                )
+            } else {
+                health_check(
+                    "smtp",
+                    "邮件通知",
+                    "ok",
+                    "SMTP 与通知接收邮箱已配置".into(),
+                    "",
+                )
+            }
+        }
+    };
+    checks.push(smtp_check);
+
+    let backup_status = load_backup_status(&state.data_dir);
+    let backup_schedule = settings.backup_schedule.clone().unwrap_or_default();
+    let backup_check = if backup_schedule.enabled {
+        let plan = backup_schedule::schedule_plan_view(now_ms, &backup_schedule, &backup_status);
+        if let Some(first_warning) = plan.warnings.first() {
+            health_check(
+                "backup",
+                "定时备份",
+                "warning",
+                first_warning.clone(),
+                "在「设置 → 备份」查看备份状态与部署配置。",
+            )
+        } else {
+            health_check(
+                "backup",
+                "定时备份",
+                "ok",
+                "定时备份计划已启用，最近一次备份成功".into(),
+                "",
+            )
+        }
+    } else if backup_status.configured && backup_status.last_attempt_ok == Some(false) {
+        let suffix = backup_status
+            .last_failure_code
+            .as_deref()
+            .map(|code| format!("（{code}）"))
+            .unwrap_or_default();
+        health_check(
+            "backup",
+            "定时备份",
+            "warning",
+            format!("最近一次定时备份失败{suffix}"),
+            "在「设置 → 备份」查看备份状态；如已配置通知接收邮箱，失败邮件也已记录在最近通知中。",
+        )
+    } else {
+        health_check(
+            "backup",
+            "定时备份",
+            "ok",
+            "未启用定时备份".into(),
+            "可在「设置 → 备份」保存备份计划并安装系统定时任务。",
+        )
+    };
+    checks.push(backup_check);
+
+    checks.push(if settings.maintenance_enabled {
+        health_check(
+            "maintenance",
+            "对外服务",
+            "warning",
+            "维护模式开启中：非实例管理员访问将看到维护提示".into(),
+            "完成维护后可在「设置 → 维护模式」关闭。",
+        )
+    } else {
+        health_check(
+            "maintenance",
+            "对外服务",
+            "ok",
+            "未开启维护模式，站点对外正常服务".into(),
+            "",
+        )
+    });
+
+    let has_error = checks.iter().any(|check| check["status"] == "error");
+    let has_warning = checks.iter().any(|check| check["status"] == "warning");
+    let overall = if has_error {
+        "error"
+    } else if has_warning {
+        "warning"
+    } else {
+        "ok"
+    };
+    Json(json!({
+        "status": overall,
+        "version": env!("CARGO_PKG_VERSION"),
+        "checkedAtMs": now_ms,
+        "checks": checks,
+    }))
+    .into_response()
 }
 
 /// 实例级审计日志（仅实例管理员）：支持动作前缀筛选与按 id 倒序分页。

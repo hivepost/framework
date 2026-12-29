@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2v 控制台站点健康检查（数据库 / 磁盘 / 邮件 / 备份 / 维护）
+- 做了什么：`console.rs` 新增 `GET /api/console/health`（仅实例管理员）：数据库（`PlatformDb::check_ready`）、数据目录可写（复用 `health::probe_disk` 写后即删探针）、SMTP 与通知接收邮箱（未配置/不完整/缺通知邮箱/完整）、定时备份（启用计划沿用 `schedule_plan_view` 告警，未启用时提示最近失败记录）、维护模式五项检查，返回总体 `status`（error > warning > ok）、版本与 checkedAtMs，只报告状态不回显连接串/口令/邮箱等细节；`console.js` 侧栏「系统 → 站点健康」页：总体状态卡 + 检查项列表（正常/注意/异常徽标、摘要、处理建议）+ 重新检查；`console.css` 增 `badge.err`；命令面板自动收录；README 中英同步。
+- 验证：集成测试 `console_health_reports_checks_and_guards_admin`（初始五项状态与总体 warning、无连接串/口令泄露；完整 SMTP 后总体 ok 且不泄露口令/邮箱；缺通知邮箱 warning；开启维护模式与写入失败备份状态后对应项 warning；普通成员 403）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：按基线 §6 推进通用任务/事件调度；扩展权限/卸载/来源 UI 与界面中英。
+
 ## 2026-12-30 · 1D-2u 控制台审计日志查看（实例 + 当前工作区）
 - 做了什么：`auth.rs` 新增 `list_instance_audit`（仅实例管理员；合并查询实例级与当前会话工作区级 `audit_events`——分别走 `DbScope::Instance` 与 `DbScope::Workspace` RLS，按 id 倒序合并；支持动作前缀筛选（≤64 位字母/数字/`._-`）、`limit` 夹取 1–100、`beforeId` 游标分页并返回 `hasMore`/`nextBeforeId`；操作者优先显示账号名，关联不到时退回 actor_id）；`console.rs` 新增 `GET /api/console/audit`（仅实例管理员）；`console.js` 侧栏「系统 → 审计」页：动作前缀筛选/清除、表格展示时间/范围/操作者/动作/结果/目标/详情、加载更多；命令面板自动收录；`console.css` 新增筛选行样式；README 中英同步。
 - 验证：集成测试 `console_audit_log_lists_filters_paginates_and_guards_admin`（真实站点产生设置/维护/账号/SMTP 审计事件：最新在前、字段完整、动作前缀筛选、limit=2 游标分页不重复、非法筛选与分页参数 400、普通成员 403）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。

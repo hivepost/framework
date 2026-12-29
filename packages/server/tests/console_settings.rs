@@ -1981,3 +1981,237 @@ async fn console_audit_log_lists_filters_paginates_and_guards_admin() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(json_body(&body)["code"], "console.forbidden");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_health_reports_checks_and_guards_admin() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!(
+                "跳过 console_health_reports_checks_and_guards_admin：未配置 PostgreSQL 测试环境"
+            );
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "健康测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+    let login_body = json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&login_body), &[]);
+    assert_eq!(status, 200, "{body}");
+    let admin_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let admin_cookie = cookie_from_head(&head);
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+
+    let check_status = |health: &Value, id: &str| -> String {
+        health["checks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|check| check["id"] == id)
+            .unwrap_or_else(|| panic!("缺少健康检查项 {id}：{health}"))["status"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // 1) 初始：数据库/磁盘正常，SMTP 未配置与未启用定时备份提示注意，整体 warning。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/health",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    assert_eq!(health["status"], "warning");
+    assert!(health["checkedAtMs"].as_i64().unwrap() > 0);
+    assert_eq!(health["version"], "0.3.2");
+    assert_eq!(check_status(&health, "database"), "ok");
+    assert_eq!(check_status(&health, "disk"), "ok");
+    assert_eq!(check_status(&health, "smtp"), "warning");
+    assert_eq!(check_status(&health, "backup"), "ok");
+    assert_eq!(check_status(&health, "maintenance"), "ok");
+    assert!(
+        !body.contains(db.admin_url()),
+        "健康响应不得泄露数据库连接串"
+    );
+    assert!(!body.contains(ADMIN_PASSWORD));
+
+    // 2) 配置完整 SMTP（含通知接收邮箱）→ 邮件项 ok，整体 ok。
+    let smtp_body = json!({
+        "host": "127.0.0.1",
+        "port": 2525,
+        "security": "none",
+        "username": "mailer",
+        "password": "Health-Smtp-Pass-2026",
+        "clearPassword": false,
+        "fromAddress": "noreply@example.com",
+        "fromName": "",
+        "notifyAddress": "alerts@example.com",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/smtp",
+        Some(&smtp_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/health",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    assert_eq!(health["status"], "ok", "{body}");
+    assert_eq!(check_status(&health, "smtp"), "ok");
+    assert!(
+        !body.contains("Health-Smtp-Pass-2026"),
+        "健康响应不得泄露 SMTP 口令"
+    );
+    assert!(
+        !body.contains("noreply@example.com"),
+        "健康响应只报告状态，不回显配置细节"
+    );
+
+    // 3) 只填 SMTP 未填通知邮箱 → 邮件项 warning。
+    let smtp_no_notify = json!({
+        "host": "127.0.0.1",
+        "port": 2525,
+        "security": "none",
+        "username": "",
+        "password": "",
+        "clearPassword": true,
+        "fromAddress": "noreply@example.com",
+        "fromName": "",
+        "notifyAddress": "",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/smtp",
+        Some(&smtp_no_notify),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/health",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    assert_eq!(check_status(&health, "smtp"), "warning");
+    assert_eq!(health["status"], "warning");
+
+    // 4) 开启维护模式 → 对外服务 warning；最近备份失败（无计划）→ 定时备份 warning。
+    let maintenance = json!({ "enabled": true, "message": "" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&maintenance),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let data_dir = site.join("data");
+    fs::create_dir_all(data_dir.join("ops")).unwrap();
+    fs::write(
+        hivepost_server::platform::backup_status::status_path(&data_dir),
+        json!({
+            "format": "hivepost-backup-status",
+            "schema": 1,
+            "lastAttemptAtMs": 1_798_480_000_000i64,
+            "lastAttemptOk": false,
+            "lastFailureCode": "server-backup.password",
+            "durationMs": 120,
+        })
+        .to_string(),
+    )
+    .unwrap();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/health",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    assert_eq!(check_status(&health, "maintenance"), "warning");
+    assert_eq!(check_status(&health, "backup"), "warning");
+    let backup_check = health["checks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|check| check["id"] == "backup")
+        .unwrap();
+    assert!(backup_check["summary"]
+        .as_str()
+        .unwrap()
+        .contains("server-backup.password"));
+
+    // 5) 关闭维护模式后，普通成员不可查看（403 console.forbidden）。
+    let maintenance_off = json!({ "enabled": false, "message": "" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&maintenance_off),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let create_member = json!({
+        "username": MEMBER_USERNAME,
+        "password": MEMBER_PASSWORD,
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_member),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let member_login =
+        json!({ "username": MEMBER_USERNAME, "password": MEMBER_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&member_login), &[]);
+    assert_eq!(status, 200, "{body}");
+    let member_cookie = cookie_from_head(&head);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/health",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+}
