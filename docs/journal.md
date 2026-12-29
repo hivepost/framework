@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-29 · 1D-2o 补充：ops TOTP 重置提示文案
+- 做了什么：`ops.rs` `admin-reset-totp` 输出的 `note` 从「下次登录需重新绑定 TOTP」改为「下次登录用口令即可，可在设置中重新绑定 TOTP」（与 1D-2o 可选策略一致）；README 登录页说明同步。
+- 验证：fmt / clippy `-D warnings` 绿；`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；node --check 通过；`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：演示站已重置 owner TOTP，口令直登成功并进入控制台；继续界面走查/迭代；发布等口令。
+
 ## 2026-12-29 · 1D-2o 两步验证改为所有账号可选（取消实例管理员强制绑定）
 - 做了什么：去掉实例管理员首次登录强制绑定 TOTP 的拦截——`PlatformSession` 删除 `totp_setup_required` 字段，`auth.rs` 登录不再置位、`totp_disable` 去掉管理员禁止自助停用限制（所有账号均可用口令+验证码/恢复码停用），`web.rs` 删除受限会话 `auth.totp-setup-required` 拦截与 `onboarding=totp` 跳转、`/api/auth/me` 与改密响应去掉 `totpSetupRequired`；app.js 删除强制绑定引导分支与「管理员必须保持启用」文案，账号与安全面板对所有账号提供绑定/重新绑定/停用；登录页页脚说明与 README 中英同步改为「两步验证为可选安全设置，设置 → 账号与安全绑定，启用后登录需验证码或恢复码」；测试同步更新（未绑定管理员可正常访问受保护接口、管理员可自助停用再重绑、ops 重置后口令直登）。
 - 验证：`cargo test --workspace`（真实 PG）365 passed / 0 failed / 1 ignored；fmt / clippy `-D warnings` 绿；`node --check` app.js/console.js 通过；`xtask verify-template` 通过；边界门禁绿；`git diff --check` 通过。

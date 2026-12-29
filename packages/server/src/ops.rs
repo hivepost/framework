@@ -696,7 +696,7 @@ async fn run_admin_reset_totp(args: &ParsedArgs) -> Result<(), String> {
         "accountId": account_id,
         "totpWasEnabled": totp_removed > 0,
         "sessionsRevoked": sessions_revoked,
-        "note": "TOTP 已重置；口令未更改；该账号下次登录需重新绑定 TOTP。",
+        "note": "TOTP 已重置；口令未更改；该账号下次登录用口令即可，可在设置中重新绑定 TOTP。",
     }))
 }
 
