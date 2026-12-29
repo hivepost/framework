@@ -1,6 +1,6 @@
 [package]
 name = "hivepost-workspace-wasm"
-version = "0.3.0"
+version = "0.3.1"
 edition = "2021"
 description = "HivePost 工作区 E2EE 浏览器 WASM ABI（ADR 0107 切片 A/D）：复用 workspace-core 单一密码学/格式实现"
 publish = false
