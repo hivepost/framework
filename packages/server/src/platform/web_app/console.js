@@ -15,7 +15,8 @@
     content: { title: '内容', section: '管理' },
     appearance: { title: '外观', section: '管理' },
     extensions: { title: '扩展', section: '管理' },
-    settings: { title: '设置', section: '系统' }
+    settings: { title: '设置', section: '系统' },
+    audit: { title: '审计', section: '系统' }
   };
   var NAV = [
     { label: '工作台', items: ['overview'] },
@@ -30,6 +31,7 @@
     extensions: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4H5a2 2 0 0 0-2 2v4h4a2 2 0 1 1 0 4H3v2a2 2 0 0 0 2 2h4v-4a2 2 0 1 1 4 0v4h4a2 2 0 0 0 2-2v-4h-4a2 2 0 1 1 0-4h4V9a2 2 0 0 0-2-2h-4V3z"/></svg>',
     settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 .95-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55.95H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>',
     search: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="m20 20-3.2-3.2"/></svg>',
+    audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.2 2.8 7.2 7 9 4.2-1.8 7-4.8 7-9V6z"/><path d="M9 12h6M9 9h6M9 15h4"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
     external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
@@ -63,6 +65,10 @@
     restoreError: null,
     backupSchedule: null,
     smtp: null,
+    audit: null,
+    auditAction: '',
+    auditError: '',
+    auditLoadingMore: false,
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -209,6 +215,19 @@
     state.backupError = '';
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
+  async function loadAudit(reset) {
+    var params = new URLSearchParams();
+    params.set('limit', '50');
+    if (state.auditAction) params.set('action', state.auditAction);
+    if (!reset && state.audit && state.audit.nextBeforeId) params.set('beforeId', String(state.audit.nextBeforeId));
+    var res = await api('GET', '/api/console/audit?' + params.toString());
+    var items = (res && res.events) || [];
+    if (reset || !state.audit) {
+      state.audit = { events: items, hasMore: !!(res && res.hasMore), nextBeforeId: (res && res.nextBeforeId) || null };
+    } else {
+      state.audit = { events: state.audit.events.concat(items), hasMore: !!(res && res.hasMore), nextBeforeId: (res && res.nextBeforeId) || null };
+    }
+  }
 
   async function ensureRouteData(route) {
     state.routeError = '';
@@ -234,6 +253,10 @@
         }
       }
       else if (route === 'section') { await loadSections(); }
+      else if (route === 'audit') {
+        state.auditError = '';
+        await loadAudit(true);
+      }
     } catch (err) {
       state.routeError = err && err.message ? err.message : String(err);
     }
@@ -285,7 +308,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -380,6 +403,7 @@
     if (state.route === 'appearance') return viewAppearance();
     if (state.route === 'extensions') return viewExtensions();
     if (state.route === 'settings') return viewSettings();
+    if (state.route === 'audit') return viewAudit();
     return viewOverview();
   }
 
@@ -750,6 +774,114 @@
       tbody
     );
     card.appendChild(h('div', { class: 'table-wrap' }, table));
+    wrap.appendChild(card);
+    return wrap;
+  }
+
+  /* -------------------- 视图：审计 -------------------- */
+
+  async function applyAuditFilter(value) {
+    state.auditAction = value.trim();
+    state.auditError = '';
+    state.auditLoadingMore = false;
+    try {
+      await loadAudit(true);
+    } catch (err) {
+      state.audit = null;
+      state.auditError = err && err.message ? err.message : String(err);
+    }
+    render();
+  }
+
+  async function loadMoreAudit() {
+    if (state.auditLoadingMore || !state.audit || !state.audit.hasMore) return;
+    state.auditLoadingMore = true;
+    state.auditError = '';
+    render();
+    try {
+      await loadAudit(false);
+    } catch (err) {
+      state.auditError = err && err.message ? err.message : String(err);
+    }
+    state.auditLoadingMore = false;
+    render();
+  }
+
+  function viewAudit() {
+    var wrap = h('div', null, pageHead('系统', '审计', '实例与当前工作区的管理操作记录（仅实例管理员可见）。'));
+    var actionInput = h('input', {
+      class: 'input', id: 'audit-action', type: 'text', maxlength: 64,
+      placeholder: '按动作前缀筛选，例如 console. 或 account.created', autocomplete: 'off', spellcheck: 'false'
+    });
+    actionInput.value = state.auditAction || '';
+    wrap.appendChild(h('form', {
+      class: 'card',
+      onsubmit: function (event) { event.preventDefault(); applyAuditFilter(actionInput.value); }
+    },
+      h('h2', { class: 'card-title', text: '筛选' }),
+      h('p', { class: 'card-desc', text: '最新在前，每页最多 50 条；可按动作前缀缩小范围（字母、数字与 . _ -）。' }),
+      h('div', { class: 'filter-row' },
+        actionInput,
+        h('button', { class: 'btn primary', type: 'submit', text: '筛选' }),
+        h('button', { class: 'btn ghost', type: 'button', text: '清除', onclick: function () { actionInput.value = ''; applyAuditFilter(''); } })
+      )
+    ));
+
+    var card = h('section', { class: 'card' }, h('h2', { class: 'card-title', text: '操作记录' }));
+    if (state.auditError) card.appendChild(h('div', { class: 'notice error', text: state.auditError }));
+    var data = state.audit;
+    if (!data) {
+      card.appendChild(h('div', { class: 'empty', text: state.routeError || '正在读取审计日志…' }));
+      wrap.appendChild(card);
+      return wrap;
+    }
+    if (!data.events.length) {
+      card.appendChild(h('div', {
+        class: 'empty',
+        text: state.auditAction ? '没有匹配动作前缀「' + state.auditAction + '」的记录' : '暂无审计记录'
+      }));
+      wrap.appendChild(card);
+      return wrap;
+    }
+    var tbody = h('tbody');
+    data.events.forEach(function (e) {
+      var outcomeText = { success: '成功', denied: '拒绝', failure: '失败' }[e.outcome] || e.outcome || '—';
+      var outcomeClass = e.outcome === 'success' ? 'ok' : 'warn';
+      var target = [];
+      if (e.targetType) target.push(e.targetType);
+      if (e.targetId) target.push(e.targetId);
+      var actor = e.actorType === 'account'
+        ? (e.actor || '—')
+        : (e.actor && e.actor !== e.actorType ? e.actorType + ':' + e.actor : (e.actorType || 'system'));
+      tbody.appendChild(h('tr', null,
+        h('td', { class: 'mono', text: formatTimestamp(e.atMs) }),
+        h('td', null, h('span', { class: 'badge muted', text: e.scope === 'workspace' ? '工作区' : '实例' })),
+        h('td', { text: actor }),
+        h('td', { class: 'mono', text: e.action || '—' }),
+        h('td', null, h('span', { class: 'badge ' + outcomeClass, text: outcomeText })),
+        h('td', { class: 'mono', text: target.join(' : ') || '—' }),
+        h('td', { class: 'mono', text: shortJson(e.detail) })
+      ));
+    });
+    card.appendChild(h('div', { class: 'table-wrap' },
+      h('table', { class: 'facts' },
+        h('thead', null, h('tr', null,
+          h('th', { text: '时间' }), h('th', { text: '范围' }), h('th', { text: '操作者' }),
+          h('th', { text: '动作' }), h('th', { text: '结果' }), h('th', { text: '目标' }), h('th', { text: '详情' })
+        )),
+        tbody
+      )
+    ));
+    if (data.hasMore) {
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '已显示 ' + data.events.length + ' 条' }),
+        h('span', { class: 'spacer' }),
+        h('button', {
+          class: 'btn btn-sm', type: 'button', text: state.auditLoadingMore ? '正在加载…' : '加载更多',
+          disabled: state.auditLoadingMore, onclick: loadMoreAudit
+        })
+      ));
+    }
     wrap.appendChild(card);
     return wrap;
   }

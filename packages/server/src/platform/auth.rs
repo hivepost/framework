@@ -639,6 +639,159 @@ impl PlatformAuth {
         Ok(json!({ "accounts": accounts }))
     }
 
+    /// 实例级审计日志查看（仅实例管理员）：按动作前缀筛选，按 id 倒序分页。
+    pub async fn list_instance_audit(
+        &self,
+        actor: &PlatformSession,
+        action_prefix: Option<&str>,
+        limit: u32,
+        before_id: Option<i64>,
+    ) -> Result<Value, AuthError> {
+        require_instance_admin(actor)?;
+        let prefix = match action_prefix.map(str::trim).filter(|raw| !raw.is_empty()) {
+            Some(raw) => {
+                if raw.len() > 64
+                    || !raw
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+                {
+                    return Err(AuthError::new(
+                        StatusCode::BAD_REQUEST,
+                        "audit.filter",
+                        "动作筛选需为 1–64 位字母、数字或 . _ -",
+                    ));
+                }
+                Some(raw.to_string())
+            }
+            None => None,
+        };
+        if let Some(before) = before_id {
+            if before <= 0 {
+                return Err(AuthError::new(
+                    StatusCode::BAD_REQUEST,
+                    "audit.page",
+                    "beforeId 需为正整数",
+                ));
+            }
+        }
+        let limit = limit.clamp(1, 100) as i64;
+        let query_limit = limit + 1;
+        let workspace_id = actor
+            .workspace_id
+            .clone()
+            .filter(|value| !value.trim().is_empty());
+        const AUDIT_SELECT: &str = "SELECT e.id, e.scope, e.actor_type,
+                    COALESCE(a.username, e.actor_id, ''), e.action, e.outcome,
+                    e.target_type, e.target_id, e.detail,
+                    (EXTRACT(EPOCH FROM e.created_at) * 1000)::bigint
+             FROM hivepost_platform.audit_events e
+             LEFT JOIN hivepost_platform.accounts a ON a.id = e.actor_id";
+        let prefix_owned = prefix.clone();
+        let instance_rows = self
+            .db
+            .run(move |client| {
+                let prefix = prefix_owned.clone();
+                Box::pin(async move {
+                    let tx = begin_scoped_tx(client, &DbScope::Instance).await?;
+                    let sql = format!(
+                        "{AUDIT_SELECT}
+                         WHERE e.scope = 'instance'
+                           AND ($1::text IS NULL OR left(e.action, length($1)) = $1)
+                           AND ($2::bigint IS NULL OR e.id < $2)
+                         ORDER BY e.id DESC
+                         LIMIT $3"
+                    );
+                    let rows = tx
+                        .query(sql.as_str(), &[&prefix, &before_id, &query_limit])
+                        .await?;
+                    tx.commit().await?;
+                    Ok(rows)
+                })
+            })
+            .await?;
+        let workspace_rows = match workspace_id {
+            Some(workspace_id) => {
+                let prefix_owned = prefix.clone();
+                self.db
+                    .run(move |client| {
+                        let prefix = prefix_owned.clone();
+                        let workspace_id = workspace_id.clone();
+                        Box::pin(async move {
+                            let tx =
+                                begin_scoped_tx(client, &DbScope::Workspace(workspace_id.clone()))
+                                    .await?;
+                            let sql = format!(
+                                "{AUDIT_SELECT}
+                                 WHERE e.scope = 'workspace' AND e.workspace_id = $3
+                                   AND ($1::text IS NULL OR left(e.action, length($1)) = $1)
+                                   AND ($2::bigint IS NULL OR e.id < $2)
+                                 ORDER BY e.id DESC
+                                 LIMIT $4"
+                            );
+                            let rows = tx
+                                .query(
+                                    sql.as_str(),
+                                    &[&prefix, &before_id, &workspace_id, &query_limit],
+                                )
+                                .await?;
+                            tx.commit().await?;
+                            Ok(rows)
+                        })
+                    })
+                    .await?
+            }
+            None => Vec::new(),
+        };
+        let mut combined: Vec<(i64, Value)> = Vec::new();
+        for row in instance_rows.iter().chain(workspace_rows.iter()) {
+            let id: i64 = row.get(0);
+            let scope: String = row.get(1);
+            let actor_type: String = row.get(2);
+            let actor_name: String = row.get(3);
+            let action: String = row.get(4);
+            let outcome: String = row.get(5);
+            let target_type: Option<String> = row.get(6);
+            let target_id: Option<String> = row.get(7);
+            let detail: Value = row.get(8);
+            let at_ms: i64 = row.get(9);
+            combined.push((
+                id,
+                json!({
+                    "id": id,
+                    "scope": scope,
+                    "atMs": at_ms,
+                    "actorType": actor_type,
+                    "actor": actor_name,
+                    "action": action,
+                    "outcome": outcome,
+                    "targetType": target_type,
+                    "targetId": target_id,
+                    "detail": detail,
+                }),
+            ));
+        }
+        combined.sort_by_key(|entry| std::cmp::Reverse(entry.0));
+        let has_more = combined.len() > limit as usize;
+        let events: Vec<Value> = combined
+            .into_iter()
+            .take(limit as usize)
+            .map(|(_, event)| event)
+            .collect();
+        let next_before_id = if has_more {
+            events
+                .last()
+                .and_then(|event| event.get("id"))
+                .and_then(Value::as_i64)
+        } else {
+            None
+        };
+        Ok(json!({
+            "events": events,
+            "hasMore": has_more,
+            "nextBeforeId": next_before_id,
+        }))
+    }
+
     pub async fn create_account(
         &self,
         actor: &PlatformSession,

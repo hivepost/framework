@@ -14,7 +14,7 @@ use super::site_backup;
 use super::smtp;
 use super::web::PlatformWebState;
 use super::workspace::{audit_workspace, json_error, kernel_error_response, workspace_access};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
@@ -195,6 +195,7 @@ pub fn routes() -> Router<PlatformWebState> {
             get(settings_get).post(settings_set),
         )
         .route("/api/console/maintenance", post(maintenance_set))
+        .route("/api/console/audit", get(audit_list))
         .route("/api/console/smtp", get(smtp_get).post(smtp_set))
         .route("/api/console/smtp/test", post(smtp_test))
         .route(
@@ -344,6 +345,39 @@ async fn maintenance_set(
     )
     .await;
     Json(settings_view(&state.data_dir)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AuditQuery {
+    action: Option<String>,
+    limit: Option<u32>,
+    before_id: Option<i64>,
+}
+
+/// 实例级审计日志（仅实例管理员）：支持动作前缀筛选与按 id 倒序分页。
+async fn audit_list(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Query(query): Query<AuditQuery>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可查看审计日志")
+    {
+        return response;
+    }
+    match state
+        .auth
+        .list_instance_audit(
+            &session,
+            query.action.as_deref(),
+            query.limit.unwrap_or(50),
+            query.before_id,
+        )
+        .await
+    {
+        Ok(value) => Json(value).into_response(),
+        Err(error) => error.into_response(),
+    }
 }
 
 #[derive(Deserialize)]

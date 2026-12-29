@@ -1772,3 +1772,212 @@ async fn console_smtp_settings_and_test_send() {
     assert_eq!(status, 403, "{body}");
     assert_eq!(json_body(&body)["code"], "console.forbidden");
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_audit_log_lists_filters_paginates_and_guards_admin() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("跳过 console_audit_log_lists_filters_paginates_and_guards_admin：未配置 PostgreSQL 测试环境");
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "审计测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+    let login_body = json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&login_body), &[]);
+    assert_eq!(status, 200, "{body}");
+    let admin_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let admin_cookie = cookie_from_head(&head);
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+
+    // 产生若干实例级审计事件。
+    let rename = json!({ "siteName": "审计改名站" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/settings",
+        Some(&rename),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let maintenance = json!({ "enabled": false, "message": "" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&maintenance),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let create_member = json!({
+        "username": MEMBER_USERNAME,
+        "password": MEMBER_PASSWORD,
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_member),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let smtp_body = json!({
+        "host": "127.0.0.1",
+        "port": 2525,
+        "security": "none",
+        "username": "",
+        "password": "",
+        "clearPassword": false,
+        "fromAddress": "noreply@example.com",
+        "fromName": "",
+        "notifyAddress": "",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/smtp",
+        Some(&smtp_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // 1) 列表：最新在前，字段完整，含动作与操作者。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let listing = json_body(&body);
+    let events = listing["events"].as_array().unwrap();
+    assert!(events.len() >= 4, "{events:?}");
+    let first = &events[0];
+    assert_eq!(first["action"], "console.smtp.update");
+    assert_eq!(first["outcome"], "success");
+    assert_eq!(first["actorType"], "account");
+    assert_eq!(first["actor"], ADMIN_USERNAME);
+    assert_eq!(first["targetType"], "smtp");
+    assert!(first["detail"].is_object());
+    assert!(first["atMs"].as_i64().unwrap() > 0);
+    let ids: Vec<i64> = events
+        .iter()
+        .map(|event| event["id"].as_i64().unwrap())
+        .collect();
+    assert!(ids.windows(2).all(|pair| pair[0] > pair[1]), "{ids:?}");
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "console.settings.update"));
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "console.maintenance.update"));
+    assert!(events
+        .iter()
+        .any(|event| event["action"] == "account.created"));
+
+    // 2) 动作前缀筛选。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=console.smtp",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let filtered = json_body(&body);
+    let filtered_events = filtered["events"].as_array().unwrap();
+    assert!(!filtered_events.is_empty());
+    assert!(filtered_events.iter().all(|event| event["action"]
+        .as_str()
+        .unwrap()
+        .starts_with("console.smtp")));
+
+    // 3) 分页：limit=2 返回两条并给 nextBeforeId，再取下一页不重复。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?limit=2",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let page1 = json_body(&body);
+    let page1_events = page1["events"].as_array().unwrap();
+    assert_eq!(page1_events.len(), 2);
+    assert_eq!(page1["hasMore"], true);
+    let next_before = page1["nextBeforeId"].as_i64().unwrap();
+    assert_eq!(page1_events[1]["id"].as_i64().unwrap(), next_before);
+    let page2_path = format!("/api/console/audit?limit=2&beforeId={next_before}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &page2_path,
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let page2 = json_body(&body);
+    let page2_events = page2["events"].as_array().unwrap();
+    assert!(!page2_events.is_empty());
+    assert!(page2_events
+        .iter()
+        .all(|event| event["id"].as_i64().unwrap() < next_before));
+
+    // 4) 非法筛选 / 分页参数被拒。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=bad%20prefix",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "audit.filter");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?beforeId=0",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "audit.page");
+
+    // 5) 普通成员不可查看（403 console.forbidden）。
+    let member_login =
+        json!({ "username": MEMBER_USERNAME, "password": MEMBER_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&member_login), &[]);
+    assert_eq!(status, 200, "{body}");
+    let member_cookie = cookie_from_head(&head);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+}

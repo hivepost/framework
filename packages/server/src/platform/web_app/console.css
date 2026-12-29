@@ -190,6 +190,8 @@ button.btn:disabled { opacity: 0.55; cursor: default; }
 .btn-sm { height: 28px; padding: 0 10px; font-size: 12px; }
 .field { display: flex; flex-direction: column; gap: 5px; margin-top: 12px; }
 .field-grid { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 0 14px; align-items: start; }
+.filter-row { display: flex; gap: 8px; align-items: center; margin-top: 12px; }
+.filter-row .input { flex: 1; min-width: 0; }
 .field label { font-size: 12.5px; font-weight: 550; color: var(--ink); }
 .field .help { font-size: 11.5px; color: var(--ink-3); }
 .input, .select {
