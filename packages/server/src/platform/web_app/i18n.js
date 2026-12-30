@@ -1465,6 +1465,24 @@
     '阻断项': 'Blockers',
     '不兼容': 'Incompatible',
     '最近一次失败': 'Latest failure',
+    /* 系统 · 更新 · 回滚点 */
+    '回滚点': 'Rollback points',
+    '宿主密钥已就绪': 'Host key ready',
+    '首次创建时生成宿主密钥': 'Host key generated on first create',
+    '仅站点目录模式可用': 'Site-directory mode only',
+    '回滚点 = 数据库逻辑快照 + 站点文件快照，由宿主本机临时密钥加密保护，不依赖备份口令、仅宿主可读；恢复会短暂进入维护模式，完成后建议重启服务。最多保留 5 个，超出自动淘汰最旧。': 'A rollback point = logical database snapshot + site file snapshot, encrypted with a host-local temporary key; it does not depend on the backup password and only the host can read it. Restoring briefly enters maintenance mode; restarting the server afterwards is recommended. Up to 5 points are kept; the oldest is pruned automatically.',
+    '暂无回滚点。': 'No rollback points yet.',
+    '升级自动': 'Auto (upgrade)',
+    '手动': 'Manual',
+    '恢复': 'Restore',
+    '正在处理…': 'Working…',
+    '创建回滚点': 'Create rollback point',
+    '宿主临时密钥与快照均不进入用户备份 zip': 'Host temporary key and snapshots are excluded from user backup zips',
+    '已创建回滚点': 'Rollback point created',
+    '已删除回滚点': 'Rollback point deleted',
+    '已从回滚点恢复，建议重启服务': 'Restored from rollback point; restarting the server is recommended',
+    '创建回滚点将导出当前数据库与站点文件快照并加密保存到本机，可能耗时数秒。继续？': 'Creating a rollback point exports and encrypts the current database and site files to local storage, which may take a few seconds. Continue?',
+    '删除回滚点后无法再用它恢复，继续删除？': 'A deleted rollback point can no longer be used for restore. Delete it?',
   };
 
   var lang = 'zh';

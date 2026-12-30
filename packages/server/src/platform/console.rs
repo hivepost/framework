@@ -235,6 +235,19 @@ pub fn maintenance_status(data_dir: &Path) -> (bool, Option<String>) {
     (file.maintenance_enabled, file.maintenance_message)
 }
 
+/// 写入维护模式状态（宿主内部使用：回滚点恢复期间自动开启维护并在结束后还原；保留其它设置）。
+pub(crate) fn set_maintenance_status(
+    data_dir: &Path,
+    enabled: bool,
+    message: Option<String>,
+) -> Result<(), String> {
+    let mut next = load_settings(data_dir);
+    next.schema = CONSOLE_SETTINGS_SCHEMA;
+    next.maintenance_enabled = enabled;
+    next.maintenance_message = message;
+    save_settings(data_dir, &next)
+}
+
 /// 站点控制台路由（保护路由内合并）。
 pub fn routes() -> Router<PlatformWebState> {
     Router::new()
@@ -924,7 +937,7 @@ fn require_instance_admin(
 }
 
 /// 站点目录模式下的数据库连接串（来自 `config/hivepost.json`）；环境变量模式回退读环境变量。
-fn backup_database_url(data_dir: &Path) -> Option<String> {
+pub(crate) fn backup_database_url(data_dir: &Path) -> Option<String> {
     if let Some(root) = site_backup::site_root_from_data_dir(data_dir) {
         let layout = hivepost_host::site::SiteLayout::new(root);
         return hivepost_host::site::SiteConfig::load(&layout)

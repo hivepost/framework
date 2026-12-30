@@ -26,6 +26,7 @@ pub mod password_policy;
 pub mod public_site;
 pub mod quota;
 pub mod recovery_rate;
+pub mod rollback_points;
 pub mod site_backup;
 pub mod smtp;
 pub mod tasks;

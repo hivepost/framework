@@ -273,6 +273,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::agent::routes())
         .merge(super::agent_bridge::console_routes())
         .merge(super::updates::console_routes())
+        .merge(super::rollback_points::console_routes())
         .merge(super::apps::http::routes())
         .merge(super::apps::lifecycle_http::routes())
         .layer(axum::middleware::from_fn_with_state(

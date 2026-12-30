@@ -2560,166 +2560,11 @@ async fn import_platform_payload(
     app_data: Option<&AppDataPayload>,
     config: &DatabaseConfig,
 ) -> Result<(), PlatformError> {
-    let schema_version = payload.schema_version;
     let tx = client
         .transaction()
         .await
         .map_err(|error| pg_error(config, "开启平台恢复事务失败", error))?;
-    let outcome: Result<(), PlatformError> = async {
-        tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK_KEY])
-            .await
-            .map_err(|error| pg_error(config, "获取平台恢复锁失败", error))?;
-        DbScope::Maintenance
-            .apply(&tx)
-            .await
-            .map_err(|error| pg_error(config, "设置平台恢复作用域失败", error))?;
-        tx.batch_execute(MIGRATION_METADATA_SQL)
-            .await
-            .map_err(|error| pg_error(config, "重建平台 schema 元数据失败", error))?;
-        for migration in &PLATFORM_MIGRATIONS[..schema_version as usize] {
-            tx.batch_execute(migration.sql)
-                .await
-                .map_err(|error| pg_error(config, "执行平台 schema 迁移失败", error))?;
-        }
-        tx.batch_execute("TRUNCATE TABLE hivepost_platform.roles CASCADE")
-            .await
-            .map_err(|error| pg_error(config, "清理迁移种子角色失败", error))?;
-        let allowed_tables = backup_tables_for_schema(schema_version);
-        for table in INSERT_ORDER {
-            if !allowed_tables.contains(table) {
-                continue;
-            }
-            let Some(rows) = payload.tables.get(*table) else {
-                return Err(err(
-                    "server-backup.corrupt",
-                    format!("平台备份缺少表 {table}"),
-                ));
-            };
-            for row in rows {
-                let sql = if *table == "audit_events" {
-                    "INSERT INTO hivepost_platform.audit_events OVERRIDING SYSTEM VALUE \
-                     SELECT * FROM jsonb_populate_record(NULL::hivepost_platform.audit_events, $1::jsonb)"
-                        .to_string()
-                } else {
-                    format!(
-                        "INSERT INTO hivepost_platform.{table} SELECT * FROM jsonb_populate_record(NULL::hivepost_platform.{table}, $1::jsonb)"
-                    )
-                };
-                tx.execute(&sql, &[row])
-                    .await
-                    .map_err(|error| pg_error(config, "导入平台表数据失败", error))?;
-            }
-        }
-        if let Some(app_data) = app_data {
-            if !app_data.apps.is_empty() {
-                let server_rows = payload_table(payload, "server_apps")?;
-                let migration_rows = payload_table(payload, "server_app_migrations")?;
-                for app in &app_data.apps {
-                    let schema = app_schema_name(&app.app_id)
-                        .map_err(|_| err("server-backup.corrupt", "应用 id 非法"))?;
-                    let existing_schema: bool = tx
-                        .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
-                        .await
-                        .map_err(|error| pg_error(config, "检查应用 schema 失败", error))?
-                        .get(0);
-                    if existing_schema {
-                        return Err(err(
-                            "server-backup.target-not-empty",
-                            "目标数据库已存在同名应用 schema",
-                        ));
-                    }
-                    let server_row = server_rows
-                        .iter()
-                        .find(|row| {
-                            row.get("app_id").and_then(Value::as_str) == Some(app.app_id.as_str())
-                        })
-                        .ok_or_else(|| {
-                            err("server-backup.corrupt", "应用数据缺少对应安装记录")
-                        })?;
-                    let manifest_json = row_string(server_row, "manifest_json", "应用安装行")?;
-                    let manifest =
-                        parse_app_manifest_shape(manifest_json.as_bytes()).map_err(|_| {
-                            err("server-backup.corrupt", "应用清单不可解析")
-                        })?;
-                    let collections: Vec<String> = manifest
-                        .collections
-                        .iter()
-                        .map(|collection| collection.name.clone())
-                        .collect();
-                    tx.batch_execute(&format!("CREATE SCHEMA {}", quote_pg_ident(&schema)))
-                        .await
-                        .map_err(|error| pg_error(config, "创建应用 schema 失败", error))?;
-                    let mut app_migrations: Vec<&Value> = migration_rows
-                        .iter()
-                        .filter(|row| {
-                            row.get("app_id").and_then(Value::as_str)
-                                == Some(app.app_id.as_str())
-                        })
-                        .collect();
-                    app_migrations.sort_by_key(|row| {
-                        row.get("version").and_then(Value::as_i64).unwrap_or(0)
-                    });
-                    for migration in app_migrations {
-                        let sql_text = migration
-                            .get("sql_text")
-                            .and_then(Value::as_str)
-                            .ok_or_else(|| {
-                                err("server-backup.corrupt", "应用迁移记录缺少 sql_text")
-                            })?;
-                        super::apps::migrator::validate_app_migration_sql(
-                            sql_text,
-                            &schema,
-                            &collections,
-                        )
-                        .map_err(|_| {
-                            err("server-backup.corrupt", "应用迁移 SQL 未通过安全校验")
-                        })?;
-                        tx.batch_execute(sql_text).await.map_err(|error| {
-                            pg_error(config, "重放应用迁移失败", error)
-                        })?;
-                    }
-                    super::apps::migrator::apply_app_rls_policies(&tx, &schema, &collections)
-                        .await
-                        .map_err(|_| {
-                            err("app.migration", "应用表 RLS 策略创建失败")
-                        })?;
-                    super::apps::migrator::validate_app_schema_for_manifest(
-                        &tx, &schema, &manifest,
-                    )
-                    .await
-                    .map_err(|_| {
-                        err("app.migration", "应用 schema 结构或 RLS 校验失败")
-                    })?;
-                    for collection in &manifest.collections {
-                        let rows = app.collections.get(&collection.name).ok_or_else(|| {
-                            err("server-backup.corrupt", "应用数据集合缺失")
-                        })?;
-                        let insert_sql = format!(
-                            "INSERT INTO {}.{} SELECT * FROM jsonb_populate_record(NULL::{}.{}, $1::jsonb)",
-                            quote_pg_ident(&schema),
-                            quote_pg_ident(&collection.name),
-                            quote_pg_ident(&schema),
-                            quote_pg_ident(&collection.name)
-                        );
-                        for row in rows {
-                            tx.execute(insert_sql.as_str(), &[row]).await.map_err(|error| {
-                                pg_error(config, "恢复应用数据行失败", error)
-                            })?;
-                        }
-                    }
-                }
-            }
-        }
-        tx.query_one(
-            "SELECT setval(pg_get_serial_sequence('hivepost_platform.audit_events', 'id'), \
-             COALESCE((SELECT MAX(id) FROM hivepost_platform.audit_events), 0) + 1, false)",
-            &[],
-        )
-        .await
-        .map_err(|error| pg_error(config, "恢复审计序列表失败", error))?;
-        Ok(())
-    }
-    .await;
+    let outcome = import_platform_payload_in_tx(&tx, payload, app_data, config).await;
     match outcome {
         Ok(()) => tx
             .commit()
@@ -2730,6 +2575,313 @@ async fn import_platform_payload(
             Err(error)
         }
     }
+}
+
+/// 在已有事务内导入平台表与应用数据（调用方负责提交/回滚）。
+async fn import_platform_payload_in_tx(
+    tx: &tokio_postgres::Transaction<'_>,
+    payload: &PlatformPayload,
+    app_data: Option<&AppDataPayload>,
+    config: &DatabaseConfig,
+) -> Result<(), PlatformError> {
+    let schema_version = payload.schema_version;
+    tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK_KEY])
+        .await
+        .map_err(|error| pg_error(config, "获取平台恢复锁失败", error))?;
+    DbScope::Maintenance
+        .apply(tx)
+        .await
+        .map_err(|error| pg_error(config, "设置平台恢复作用域失败", error))?;
+    tx.batch_execute(MIGRATION_METADATA_SQL)
+        .await
+        .map_err(|error| pg_error(config, "重建平台 schema 元数据失败", error))?;
+    for migration in &PLATFORM_MIGRATIONS[..schema_version as usize] {
+        tx.batch_execute(migration.sql)
+            .await
+            .map_err(|error| pg_error(config, "执行平台 schema 迁移失败", error))?;
+    }
+    tx.batch_execute("TRUNCATE TABLE hivepost_platform.roles CASCADE")
+        .await
+        .map_err(|error| pg_error(config, "清理迁移种子角色失败", error))?;
+    let allowed_tables = backup_tables_for_schema(schema_version);
+    for table in INSERT_ORDER {
+        if !allowed_tables.contains(table) {
+            continue;
+        }
+        let Some(rows) = payload.tables.get(*table) else {
+            return Err(err(
+                "server-backup.corrupt",
+                format!("平台备份缺少表 {table}"),
+            ));
+        };
+        for row in rows {
+            let sql = if *table == "audit_events" {
+                "INSERT INTO hivepost_platform.audit_events OVERRIDING SYSTEM VALUE \
+                     SELECT * FROM jsonb_populate_record(NULL::hivepost_platform.audit_events, $1::jsonb)"
+                        .to_string()
+            } else {
+                format!(
+                        "INSERT INTO hivepost_platform.{table} SELECT * FROM jsonb_populate_record(NULL::hivepost_platform.{table}, $1::jsonb)"
+                    )
+            };
+            tx.execute(&sql, &[row])
+                .await
+                .map_err(|error| pg_error(config, "导入平台表数据失败", error))?;
+        }
+    }
+    if let Some(app_data) = app_data {
+        if !app_data.apps.is_empty() {
+            let server_rows = payload_table(payload, "server_apps")?;
+            let migration_rows = payload_table(payload, "server_app_migrations")?;
+            for app in &app_data.apps {
+                let schema = app_schema_name(&app.app_id)
+                    .map_err(|_| err("server-backup.corrupt", "应用 id 非法"))?;
+                let existing_schema: bool = tx
+                    .query_one("SELECT to_regnamespace($1) IS NOT NULL", &[&schema])
+                    .await
+                    .map_err(|error| pg_error(config, "检查应用 schema 失败", error))?
+                    .get(0);
+                if existing_schema {
+                    return Err(err(
+                        "server-backup.target-not-empty",
+                        "目标数据库已存在同名应用 schema",
+                    ));
+                }
+                let server_row = server_rows
+                    .iter()
+                    .find(|row| {
+                        row.get("app_id").and_then(Value::as_str) == Some(app.app_id.as_str())
+                    })
+                    .ok_or_else(|| err("server-backup.corrupt", "应用数据缺少对应安装记录"))?;
+                let manifest_json = row_string(server_row, "manifest_json", "应用安装行")?;
+                let manifest = parse_app_manifest_shape(manifest_json.as_bytes())
+                    .map_err(|_| err("server-backup.corrupt", "应用清单不可解析"))?;
+                let collections: Vec<String> = manifest
+                    .collections
+                    .iter()
+                    .map(|collection| collection.name.clone())
+                    .collect();
+                tx.batch_execute(&format!("CREATE SCHEMA {}", quote_pg_ident(&schema)))
+                    .await
+                    .map_err(|error| pg_error(config, "创建应用 schema 失败", error))?;
+                let mut app_migrations: Vec<&Value> = migration_rows
+                    .iter()
+                    .filter(|row| {
+                        row.get("app_id").and_then(Value::as_str) == Some(app.app_id.as_str())
+                    })
+                    .collect();
+                app_migrations
+                    .sort_by_key(|row| row.get("version").and_then(Value::as_i64).unwrap_or(0));
+                for migration in app_migrations {
+                    let sql_text = migration
+                        .get("sql_text")
+                        .and_then(Value::as_str)
+                        .ok_or_else(|| err("server-backup.corrupt", "应用迁移记录缺少 sql_text"))?;
+                    super::apps::migrator::validate_app_migration_sql(
+                        sql_text,
+                        &schema,
+                        &collections,
+                    )
+                    .map_err(|_| err("server-backup.corrupt", "应用迁移 SQL 未通过安全校验"))?;
+                    tx.batch_execute(sql_text)
+                        .await
+                        .map_err(|error| pg_error(config, "重放应用迁移失败", error))?;
+                }
+                super::apps::migrator::apply_app_rls_policies(tx, &schema, &collections)
+                    .await
+                    .map_err(|_| err("app.migration", "应用表 RLS 策略创建失败"))?;
+                super::apps::migrator::validate_app_schema_for_manifest(tx, &schema, &manifest)
+                    .await
+                    .map_err(|_| err("app.migration", "应用 schema 结构或 RLS 校验失败"))?;
+                for collection in &manifest.collections {
+                    let rows = app
+                        .collections
+                        .get(&collection.name)
+                        .ok_or_else(|| err("server-backup.corrupt", "应用数据集合缺失"))?;
+                    let insert_sql = format!(
+                            "INSERT INTO {}.{} SELECT * FROM jsonb_populate_record(NULL::{}.{}, $1::jsonb)",
+                            quote_pg_ident(&schema),
+                            quote_pg_ident(&collection.name),
+                            quote_pg_ident(&schema),
+                            quote_pg_ident(&collection.name)
+                        );
+                    for row in rows {
+                        tx.execute(insert_sql.as_str(), &[row])
+                            .await
+                            .map_err(|error| pg_error(config, "恢复应用数据行失败", error))?;
+                    }
+                }
+            }
+        }
+    }
+    tx.query_one(
+        "SELECT setval(pg_get_serial_sequence('hivepost_platform.audit_events', 'id'), \
+             COALESCE((SELECT MAX(id) FROM hivepost_platform.audit_events), 0) + 1, false)",
+        &[],
+    )
+    .await
+    .map_err(|error| pg_error(config, "恢复审计序列表失败", error))?;
+    Ok(())
+}
+
+/* -------------------- 宿主内部回滚点数据库快照（升级回滚用，不面向用户备份） -------------------- */
+
+const ROLLBACK_DB_FORMAT: &str = "hivepost-rollback-db";
+const ROLLBACK_DB_FORMAT_VERSION: u32 = 1;
+
+/// 回滚点数据库快照摘要（表行数 + schema 版本）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub(crate) struct PlatformSnapshotSummary {
+    pub schema_version: i32,
+    pub tables: BTreeMap<String, usize>,
+    pub rows: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RollbackDbSnapshot {
+    format: String,
+    format_version: u32,
+    payload: PlatformPayload,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    app_data: Option<AppDataPayload>,
+}
+
+impl RollbackDbSnapshot {
+    fn summary(&self) -> PlatformSnapshotSummary {
+        PlatformSnapshotSummary {
+            schema_version: self.payload.schema_version,
+            tables: self
+                .payload
+                .tables
+                .iter()
+                .map(|(name, rows)| (name.clone(), rows.len()))
+                .collect(),
+            rows: self
+                .payload
+                .tables
+                .values()
+                .map(|rows| rows.len() as u64)
+                .sum(),
+        }
+    }
+}
+
+/// 回滚点数据库逻辑快照导出（复用整实例备份的平台表 + 应用数据闭包导出；不含扩展密钥）。
+/// 返回明文 JSON 字节与摘要；压缩/加密由回滚点模块负责。
+pub(crate) async fn export_platform_snapshot(
+    database_url: &str,
+    data_dir: &Path,
+) -> Result<(Vec<u8>, PlatformSnapshotSummary), PlatformError> {
+    let config = DatabaseConfig::parse(database_url).map_err(|error| {
+        err(
+            "rollback.config",
+            format!("数据库连接配置非法：{}", error.message),
+        )
+    })?;
+    let (payload, app_data) = export_platform(&config, PlatformExtras::default(), data_dir).await?;
+    validate_platform_payload(&payload)?;
+    let snapshot = RollbackDbSnapshot {
+        format: ROLLBACK_DB_FORMAT.to_string(),
+        format_version: ROLLBACK_DB_FORMAT_VERSION,
+        payload,
+        app_data,
+    };
+    let summary = snapshot.summary();
+    let bytes = serde_json::to_vec(&snapshot)
+        .map_err(|_| err("rollback.corrupt", "序列化数据库快照失败"))?;
+    Ok((bytes, summary))
+}
+
+fn parse_rollback_snapshot(snapshot_bytes: &[u8]) -> Result<RollbackDbSnapshot, PlatformError> {
+    let snapshot: RollbackDbSnapshot = serde_json::from_slice(snapshot_bytes)
+        .map_err(|_| err("rollback.corrupt", "数据库快照结构非法或含未知字段"))?;
+    if snapshot.format != ROLLBACK_DB_FORMAT
+        || snapshot.format_version != ROLLBACK_DB_FORMAT_VERSION
+    {
+        return Err(err("rollback.corrupt", "数据库快照格式或版本不受支持"));
+    }
+    validate_platform_payload(&snapshot.payload)?;
+    check_restore_module_support(&snapshot.payload, snapshot.app_data.as_ref())?;
+    Ok(snapshot)
+}
+
+/// 只校验数据库快照结构（不解密、不连库），供回滚点校验端点先行判定。
+pub(crate) fn validate_platform_snapshot(
+    snapshot_bytes: &[u8],
+) -> Result<PlatformSnapshotSummary, PlatformError> {
+    parse_rollback_snapshot(snapshot_bytes).map(|snapshot| snapshot.summary())
+}
+
+/// 回滚点数据库恢复：校验快照 → 单事务删除当前平台 schema 与全部应用 schema →
+/// 按快照重建并导入数据；任一步失败整事务回滚，不会留下半恢复的数据库。
+pub(crate) async fn restore_platform_snapshot(
+    database_url: &str,
+    snapshot_bytes: &[u8],
+) -> Result<PlatformSnapshotSummary, PlatformError> {
+    let snapshot = parse_rollback_snapshot(snapshot_bytes)?;
+    let config = DatabaseConfig::parse(database_url).map_err(|error| {
+        err(
+            "rollback.config",
+            format!("数据库连接配置非法：{}", error.message),
+        )
+    })?;
+    let mut client = connect_verified(&config).await?;
+    let tx = client
+        .transaction()
+        .await
+        .map_err(|error| pg_error(&config, "开启平台回滚事务失败", error))?;
+    let outcome: Result<(), PlatformError> = async {
+        tx.query_one("SELECT pg_advisory_xact_lock($1)", &[&MIGRATION_LOCK_KEY])
+            .await
+            .map_err(|error| pg_error(&config, "获取平台回滚锁失败", error))?;
+        DbScope::Maintenance
+            .apply(&tx)
+            .await
+            .map_err(|error| pg_error(&config, "设置平台回滚作用域失败", error))?;
+        tx.batch_execute("DROP SCHEMA IF EXISTS hivepost_platform CASCADE")
+            .await
+            .map_err(|error| pg_error(&config, "清理平台 schema 失败", error))?;
+        let app_schemas: Vec<String> = tx
+            .query(
+                "SELECT nspname::text FROM pg_namespace WHERE nspname LIKE 'hivepost_app_%'",
+                &[],
+            )
+            .await
+            .map_err(|error| pg_error(&config, "读取应用 schema 列表失败", error))?
+            .into_iter()
+            .map(|row| row.get(0))
+            .collect();
+        for schema in app_schemas {
+            if !schema
+                .bytes()
+                .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'_')
+            {
+                return Err(err("rollback.db", "应用 schema 名称非法"));
+            }
+            tx.batch_execute(&format!(
+                "DROP SCHEMA IF EXISTS {} CASCADE",
+                quote_pg_ident(&schema)
+            ))
+            .await
+            .map_err(|error| pg_error(&config, "清理应用 schema 失败", error))?;
+        }
+        import_platform_payload_in_tx(&tx, &snapshot.payload, snapshot.app_data.as_ref(), &config)
+            .await
+    }
+    .await;
+    match outcome {
+        Ok(()) => tx
+            .commit()
+            .await
+            .map_err(|error| pg_error(&config, "提交平台回滚事务失败", error))?,
+        Err(error) => {
+            let _ = tx.rollback().await;
+            return Err(error);
+        }
+    }
+    Ok(snapshot.summary())
 }
 
 async fn drop_platform_schema(client: &Client, config: &DatabaseConfig) {

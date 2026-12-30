@@ -166,3 +166,8 @@ required-features = ["platform"]
 name = "updates"
 path = "tests/updates.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "rollback_points"
+path = "tests/rollback_points.rs"
+required-features = ["platform"]

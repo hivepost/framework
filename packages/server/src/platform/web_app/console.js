@@ -86,6 +86,8 @@
     updatesResultError: '',
     updatesBusy: false,
     updatesManifestText: '',
+    rollbackBusy: false,
+    rollbackNote: '',
     events: null,
     eventsError: '',
     audit: null,
@@ -402,6 +404,7 @@
       else if (route === 'updates') {
         state.updatesError = '';
         state.updatesResultError = '';
+        state.rollbackNote = '';
         await loadUpdates();
       }
       else if (route === 'tasks') {
@@ -1328,6 +1331,138 @@
     return kind + ' ' + (blocker.id || '—') + ' v' + (blocker.version || '?') + ' 要求 ' + (blocker.requirement || '—');
   }
 
+  function rollbackErrorText(err) {
+    var message = err && err.message ? err.message : String(err);
+    if (err && err.code) message += '（' + err.code + '）';
+    return message;
+  }
+
+  async function refreshUpdatesAfterRollback(message) {
+    try { await loadUpdates(); } catch (_) {}
+    state.rollbackBusy = false;
+    render();
+    if (message) toast(message);
+  }
+
+  async function createRollbackPoint() {
+    if (state.rollbackBusy) return;
+    if (!window.confirm('创建回滚点将导出当前数据库与站点文件快照并加密保存到本机，可能耗时数秒。继续？')) return;
+    state.rollbackBusy = true;
+    state.updatesResultError = '';
+    state.rollbackNote = '';
+    render();
+    try {
+      await api('POST', '/api/console/updates/rollback-points', {});
+      await refreshUpdatesAfterRollback('已创建回滚点');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      await refreshUpdatesAfterRollback('');
+    }
+  }
+
+  async function verifyRollbackPoint(id) {
+    if (state.rollbackBusy) return;
+    state.rollbackBusy = true;
+    state.updatesResultError = '';
+    state.rollbackNote = '';
+    render();
+    try {
+      await api('POST', '/api/console/updates/rollback-points/' + encodeURIComponent(id) + '/verify', {});
+      state.rollbackNote = '回滚点 ' + id + ' 校验通过（清单 MAC、快照摘要与结构一致）。';
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+    }
+    await refreshUpdatesAfterRollback('');
+  }
+
+  async function restoreRollbackPoint(id) {
+    if (state.rollbackBusy) return;
+    if (!window.confirm('恢复回滚点会先把站点切入维护模式，再用该回滚点覆盖当前数据库与站点文件（备份/日志/更新暂存目录保持不变）；恢复完成后建议重启服务。继续恢复 ' + id + '？')) return;
+    state.rollbackBusy = true;
+    state.updatesResultError = '';
+    state.rollbackNote = '';
+    render();
+    try {
+      await api('POST', '/api/console/updates/rollback-points/' + encodeURIComponent(id) + '/restore', {});
+      await refreshUpdatesAfterRollback('已从回滚点恢复，建议重启服务');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      await refreshUpdatesAfterRollback('');
+    }
+  }
+
+  async function deleteRollbackPoint(id) {
+    if (state.rollbackBusy) return;
+    if (!window.confirm('删除回滚点 ' + id + '？删除后无法再用它恢复。')) return;
+    state.rollbackBusy = true;
+    state.updatesResultError = '';
+    state.rollbackNote = '';
+    render();
+    try {
+      await api('DELETE', '/api/console/updates/rollback-points/' + encodeURIComponent(id), {});
+      await refreshUpdatesAfterRollback('已删除回滚点');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      await refreshUpdatesAfterRollback('');
+    }
+  }
+
+  function rollbackCard(data) {
+    var rb = data.rollback || {};
+    var points = rb.points || [];
+    var statusText = '仅站点目录模式可用';
+    var statusClass = 'muted';
+    if (rb.capable) {
+      statusText = rb.keyReady ? '宿主密钥已就绪' : '首次创建时生成宿主密钥';
+      statusClass = rb.keyReady ? 'ok' : 'accent';
+    }
+    var list = h('div', { class: 'item-list' });
+    if (!points.length) {
+      list.appendChild(h('p', { class: 'card-desc', text: '暂无回滚点。' }));
+    } else {
+      points.forEach(function (point) {
+        var db = point.database || {};
+        var files = point.files || {};
+        list.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title mono', text: point.pointId || '—' }),
+              h('span', { class: 'badge muted', text: point.trigger === 'upgrade' ? '升级自动' : '手动' })
+            ),
+            h('div', { class: 'item-meta', text: '创建于 ' + formatTimestamp(point.createdAtMs) + ' · 来源版本 v' + (point.fromVersion || '—') + ' · 数据库 ' + (db.rows || 0) + ' 行 / ' + (db.tableCount || 0) + ' 表 · 文件 ' + (files.count || 0) + ' 个 / ' + formatBytes(files.bytes) + ' · 占用 ' + formatBytes(point.sizeBytes) })
+          ),
+          h('div', { class: 'item-actions' },
+            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '校验', onclick: function () { verifyRollbackPoint(point.pointId); } }),
+            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '恢复', onclick: function () { restoreRollbackPoint(point.pointId); } }),
+            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '删除', onclick: function () { deleteRollbackPoint(point.pointId); } })
+          )
+        ));
+      });
+    }
+    var createBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: state.rollbackBusy ? '正在处理…' : '创建回滚点',
+      onclick: createRollbackPoint
+    });
+    createBtn.disabled = !rb.capable || !!state.rollbackBusy;
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '回滚点' }),
+        h('span', { class: 'badge ' + statusClass, text: statusText })
+      ),
+      h('p', { class: 'card-desc', text: '回滚点 = 数据库逻辑快照 + 站点文件快照，由宿主本机临时密钥加密保护，不依赖备份口令、仅宿主可读；恢复会短暂进入维护模式，完成后建议重启服务。最多保留 ' + (rb.maxPoints || 5) + ' 个，超出自动淘汰最旧。' })
+    );
+    if (state.rollbackNote) {
+      card.appendChild(h('div', { class: 'notice', text: state.rollbackNote }));
+    }
+    card.appendChild(list);
+    card.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '宿主临时密钥与快照均不进入用户备份 zip' }),
+      h('span', { class: 'spacer' }),
+      createBtn
+    ));
+    return card;
+  }
+
   function viewUpdates() {
     var wrap = h('div', null, pageHead('系统', '更新', '检查可用更新、校验更新清单签名与兼容性；当前版本只做发现与校验，下载、安装、回滚与重启切换在后续版本开放。'));
     if (state.updatesError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesError }));
@@ -1474,6 +1609,8 @@
       }
       wrap.appendChild(resultCard);
     }
+
+    wrap.appendChild(rollbackCard(data));
 
     var lastError = data.lastError || null;
     if (lastError) {

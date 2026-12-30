@@ -129,7 +129,32 @@ non-instance-admins.
   status with a blocker list). Each check is audited as `system.update.check` (metadata only,
   never the release-notes body or key material); a newly available version publishes
   `system.upgrade.available` once per version. This stage only discovers and validates updates:
-  download, staging, install, rollback points and restart switching arrive in later stages.
+  download, staging, install and restart switching arrive in later stages.
+
+- Host rollback points (upgrade system stage 4B): Console → System → Updates also manages host-local
+  rollback points (instance admins only, CSRF protected) stored under
+  `data/ops/rollback-points/<pointId>/` (mode 0600, atomic writes, at most 5 kept, oldest pruned):
+  each point combines a logical database snapshot (`database.bin`, the platform tables plus app
+  data closure of the backup engine) and a program/site file snapshot (`files.bin`: `VERSION`,
+  `config/`, `themes/`, `plugins/`, `apps/`, `data/` host state; `backups/`, `logs/`, `updates/`,
+  `data/ops/rollback-points/` and the host key excluded), plus a MAC-signed `manifest.json`.
+  Everything is encrypted with AES-256-GCM (gzip first) and authenticated with HMAC-SHA256 using
+  keys derived via HKDF from the host-local temporary key `data/ops/rollback-key` (32 random bytes
+  in hex, mode 0600, generated on first use; only the host process holds it, APIs/audits/state
+  never echo it, and it is not part of user backup zips). Endpoints:
+  `GET/POST /api/console/updates/rollback-points`, `GET/DELETE .../{id}`,
+  `POST .../{id}/verify` (decrypts, checks manifest MAC, blob digests, snapshot structure and
+  file paths; tampering returns `rollback.corrupt`, a missing host key returns `rollback.key`),
+  and `POST .../{id}/restore`. Restore verifies the whole point first, enables maintenance mode
+  and restores the previous maintenance state afterwards, replaces site files (files absent
+  from the snapshot are removed; excluded directories stay untouched) and restores the database
+  in a single transaction (existing platform/app schemas are dropped and rebuilt from the
+  snapshot inside that transaction, so failures roll back completely); if either phase fails the
+  pre-restore site files are put back and the request returns `rollback.restore`. Restarting the
+  server after a restore is recommended. All operations are audited as `system.upgrade.rollback`
+  (`detail.op = create|verify|restore|delete`, metadata only). The update check view embeds a
+  `rollback` summary (capability, host key readiness, count, latest point) that the upcoming
+  upgrade engine will use for automatic pre-upgrade rollback points.
 
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
@@ -351,7 +376,9 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 在解压目录里直接运行 `hivepost-server`（无需参数）：exe 所在目录含 `config/` 与 `plugins/` 时自动作为站点根。覆盖升级：停服 → 把新 zip 解压覆盖到同一目录（覆盖程序、`VERSION`、`README.txt`、`config/hivepost.example.json`、内置 `plugins/` 与示例主题/应用）→ 重新启动。`config/hivepost.json`、`data/`、`backups/`、`logs/` 与用户新增的主题/插件/应用不在 zip 里，原样保留。启动自动迁移：站点状态（`data/site-state.json`，`hivepost_host::site_upgrade` 版本化站点迁移；降级启动 `site.version-ahead` 与数据超前 `site.state-ahead` 均 fail-closed）、数据库 schema（连接时自动应用待执行迁移，带校验和与锁）、内核状态（`align_state`）。
 
-**更新检查（升级系统 4A）**：控制台「系统 → 更新」（仅实例管理员）展示当前版本、站点数据 schema、目标平台、更新通道（`stable` / `security`）、更新签名信任根与官方更新源配置状态，以及最近一次检查结果（存 `data/ops/update-state.json`，0600、原子写）。`POST /api/console/updates/check` 先校验签名更新清单 `update-manifest` v1（渠道、版本、`minFromVersion`、`schemaRange`、目标平台、包 SHA-256/大小、更新日志、`publishedAt`，以及对去掉 `signature` 后的清单做 JCS 规范化后的 Ed25519 签名）；清单来源为粘贴的离线清单或从 `HIVEPOST_UPDATE_FEED_URL` 拉取，受信任的官方更新公钥来自 `HIVEPOST_UPDATE_PUBLIC_KEY`（SPKI base64url，逗号分隔可配多把）。错签名/缺签名一律拒绝（`update.signature`）；降级（`update.downgrade`）、最低来源版本不足（`update.source-too-old`）、站点 schema 不在区间（`update.schema-range`）、站点数据超前（`update.state-ahead`）、通道/平台不符、以及已安装扩展不兼容（插件 `hostVersion`、平台应用 `platformVersion`）会阻断或拒绝更新（阻断时状态 `blocked` 并列出阻断项）。每次检查写审计 `system.update.check`（只记元信息，不记更新日志正文与密钥）；新版本首次可用时只公告一次 `system.upgrade.available`。本切片只做发现与校验：下载、暂存、安装、回滚点与重启切换在后续切片落地。
+**更新检查（升级系统 4A）**：控制台「系统 → 更新」（仅实例管理员）展示当前版本、站点数据 schema、目标平台、更新通道（`stable` / `security`）、更新签名信任根与官方更新源配置状态，以及最近一次检查结果（存 `data/ops/update-state.json`，0600、原子写）。`POST /api/console/updates/check` 先校验签名更新清单 `update-manifest` v1（渠道、版本、`minFromVersion`、`schemaRange`、目标平台、包 SHA-256/大小、更新日志、`publishedAt`，以及对去掉 `signature` 后的清单做 JCS 规范化后的 Ed25519 签名）；清单来源为粘贴的离线清单或从 `HIVEPOST_UPDATE_FEED_URL` 拉取，受信任的官方更新公钥来自 `HIVEPOST_UPDATE_PUBLIC_KEY`（SPKI base64url，逗号分隔可配多把）。错签名/缺签名一律拒绝（`update.signature`）；降级（`update.downgrade`）、最低来源版本不足（`update.source-too-old`）、站点 schema 不在区间（`update.schema-range`）、站点数据超前（`update.state-ahead`）、通道/平台不符、以及已安装扩展不兼容（插件 `hostVersion`、平台应用 `platformVersion`）会阻断或拒绝更新（阻断时状态 `blocked` 并列出阻断项）。每次检查写审计 `system.update.check`（只记元信息，不记更新日志正文与密钥）；新版本首次可用时只公告一次 `system.upgrade.available`。本切片只做发现与校验：下载、暂存、安装与重启切换在后续切片落地。
+
+**回滚点（升级系统 4B）**：控制台「系统 → 更新」同时管理宿主内部回滚点（仅实例管理员 + CSRF），存于 `data/ops/rollback-points/<pointId>/`（0600、原子写、最多保留 5 个，超出淘汰最旧）：每个回滚点 = 数据库逻辑快照（`database.bin`，复用备份引擎的平台表 + 应用数据闭包导出）+ 站点文件快照（`files.bin`：`VERSION`、`config/`、`themes/`、`plugins/`、`apps/`、`data/` 本机状态；排除 `backups/`、`logs/`、`updates/`、`data/ops/rollback-points/` 与宿主密钥）+ 带 MAC 的 `manifest.json`。快照先 gzip 再用 AES-256-GCM 加密，密钥经 HKDF 从宿主本机临时密钥 `data/ops/rollback-key` 派生（32 字节随机 hex、0600、首次使用生成；仅宿主进程持有，API/审计/状态永不回显，也不进入用户备份 zip）；清单用同源 HMAC-SHA256 MAC 防篡改。接口：`GET/POST /api/console/updates/rollback-points`、`GET/DELETE .../{id}`、`POST .../{id}/verify`（解密 + 清单 MAC + 快照摘要 + 结构 + 文件路径校验；篡改返回 `rollback.corrupt`，宿主密钥缺失返回 `rollback.key`）、`POST .../{id}/restore`。恢复先完整校验快照，再自动开启维护模式并在结束后还原恢复前维护状态；文件替换按快照覆盖并移除快照外的新增文件（排除目录保持不动），数据库在单事务内清空现有平台/应用 schema 并按快照重建（失败整事务回滚）；任一阶段失败会回退已替换的站点文件并返回 `rollback.restore`；恢复完成后建议重启服务。所有操作审计 `system.upgrade.rollback`（`detail.op = create|verify|restore|delete`，仅元信息）。更新检查视图内嵌 `rollback` 摘要（能力、宿主密钥就绪、数量与最近回滚点），供后续升级引擎在应用更新前自动创建回滚点。
 
 ### CI 与发布
 

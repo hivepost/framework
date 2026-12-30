@@ -261,6 +261,7 @@ fn build_view(
         },
         "installSupported": false,
         "autoUpdate": { "supported": false, "enabled": false },
+        "rollback": super::rollback_points::summary(data_dir),
         "lastCheck": state.last_check,
         "lastError": state.last_error,
     })
