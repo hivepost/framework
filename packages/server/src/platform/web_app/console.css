@@ -549,3 +549,9 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
 .agent-composer-foot { display: flex; align-items: center; gap: 8px; margin-top: 8px; }
 .agent-composer-foot .spacer { flex: 1; }
 @media (max-width: 980px) { .agent-layout { grid-template-columns: 1fr; } }
+.agent-run-history { margin-top: 14px; border-top: 1px solid var(--line); padding-top: 10px; }
+.agent-run-history .item-list { margin-top: 4px; }
+.agent-run-history .item { padding: 8px 0; }
+.agent-sched-form { margin-top: 12px; border-top: 1px solid var(--line); }
+.agent-sched-form .field:first-child { margin-top: 10px; }
+.agent-sched-form .textarea { min-height: 66px; }

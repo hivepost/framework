@@ -8,12 +8,15 @@
 //!   发送消息驱动一轮运行、在工具审批/执行后继续运行。
 
 use super::auth::PlatformSession;
+use super::config::DatabaseConfig;
 use super::console;
+use super::db::PlatformDb;
 use super::host_tools;
 use super::logging::RequestContext;
 use super::model_gateway::{self, ChatRequest};
 use super::web::PlatformWebState;
 use super::workspace::json_error;
+use super::PlatformError;
 use axum::extract::{Path as AxumPath, State};
 use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
@@ -21,8 +24,10 @@ use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
 use hivepost_core::action::ActionSource;
 use hivepost_core::capability::{CapabilityCaller, CapabilityInvocationRequest};
+use hivepost_core::kernel::{HostProfile, Kernel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Map, Value};
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, MutexGuard};
@@ -46,6 +51,11 @@ const DEFAULT_TITLE: &str = "新对话";
 const TOOL_POLICY_MANUAL: &str = "manual";
 const TOOL_POLICY_AUTO_READ_HOST: &str = "auto-read-host";
 const AUTO_APPROVER: &str = "agent-policy";
+pub const MAX_SCHEDULED_TASKS: usize = 8;
+pub const MIN_SCHEDULED_INTERVAL_HOURS: u32 = 1;
+pub const MAX_SCHEDULED_INTERVAL_HOURS: u32 = 168;
+const MAX_SCHEDULED_TITLE_CHARS: usize = 60;
+const MAX_SCHEDULED_PROMPT_CHARS: usize = 2000;
 
 pub fn routes() -> Router<PlatformWebState> {
     Router::new()
@@ -71,6 +81,23 @@ pub fn routes() -> Router<PlatformWebState> {
         .route(
             "/api/console/agent/conversations/{conversation_id}/runs/{run_id}/continue",
             post(run_continue),
+        )
+        .route(
+            "/api/console/agent/conversations/{conversation_id}/runs/{run_id}/cancel",
+            post(run_cancel),
+        )
+        .route(
+            "/api/console/agent/conversations/{conversation_id}/runs/{run_id}/retry",
+            post(run_retry),
+        )
+        .route("/api/console/agent/scheduled", post(scheduled_create))
+        .route(
+            "/api/console/agent/scheduled/{task_id}",
+            post(scheduled_update).delete(scheduled_delete),
+        )
+        .route(
+            "/api/console/agent/scheduled/{task_id}/run",
+            post(scheduled_run_now),
         )
 }
 
@@ -136,6 +163,8 @@ struct AgentRun {
     error_message: Option<String>,
     #[serde(default)]
     usage: RunUsage,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    retried_from: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,11 +204,60 @@ struct AgentState {
     tool_policy: String,
     #[serde(default)]
     conversations: Vec<AgentConversation>,
+    #[serde(default)]
+    scheduled_tasks: Vec<ScheduledAgentTask>,
+}
+
+/// Agent 定时任务定义（由宿主任务 `agent.scheduled` 驱动；每次到点在专属对话里运行一轮）。
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct ScheduledAgentTask {
+    id: String,
+    title: String,
+    prompt: String,
+    interval_hours: u32,
+    enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    conversation_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    last_run_id: Option<String>,
+    created_at_ms: u64,
+    updated_at_ms: u64,
 }
 
 pub struct AgentStore {
     path: PathBuf,
     state: AgentState,
+    /// 磁盘文件签名（修改时间纳秒 + 字节数）：检测 `hivepost-server-ops` 等其它进程的写入并在读取前重新加载。
+    disk_signature: Option<(u128, u64)>,
+}
+
+fn file_signature(path: &Path) -> Option<(u128, u64)> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let modified = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some((modified.as_nanos(), meta.len()))
+}
+
+fn read_state_from_disk(path: &Path) -> AgentState {
+    let mut state = match fs::metadata(path) {
+        Ok(meta) if meta.is_file() && meta.len() <= MAX_STATE_BYTES => fs::read(path)
+            .ok()
+            .and_then(|bytes| serde_json::from_slice::<AgentState>(&bytes).ok())
+            .filter(|state| state.schema == STATE_SCHEMA)
+            .unwrap_or_default(),
+        _ => AgentState::default(),
+    };
+    state.tool_policy = normalized_policy(&state.tool_policy).to_string();
+    state
 }
 
 fn now_ms() -> u64 {
@@ -193,23 +271,29 @@ fn truncate_chars(raw: &str, max: usize) -> String {
 impl AgentStore {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join(STATE_REL);
-        let mut state = match fs::metadata(&path) {
-            Ok(meta) if meta.is_file() && meta.len() <= MAX_STATE_BYTES => fs::read(&path)
-                .ok()
-                .and_then(|bytes| serde_json::from_slice::<AgentState>(&bytes).ok())
-                .filter(|state| state.schema == STATE_SCHEMA)
-                .unwrap_or_default(),
-            _ => AgentState::default(),
-        };
-        state.tool_policy = normalized_policy(&state.tool_policy).to_string();
-        Self { path, state }
+        let state = read_state_from_disk(&path);
+        let disk_signature = file_signature(&path);
+        Self {
+            path,
+            state,
+            disk_signature,
+        }
+    }
+
+    /// 其它进程（如 `hivepost-server-ops task-run`）改写了状态文件时，在本次访问前重新加载。
+    fn reload_if_changed(&mut self) {
+        let signature = file_signature(&self.path);
+        if signature != self.disk_signature {
+            self.state = read_state_from_disk(&self.path);
+            self.disk_signature = signature;
+        }
     }
 
     fn tool_policy_mode(&self) -> String {
         normalized_policy(&self.state.tool_policy).to_string()
     }
 
-    fn save(&self) {
+    fn save(&mut self) {
         let Some(parent) = self.path.parent() else {
             return;
         };
@@ -228,7 +312,9 @@ impl AgentStore {
             use std::os::unix::fs::PermissionsExt;
             let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
         }
-        let _ = fs::rename(&tmp, &self.path);
+        if fs::rename(&tmp, &self.path).is_ok() {
+            self.disk_signature = file_signature(&self.path);
+        }
     }
 
     fn conversation_index(&self, conv_id: &str) -> Option<usize> {
@@ -259,13 +345,15 @@ impl AgentStore {
 }
 
 fn lock_store(state: &PlatformWebState) -> Result<MutexGuard<'_, AgentStore>, Response> {
-    state.agent.lock().map_err(|_| {
+    let mut guard = state.agent.lock().map_err(|_| {
         json_error(
             StatusCode::INTERNAL_SERVER_ERROR,
             "agent.unavailable",
             "Agent 状态锁不可用",
         )
-    })
+    })?;
+    guard.reload_if_changed();
+    Ok(guard)
 }
 
 fn require_admin(session: &PlatformSession, message: &str) -> Result<(), Response> {
@@ -299,6 +387,58 @@ async fn audit_agent(
             action,
             outcome,
             Some(&request_ctx.request_id),
+            target_type,
+            target_id,
+            detail,
+        )
+        .await;
+}
+
+/// 触发 Agent 运行的操作者身份：控制台实例管理员（account）或定时调度器（system）。
+#[derive(Clone)]
+struct AgentActor {
+    account_id: Option<String>,
+    username: String,
+    actor_type: &'static str,
+}
+
+impl AgentActor {
+    fn from_session(session: &PlatformSession) -> Self {
+        Self {
+            account_id: Some(session.account_id.clone()),
+            username: session.username.clone(),
+            actor_type: "account",
+        }
+    }
+
+    fn scheduler() -> Self {
+        Self {
+            account_id: None,
+            username: "agent-scheduler".to_string(),
+            actor_type: "system",
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit_run(
+    state: &PlatformWebState,
+    actor: &AgentActor,
+    request_id: Option<&str>,
+    action: &str,
+    outcome: &str,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    detail: Value,
+) {
+    state
+        .auth
+        .record_instance_audit(
+            actor.account_id.as_deref(),
+            actor.actor_type,
+            action,
+            outcome,
+            request_id,
             target_type,
             target_id,
             detail,
@@ -714,6 +854,74 @@ fn conversation_summaries(store: &AgentStore) -> Vec<Value> {
         .collect()
 }
 
+fn scheduled_task_due(task: &ScheduledAgentTask, now_ms: u64) -> bool {
+    if !task.enabled {
+        return false;
+    }
+    match task.last_run_at_ms {
+        None => true,
+        Some(last) => now_ms >= last.saturating_add(u64::from(task.interval_hours) * 3_600_000),
+    }
+}
+
+fn scheduled_next_due_at_ms(task: &ScheduledAgentTask) -> Option<u64> {
+    if !task.enabled {
+        return None;
+    }
+    Some(match task.last_run_at_ms {
+        None => 0,
+        Some(last) => last.saturating_add(u64::from(task.interval_hours) * 3_600_000),
+    })
+}
+
+fn scheduled_task_view(store: &AgentStore, task: &ScheduledAgentTask, now_ms: u64) -> Value {
+    let last_status = task.last_run_id.as_deref().and_then(|run_id| {
+        let conv_id = task.conversation_id.as_deref()?;
+        let conv = store
+            .state
+            .conversations
+            .iter()
+            .find(|conv| conv.id == conv_id)?;
+        let run = conv.runs.iter().find(|run| run.run_id == run_id)?;
+        Some(run.status.clone())
+    });
+    let next_due =
+        scheduled_next_due_at_ms(task).map(|value| if value == 0 { now_ms } else { value });
+    json!({
+        "id": task.id,
+        "title": task.title,
+        "prompt": task.prompt,
+        "intervalHours": task.interval_hours,
+        "enabled": task.enabled,
+        "conversationId": task.conversation_id,
+        "lastRunAtMs": task.last_run_at_ms,
+        "lastRunId": task.last_run_id,
+        "lastStatus": last_status,
+        "due": scheduled_task_due(task, now_ms),
+        "nextDueAtMs": next_due,
+        "createdAtMs": task.created_at_ms,
+        "updatedAtMs": task.updated_at_ms,
+    })
+}
+
+fn scheduled_tasks_view(store: &AgentStore, now_ms: u64) -> Vec<Value> {
+    store
+        .state
+        .scheduled_tasks
+        .iter()
+        .map(|task| scheduled_task_view(store, task, now_ms))
+        .collect()
+}
+
+/// 是否存在启用的 Agent 定时任务（供 `tasks.rs` 决定 `agent.scheduled` 是否启用）。
+pub fn has_enabled_scheduled_tasks(data_dir: &Path) -> bool {
+    AgentStore::load(data_dir)
+        .state
+        .scheduled_tasks
+        .iter()
+        .any(|task| task.enabled)
+}
+
 /* -------------------- 工具审批策略与事件发布 -------------------- */
 
 fn host_auto_approve_tools() -> Vec<String> {
@@ -753,8 +961,8 @@ fn publish_agent_event(state: &PlatformWebState, kind: &str, payload: Value) {
 
 async fn fail_run_with_audit(
     state: &PlatformWebState,
-    session: &PlatformSession,
-    request_ctx: &RequestContext,
+    actor: &AgentActor,
+    request_id: Option<&str>,
     conv_id: &str,
     run_id: &str,
     code: &str,
@@ -766,10 +974,10 @@ async fn fail_run_with_audit(
         "agent.run.failed",
         json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
     );
-    audit_agent(
+    audit_run(
         state,
-        session,
-        request_ctx,
+        actor,
+        request_id,
         "agent.run.failed",
         "failure",
         Some("agent_run"),
@@ -801,8 +1009,8 @@ enum AutoOutcome {
 
 async fn drive_run(
     state: &PlatformWebState,
-    session: &PlatformSession,
-    request_ctx: &RequestContext,
+    actor: &AgentActor,
+    request_id: Option<&str>,
     conv_id: &str,
     run_id: &str,
 ) -> Result<(), Response> {
@@ -811,8 +1019,8 @@ async fn drive_run(
         Err(message) => {
             fail_run_with_audit(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 conv_id,
                 run_id,
                 "agent.catalog-unavailable",
@@ -859,8 +1067,8 @@ async fn drive_run(
                 let message = format!("单次运行最多调用模型 {MAX_TURNS_PER_RUN} 次");
                 fail_run_with_audit(
                     state,
-                    session,
-                    request_ctx,
+                    actor,
+                    request_id,
                     conv_id,
                     run_id,
                     "agent.max-turns",
@@ -874,8 +1082,8 @@ async fn drive_run(
         let Some(config) = console::saved_model_gateway_config(&state.data_dir) else {
             fail_run_with_audit(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 conv_id,
                 run_id,
                 "agent.gateway-unconfigured",
@@ -896,8 +1104,8 @@ async fn drive_run(
             Ok(Err(error)) => {
                 fail_run_with_audit(
                     state,
-                    session,
-                    request_ctx,
+                    actor,
+                    request_id,
                     conv_id,
                     run_id,
                     error.code,
@@ -909,8 +1117,8 @@ async fn drive_run(
             Err(_) => {
                 fail_run_with_audit(
                     state,
-                    session,
-                    request_ctx,
+                    actor,
+                    request_id,
                     conv_id,
                     run_id,
                     "agent.internal",
@@ -922,7 +1130,7 @@ async fn drive_run(
         };
 
         let caller = CapabilityCaller {
-            user_id: session.username.clone(),
+            user_id: actor.username.clone(),
             client: "agent".to_string(),
             source: ActionSource::Model,
         };
@@ -1138,10 +1346,10 @@ async fn drive_run(
         }
         for detail in tool_request_audits {
             let invocation_id = detail["invocationId"].as_str().map(str::to_string);
-            audit_agent(
+            audit_run(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 "agent.tool.request",
                 "success",
                 Some("capability"),
@@ -1151,10 +1359,10 @@ async fn drive_run(
             .await;
         }
         if let Some((turns, prompt, completion, total)) = completed_usage {
-            audit_agent(
+            audit_run(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 "agent.run.completed",
                 "success",
                 Some("agent_run"),
@@ -1195,10 +1403,10 @@ async fn drive_run(
             );
         }
         if let Some((code, _)) = &failure {
-            audit_agent(
+            audit_run(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 "agent.run.failed",
                 "failure",
                 Some("agent_run"),
@@ -1352,10 +1560,10 @@ async fn drive_run(
         }
         for (outcome, detail) in auto_audits {
             let invocation_id = detail["invocationId"].as_str().map(str::to_string);
-            audit_agent(
+            audit_run(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 "agent.tool.auto_approved",
                 outcome,
                 Some("capability"),
@@ -1365,10 +1573,10 @@ async fn drive_run(
             .await;
         }
         if let Some((code, _)) = &auto_failure {
-            audit_agent(
+            audit_run(
                 state,
-                session,
-                request_ctx,
+                actor,
+                request_id,
                 "agent.run.failed",
                 "failure",
                 Some("agent_run"),
@@ -1416,8 +1624,12 @@ async fn agent_view(
         }
     };
     let config = console::saved_model_gateway_config(&state.data_dir);
-    let (conversations, policy_mode) = match lock_store(&state) {
-        Ok(store) => (conversation_summaries(&store), store.tool_policy_mode()),
+    let (conversations, policy_mode, scheduled_tasks) = match lock_store(&state) {
+        Ok(store) => (
+            conversation_summaries(&store),
+            store.tool_policy_mode(),
+            scheduled_tasks_view(&store, now_ms()),
+        ),
         Err(response) => return response,
     };
     Json(json!({
@@ -1425,10 +1637,14 @@ async fn agent_view(
         "toolPolicy": policy_view(&policy_mode),
         "tools": tool_catalog_view(&specs),
         "conversations": conversations,
+        "scheduledTasks": scheduled_tasks,
         "limits": {
             "maxConversations": MAX_CONVERSATIONS,
             "maxMessagesPerConversation": MAX_MESSAGES_PER_CONVERSATION,
             "maxTurnsPerRun": MAX_TURNS_PER_RUN,
+            "maxScheduledTasks": MAX_SCHEDULED_TASKS,
+            "minScheduledIntervalHours": MIN_SCHEDULED_INTERVAL_HOURS,
+            "maxScheduledIntervalHours": MAX_SCHEDULED_INTERVAL_HOURS,
         },
     }))
     .into_response()
@@ -1893,6 +2109,7 @@ async fn conversation_send(
                 error: None,
                 error_message: None,
                 usage: RunUsage::default(),
+                retried_from: None,
             });
             while conv.runs.len() > MAX_RUNS_PER_CONVERSATION {
                 let removable = conv
@@ -1926,8 +2143,14 @@ async fn conversation_send(
         }),
     )
     .await;
-    if let Err(response) =
-        drive_run(&state, &session, &request_ctx, &conversation_id, &run_id).await
+    if let Err(response) = drive_run(
+        &state,
+        &AgentActor::from_session(&session),
+        Some(&request_ctx.request_id),
+        &conversation_id,
+        &run_id,
+    )
+    .await
     {
         return response;
     }
@@ -2079,13 +2302,872 @@ async fn run_continue(
         .await;
     }
     if needs_drive {
-        if let Err(response) =
-            drive_run(&state, &session, &request_ctx, &conversation_id, &run_id).await
+        if let Err(response) = drive_run(
+            &state,
+            &AgentActor::from_session(&session),
+            Some(&request_ctx.request_id),
+            &conversation_id,
+            &run_id,
+        )
+        .await
         {
             return response;
         }
     }
     conversation_response(&state, &conversation_id)
+}
+
+/* -------------------- 运行取消 / 重试 -------------------- */
+
+async fn run_cancel(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可取消 Agent 运行") {
+        return response;
+    }
+    let pending = {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        let Some(run_idx) = store.run_index(&conversation_id, &run_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
+        };
+        let status = store.state.conversations[conv_idx].runs[run_idx]
+            .status
+            .clone();
+        if status != "waiting_approval" && status != "running" {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.run-state",
+                "只有等待审批或进行中的运行可以取消",
+            );
+        }
+        let pending =
+            std::mem::take(&mut store.state.conversations[conv_idx].runs[run_idx].pending);
+        {
+            let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+            run.status = "cancelled".to_string();
+            run.finished_at_ms = Some(now_ms());
+            run.error = Some("agent.cancelled".to_string());
+            run.error_message = Some("运行已取消".to_string());
+        }
+        for item in &pending {
+            let _ = store.push_message(
+                conv_idx,
+                AgentMessage {
+                    role: "tool".to_string(),
+                    content: error_content("agent.cancelled", "运行已取消"),
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(item.tool_call_id.clone()),
+                    tool_name: Some(item.tool_name.clone()),
+                    at_ms: now_ms(),
+                },
+            );
+        }
+        store.state.conversations[conv_idx].updated_at_ms = now_ms();
+        store.save();
+        pending
+    };
+    for item in &pending {
+        if item.invocation_id.starts_with("tool-") {
+            let _ = host_tools::decide(
+                &state.host_tools,
+                &item.invocation_id,
+                false,
+                &session.username,
+                Some("run cancelled"),
+            );
+        } else if let Ok(mut kernel) = state.kernel.lock() {
+            let _ = kernel.decide_capability_invocation(
+                &item.invocation_id,
+                false,
+                &session.username,
+                Some("run cancelled"),
+            );
+        }
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.run.cancelled",
+        "success",
+        Some("agent_run"),
+        Some(&run_id),
+        json!({
+            "conversationId": conversation_id,
+            "runId": run_id,
+            "pendingCount": pending.len(),
+        }),
+    )
+    .await;
+    publish_agent_event(
+        &state,
+        "agent.run.cancelled",
+        json!({
+            "conversationId": conversation_id,
+            "runId": run_id,
+            "pendingCount": pending.len(),
+        }),
+    );
+    conversation_response(&state, &conversation_id)
+}
+
+/// 为仍有工具调用但缺少工具结果的助手消息补齐取消占位，保证重试时对话对模型保持合法。
+fn close_dangling_tool_calls(messages: &mut Vec<AgentMessage>, at_ms: u64) -> bool {
+    let mut missing: Vec<(String, String)> = Vec::new();
+    for (index, message) in messages.iter().enumerate() {
+        if message.role != "assistant" || message.tool_calls.is_empty() {
+            continue;
+        }
+        for call in &message.tool_calls {
+            let answered = messages[index + 1..].iter().any(|item| {
+                item.role == "tool" && item.tool_call_id.as_deref() == Some(call.id.as_str())
+            });
+            if !answered && !missing.iter().any(|(id, _)| id == &call.id) {
+                missing.push((call.id.clone(), call.name.clone()));
+            }
+        }
+    }
+    for (id, name) in missing {
+        if messages.len() >= MAX_MESSAGES_PER_CONVERSATION {
+            return false;
+        }
+        messages.push(AgentMessage {
+            role: "tool".to_string(),
+            content: error_content("agent.cancelled", "工具调用已取消"),
+            tool_calls: Vec::new(),
+            tool_call_id: Some(id),
+            tool_name: Some(name),
+            at_ms,
+        });
+    }
+    true
+}
+
+async fn run_retry(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可重试 Agent 运行") {
+        return response;
+    }
+    if console::saved_model_gateway_config(&state.data_dir).is_none() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "agent.gateway-unconfigured",
+            "请先配置模型网关（Base URL 与模型名称）后再重试",
+        );
+    }
+    let new_run_id = {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        let Some(run_idx) = store.run_index(&conversation_id, &run_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
+        };
+        let status = store.state.conversations[conv_idx].runs[run_idx]
+            .status
+            .clone();
+        if status != "failed" && status != "cancelled" {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.run-state",
+                "只有失败或已取消的运行可以重试",
+            );
+        }
+        let is_latest = store.state.conversations[conv_idx]
+            .runs
+            .last()
+            .map(|run| run.run_id == run_id)
+            .unwrap_or(false);
+        if !is_latest {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.run-state",
+                "只能重试该对话最近一次运行",
+            );
+        }
+        if store.state.conversations[conv_idx].messages.is_empty() {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "agent.state",
+                "对话没有可重试的消息",
+            );
+        }
+        if !close_dangling_tool_calls(&mut store.state.conversations[conv_idx].messages, now_ms()) {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.conversation-full",
+                "对话消息已达上限，请新建对话",
+            );
+        }
+        store.state.schema = STATE_SCHEMA;
+        store.state.next_seq = store.state.next_seq.saturating_add(1);
+        let new_run_id = format!("run-{:06}", store.state.next_seq);
+        let now = now_ms();
+        {
+            let conv = &mut store.state.conversations[conv_idx];
+            conv.runs.push(AgentRun {
+                run_id: new_run_id.clone(),
+                status: "running".to_string(),
+                started_at_ms: now,
+                finished_at_ms: None,
+                turns: 0,
+                pending: Vec::new(),
+                error: None,
+                error_message: None,
+                usage: RunUsage::default(),
+                retried_from: Some(run_id.clone()),
+            });
+            conv.updated_at_ms = now;
+        }
+        store.save();
+        new_run_id
+    };
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.run.retry",
+        "success",
+        Some("agent_run"),
+        Some(&new_run_id),
+        json!({
+            "conversationId": conversation_id,
+            "runId": new_run_id,
+            "retriedFrom": run_id,
+        }),
+    )
+    .await;
+    if let Err(response) = drive_run(
+        &state,
+        &AgentActor::from_session(&session),
+        Some(&request_ctx.request_id),
+        &conversation_id,
+        &new_run_id,
+    )
+    .await
+    {
+        return response;
+    }
+    conversation_response(&state, &conversation_id)
+}
+
+/* -------------------- Agent 定时任务（定义 + 手动触发 + 调度器执行） -------------------- */
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ScheduledTaskRequest {
+    title: String,
+    prompt: String,
+    interval_hours: u32,
+    #[serde(default = "default_scheduled_enabled")]
+    enabled: bool,
+}
+
+fn default_scheduled_enabled() -> bool {
+    true
+}
+
+fn validate_scheduled_input(
+    title: &str,
+    prompt: &str,
+    interval_hours: u32,
+) -> Result<(String, String), String> {
+    let title = title.trim();
+    if title.is_empty()
+        || title.chars().count() > MAX_SCHEDULED_TITLE_CHARS
+        || title.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "标题需为 1–{MAX_SCHEDULED_TITLE_CHARS} 个字符且不含控制字符"
+        ));
+    }
+    let prompt = prompt.trim();
+    if prompt.is_empty()
+        || prompt.chars().count() > MAX_SCHEDULED_PROMPT_CHARS
+        || prompt
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
+    {
+        return Err(format!(
+            "提示词需为 1–{MAX_SCHEDULED_PROMPT_CHARS} 个字符且不含控制字符"
+        ));
+    }
+    if !(MIN_SCHEDULED_INTERVAL_HOURS..=MAX_SCHEDULED_INTERVAL_HOURS).contains(&interval_hours) {
+        return Err(format!(
+            "间隔需为 {MIN_SCHEDULED_INTERVAL_HOURS}–{MAX_SCHEDULED_INTERVAL_HOURS} 小时"
+        ));
+    }
+    Ok((title.to_string(), prompt.to_string()))
+}
+
+fn scheduled_response(state: &PlatformWebState) -> Response {
+    let store = match lock_store(state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    Json(json!({ "scheduledTasks": scheduled_tasks_view(&store, now_ms()) })).into_response()
+}
+
+async fn scheduled_create(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<ScheduledTaskRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 定时任务")
+    {
+        return response;
+    }
+    let (title, prompt) =
+        match validate_scheduled_input(&request.title, &request.prompt, request.interval_hours) {
+            Ok(value) => value,
+            Err(message) => return json_error(StatusCode::BAD_REQUEST, "agent.scheduled", message),
+        };
+    let task_id = {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        if store.state.scheduled_tasks.len() >= MAX_SCHEDULED_TASKS {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.scheduled-limit",
+                format!("Agent 定时任务最多 {MAX_SCHEDULED_TASKS} 个，请先删除旧任务"),
+            );
+        }
+        store.state.schema = STATE_SCHEMA;
+        store.state.next_seq = store.state.next_seq.saturating_add(1);
+        let task_id = format!("stask-{:06}", store.state.next_seq);
+        let now = now_ms();
+        store.state.scheduled_tasks.push(ScheduledAgentTask {
+            id: task_id.clone(),
+            title,
+            prompt,
+            interval_hours: request.interval_hours,
+            enabled: request.enabled,
+            conversation_id: None,
+            last_run_at_ms: None,
+            last_run_id: None,
+            created_at_ms: now,
+            updated_at_ms: now,
+        });
+        store.save();
+        task_id
+    };
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.scheduled.create",
+        "success",
+        Some("agent_scheduled_task"),
+        Some(&task_id),
+        json!({
+            "taskId": task_id,
+            "intervalHours": request.interval_hours,
+            "enabled": request.enabled,
+        }),
+    )
+    .await;
+    scheduled_response(&state)
+}
+
+async fn scheduled_update(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(task_id): AxumPath<String>,
+    Json(request): Json<ScheduledTaskRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 定时任务")
+    {
+        return response;
+    }
+    let (title, prompt) =
+        match validate_scheduled_input(&request.title, &request.prompt, request.interval_hours) {
+            Ok(value) => value,
+            Err(message) => return json_error(StatusCode::BAD_REQUEST, "agent.scheduled", message),
+        };
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(task) = store
+            .state
+            .scheduled_tasks
+            .iter_mut()
+            .find(|task| task.id == task_id)
+        else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "定时任务不存在");
+        };
+        task.title = title;
+        task.prompt = prompt;
+        task.interval_hours = request.interval_hours;
+        task.enabled = request.enabled;
+        task.updated_at_ms = now_ms();
+        store.save();
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.scheduled.update",
+        "success",
+        Some("agent_scheduled_task"),
+        Some(&task_id),
+        json!({
+            "taskId": task_id,
+            "intervalHours": request.interval_hours,
+            "enabled": request.enabled,
+        }),
+    )
+    .await;
+    scheduled_response(&state)
+}
+
+async fn scheduled_delete(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 定时任务")
+    {
+        return response;
+    }
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(index) = store
+            .state
+            .scheduled_tasks
+            .iter()
+            .position(|task| task.id == task_id)
+        else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "定时任务不存在");
+        };
+        store.state.scheduled_tasks.remove(index);
+        store.save();
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.scheduled.delete",
+        "success",
+        Some("agent_scheduled_task"),
+        Some(&task_id),
+        json!({ "taskId": task_id }),
+    )
+    .await;
+    scheduled_response(&state)
+}
+
+async fn scheduled_run_now(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(task_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可运行 Agent 定时任务")
+    {
+        return response;
+    }
+    let actor = AgentActor::from_session(&session);
+    match trigger_scheduled_task(&state, &actor, Some(&request_ctx.request_id), &task_id).await {
+        Ok((conversation_id, run_id)) => {
+            audit_agent(
+                &state,
+                &session,
+                &request_ctx,
+                "agent.scheduled.run",
+                "success",
+                Some("agent_scheduled_task"),
+                Some(&task_id),
+                json!({
+                    "taskId": task_id,
+                    "conversationId": conversation_id,
+                    "runId": run_id,
+                }),
+            )
+            .await;
+            conversation_response(&state, &conversation_id)
+        }
+        Err(message) => {
+            let (status, code, text) = match message.as_str() {
+                "agent.not-found" => (
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "定时任务不存在".to_string(),
+                ),
+                "agent.run-active" => (
+                    StatusCode::CONFLICT,
+                    "agent.run-active",
+                    "该定时任务的对话有未结束的运行（等待审批或进行中）".to_string(),
+                ),
+                "agent.conversation-full" => (
+                    StatusCode::CONFLICT,
+                    "agent.conversation-full",
+                    "对话消息已达上限，请新建对话".to_string(),
+                ),
+                "agent.too-many-conversations" => (
+                    StatusCode::CONFLICT,
+                    "agent.too-many-conversations",
+                    "对话数量已达上限，请先删除旧对话".to_string(),
+                ),
+                "agent.gateway-unconfigured" => (
+                    StatusCode::CONFLICT,
+                    "agent.gateway-unconfigured",
+                    "请先配置模型网关（Base URL 与模型名称）".to_string(),
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "agent.internal",
+                    "定时任务执行失败".to_string(),
+                ),
+            };
+            json_error(status, code, text)
+        }
+    }
+}
+
+/// 在定时任务的专属对话里追加提示词并创建一次运行，然后驱动模型/工具闭环。
+/// 成功返回 `(conversation_id, run_id)`；错误为稳定错误码字符串。
+async fn trigger_scheduled_task(
+    state: &PlatformWebState,
+    actor: &AgentActor,
+    request_id: Option<&str>,
+    task_id: &str,
+) -> Result<(String, String), String> {
+    if console::saved_model_gateway_config(&state.data_dir).is_none() {
+        return Err("agent.gateway-unconfigured".to_string());
+    }
+    let (conversation_id, run_id) = {
+        let mut store = state
+            .agent
+            .lock()
+            .map_err(|_| "agent.unavailable".to_string())?;
+        let Some(task_idx) = store
+            .state
+            .scheduled_tasks
+            .iter()
+            .position(|task| task.id == task_id)
+        else {
+            return Err("agent.not-found".to_string());
+        };
+        let title = store.state.scheduled_tasks[task_idx].title.clone();
+        let prompt = store.state.scheduled_tasks[task_idx].prompt.clone();
+        let mut conv_idx = store.state.scheduled_tasks[task_idx]
+            .conversation_id
+            .as_deref()
+            .and_then(|id| store.conversation_index(id))
+            .filter(|&index| {
+                store.state.conversations[index].messages.len() < MAX_MESSAGES_PER_CONVERSATION
+            });
+        if let Some(index) = conv_idx {
+            if let Some(last) = store.state.conversations[index].runs.last() {
+                if last.status == "waiting_approval" || last.status == "running" {
+                    return Err("agent.run-active".to_string());
+                }
+            }
+        }
+        if conv_idx.is_none() {
+            if store.state.conversations.len() >= MAX_CONVERSATIONS {
+                let removable = store
+                    .state
+                    .conversations
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, conv)| {
+                        conv.runs
+                            .last()
+                            .map(|run| run.status != "running" && run.status != "waiting_approval")
+                            .unwrap_or(true)
+                    })
+                    .min_by_key(|(_, conv)| conv.updated_at_ms)
+                    .map(|(index, _)| index);
+                match removable {
+                    Some(index) => {
+                        store.state.conversations.remove(index);
+                    }
+                    None => return Err("agent.too-many-conversations".to_string()),
+                }
+            }
+            store.state.schema = STATE_SCHEMA;
+            store.state.next_seq = store.state.next_seq.saturating_add(1);
+            let id = format!("conv-{:06}", store.state.next_seq);
+            let now = now_ms();
+            store.state.conversations.push(AgentConversation {
+                id,
+                title,
+                created_at_ms: now,
+                updated_at_ms: now,
+                messages: Vec::new(),
+                runs: Vec::new(),
+            });
+            conv_idx = Some(store.state.conversations.len() - 1);
+        }
+        let conv_idx = conv_idx.expect("conversation exists");
+        let conversation_id = store.state.conversations[conv_idx].id.clone();
+        let pushed = store.push_message(
+            conv_idx,
+            AgentMessage {
+                role: "user".to_string(),
+                content: prompt,
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                at_ms: now_ms(),
+            },
+        );
+        if !pushed {
+            return Err("agent.conversation-full".to_string());
+        }
+        store.state.next_seq = store.state.next_seq.saturating_add(1);
+        let run_id = format!("run-{:06}", store.state.next_seq);
+        let now = now_ms();
+        {
+            let conv = &mut store.state.conversations[conv_idx];
+            conv.runs.push(AgentRun {
+                run_id: run_id.clone(),
+                status: "running".to_string(),
+                started_at_ms: now,
+                finished_at_ms: None,
+                turns: 0,
+                pending: Vec::new(),
+                error: None,
+                error_message: None,
+                usage: RunUsage::default(),
+                retried_from: None,
+            });
+            conv.updated_at_ms = now;
+            while conv.runs.len() > MAX_RUNS_PER_CONVERSATION {
+                let removable = conv
+                    .runs
+                    .iter()
+                    .position(|run| run.status != "running" && run.status != "waiting_approval");
+                match removable {
+                    Some(index) => {
+                        conv.runs.remove(index);
+                    }
+                    None => break,
+                }
+            }
+        }
+        {
+            let task = &mut store.state.scheduled_tasks[task_idx];
+            task.conversation_id = Some(conversation_id.clone());
+            task.last_run_at_ms = Some(now);
+            task.last_run_id = Some(run_id.clone());
+            task.updated_at_ms = now;
+        }
+        store.save();
+        (conversation_id, run_id)
+    };
+    drive_run(state, actor, request_id, &conversation_id, &run_id)
+        .await
+        .map_err(|_| "agent.internal".to_string())?;
+    Ok((conversation_id, run_id))
+}
+
+/// 在 `hivepost-server-ops task-run` 进程中构造最小平台状态执行 Agent 定时任务：
+/// 连接平台数据库（宿主只读工具需要）、打开内核（插件动作与工具目录）并加载本机状态。
+async fn build_ops_state(
+    ctx: &super::tasks::TaskRunContext<'_>,
+) -> Result<PlatformWebState, PlatformError> {
+    let db_config = DatabaseConfig::parse(ctx.database_url)?;
+    let (db, _report) = PlatformDb::open(db_config).await.map_err(|error| {
+        PlatformError::new(
+            "agent.task-database",
+            format!("打开平台数据库失败：{}", error.code),
+        )
+    })?;
+    let db = Arc::new(db);
+    let mut hsm_key = [0u8; 32];
+    if let Some(raw) = ctx.host_platform_key {
+        if let Ok(bytes) = hex::decode(raw.trim()) {
+            if bytes.len() == 32 {
+                hsm_key.copy_from_slice(&bytes);
+            }
+        }
+    }
+    let metrics = Arc::new(super::metrics::Metrics::new());
+    let auth = Arc::new(super::auth::PlatformAuth::new(
+        db.clone(),
+        hsm_key,
+        metrics.clone(),
+    ));
+    let e2ee = Arc::new(super::workspace_e2ee::WorkspaceE2eeRepository::new(
+        db.clone(),
+        ctx.data_dir.to_path_buf(),
+    ));
+    let host = HostProfile::new(
+        "HivePost 调度宿主",
+        env!("CARGO_PKG_VERSION"),
+        super::admin_plugins::SERVER_CAPABILITIES,
+    );
+    let mut kernel = Kernel::new(
+        ctx.data_dir.to_path_buf(),
+        ctx.plugins_dir.to_path_buf(),
+        host,
+    )
+    .map_err(|error| PlatformError::new("agent.task-kernel", format!("打开内核失败：{error}")))?;
+    kernel = crate::ext::product().configure_kernel(kernel);
+    kernel.align_state().map_err(|error| {
+        PlatformError::new("agent.task-kernel", format!("内核状态对齐失败：{error}"))
+    })?;
+    Ok(PlatformWebState {
+        auth,
+        db: db.clone(),
+        e2ee,
+        kernel: Arc::new(Mutex::new(kernel)),
+        cookie_secure: false,
+        allowed_hosts: Arc::new(BTreeSet::new()),
+        bind_host_loopback: true,
+        recovery_rate_limiter: Arc::new(
+            super::recovery_rate::PgRecoveryRateLimiter::with_defaults(db.clone()),
+        ),
+        web_app: Arc::new(super::web::WebAppAssets::new(None)),
+        data_dir: ctx.data_dir.to_path_buf(),
+        app_runtime: Arc::new(crate::ext::product().first_party_apps()),
+        app_request_timeout: super::apps::runtime::PLATFORM_APP_REQUEST_TIMEOUT,
+        app_publisher_registry: ctx.publisher_registry.map(|path| path.to_path_buf()),
+        metrics,
+        mcp_token: None,
+        host_tools: Arc::new(Mutex::new(super::host_tools::HostToolRegistry::load(
+            ctx.data_dir,
+        ))),
+        agent: load_store(ctx.data_dir),
+    })
+}
+
+/// `tasks.rs` 的 `agent.scheduled` 任务实现：执行所有到期的 Agent 定时任务。
+pub async fn run_scheduled_in_ops(
+    ctx: &super::tasks::TaskRunContext<'_>,
+) -> Result<(String, Option<Value>), PlatformError> {
+    let now = now_ms();
+    let due_ids: Vec<String> = {
+        let store = AgentStore::load(ctx.data_dir);
+        store
+            .state
+            .scheduled_tasks
+            .iter()
+            .filter(|task| scheduled_task_due(task, now))
+            .map(|task| task.id.clone())
+            .collect()
+    };
+    if due_ids.is_empty() {
+        return Ok((
+            "没有到期的 Agent 定时任务".to_string(),
+            Some(json!({ "ran": 0, "tasks": [] })),
+        ));
+    }
+    let state = build_ops_state(ctx).await?;
+    let actor = AgentActor::scheduler();
+    let mut results = Vec::new();
+    let mut completed = 0usize;
+    let mut waiting = 0usize;
+    let mut skipped = 0usize;
+    let mut failed = 0usize;
+    for task_id in due_ids {
+        match trigger_scheduled_task(&state, &actor, None, &task_id).await {
+            Ok((conversation_id, run_id)) => {
+                let status = lock_store(&state)
+                    .ok()
+                    .and_then(|store| {
+                        let conv = store
+                            .state
+                            .conversations
+                            .iter()
+                            .find(|conv| conv.id == conversation_id)?;
+                        let run = conv.runs.iter().find(|run| run.run_id == run_id)?;
+                        Some(run.status.clone())
+                    })
+                    .unwrap_or_else(|| "failed".to_string());
+                match status.as_str() {
+                    "completed" => completed += 1,
+                    "waiting_approval" => waiting += 1,
+                    _ => failed += 1,
+                }
+                audit_run(
+                    &state,
+                    &actor,
+                    None,
+                    "agent.scheduled.run",
+                    if status == "failed" {
+                        "failure"
+                    } else {
+                        "success"
+                    },
+                    Some("agent_scheduled_task"),
+                    Some(&task_id),
+                    json!({
+                        "taskId": task_id,
+                        "conversationId": conversation_id,
+                        "runId": run_id,
+                        "status": status,
+                    }),
+                )
+                .await;
+                results.push(json!({
+                    "taskId": task_id,
+                    "conversationId": conversation_id,
+                    "runId": run_id,
+                    "status": status,
+                }));
+            }
+            Err(message) if message == "agent.run-active" => {
+                skipped += 1;
+                results.push(
+                    json!({ "taskId": task_id, "status": "skipped", "reason": "run-active" }),
+                );
+            }
+            Err(message) => {
+                let (code, text) = if message == "agent.gateway-unconfigured" {
+                    (
+                        "agent.gateway-unconfigured",
+                        "Agent 模型网关未配置，无法执行定时任务",
+                    )
+                } else {
+                    ("agent.scheduled-failed", "Agent 定时任务执行失败")
+                };
+                return Err(PlatformError::new(
+                    code,
+                    format!("{text}（{task_id}：{message}）"),
+                ));
+            }
+        }
+    }
+    let executed = completed + waiting;
+    let summary = format!(
+        "执行 {executed} 个到期 Agent 定时任务（完成 {completed}，等待工具审批 {waiting}，跳过 {skipped}）"
+    );
+    if failed > 0 {
+        return Err(PlatformError::new(
+            "agent.scheduled-run-failed",
+            format!("有 {failed} 个 Agent 定时任务运行失败，详情见事件与运行记录"),
+        ));
+    }
+    Ok((summary, Some(json!({ "ran": executed, "tasks": results }))))
 }
 
 fn still_pending_count(state: &PlatformWebState, conv_id: &str, run_id: &str) -> usize {

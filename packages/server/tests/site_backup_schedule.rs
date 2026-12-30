@@ -495,7 +495,15 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     assert_eq!(status, 200, "{body}");
     let tasks_view = json_body(&body);
     let tasks = tasks_view["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 2, "{tasks:?}");
+    assert_eq!(tasks.len(), 3, "{tasks:?}");
+    let agent_task = tasks
+        .iter()
+        .find(|task| task["id"] == "agent.scheduled")
+        .unwrap();
+    assert_eq!(
+        agent_task["enabled"], false,
+        "未定义启用的 Agent 定时任务时默认关闭"
+    );
     let backup_task = tasks
         .iter()
         .find(|task| task["id"] == "backup.scheduled")
@@ -581,7 +589,7 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
         .as_array()
         .unwrap()
         .iter()
-        .all(|task| task["skippedReason"] == "not_due"));
+        .all(|task| task["skippedReason"] == "not_due" || task["skippedReason"] == "disabled"));
 
     // 显式执行备份任务（忽略到期判断），成功后不发送失败邮件。
     let (ok, stdout, stderr) = run_ops(&[

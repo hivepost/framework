@@ -91,6 +91,11 @@ pub const HOST_EVENT_KINDS: &[(&str, &str, &str)] = &[
         "Agent 运行失败",
         "Agent 运行因模型错误、策略限制或内部错误失败",
     ),
+    (
+        "agent.run.cancelled",
+        "Agent 运行已取消",
+        "Agent 运行被实例管理员取消",
+    ),
 ];
 
 pub fn host_event_kind_known(kind: &str) -> bool {

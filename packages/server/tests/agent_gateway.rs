@@ -301,6 +301,19 @@ fn cookie_from_head(head: &str) -> String {
         .expect("响应应带会话 Cookie")
 }
 
+fn run_ops(args: &[&str]) -> (bool, String, String) {
+    let output = Command::new(env!("CARGO_BIN_EXE_hivepost-server-ops"))
+        .args(args)
+        .env_remove("HIVEPOST_PUBLISHER_REGISTRY")
+        .output()
+        .expect("run hivepost-server-ops");
+    (
+        output.status.success(),
+        String::from_utf8_lossy(&output.stdout).to_string(),
+        String::from_utf8_lossy(&output.stderr).to_string(),
+    )
+}
+
 fn last_run(conversation: &Value) -> &Value {
     conversation["runs"]
         .as_array()
@@ -1129,6 +1142,377 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["mode"], "manual");
 
+    // 8f) 取消等待审批的运行：待确认调用被拒绝、对话补齐取消占位、事件与审计记录；随后可重试。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/conversations",
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let conv6 = json_body(&body)["conversation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    model.push_reply(
+        200,
+        assistant_tool_calls(&[("call_6", "host__audit-query", json!({ "limit": 3 }))]),
+    );
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv6}/messages"),
+        Some(&json!({ "text": "查审计并取消" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let run = last_run(&detail["conversation"]).clone();
+    assert_eq!(run["status"], "waiting_approval");
+    let cancelled_run = run["runId"].as_str().unwrap().to_string();
+    let cancelled_inv = run["pending"][0]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv6}/runs/{cancelled_run}/cancel"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    let run = last_run(conversation);
+    assert_eq!(run["status"], "cancelled");
+    assert_eq!(run["error"], "agent.cancelled");
+    assert!(run["pending"].as_array().unwrap().is_empty());
+    let cancelled_tool = messages_of(conversation)
+        .iter()
+        .find(|message| message["toolCallId"] == "call_6")
+        .expect("取消后应补齐工具取消占位");
+    assert!(cancelled_tool["content"]
+        .as_str()
+        .unwrap()
+        .contains("agent.cancelled"));
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &format!("/api/console/capabilities/invocations/{cancelled_inv}"),
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["invocation"]["status"], "denied");
+    let events_log = fs::read_to_string(site.join("data/ops/events.jsonl")).unwrap_or_default();
+    assert!(
+        events_log.contains("\"agent.run.cancelled\""),
+        "{events_log}"
+    );
+
+    // 已取消的运行可以重试：生成新运行（retriedFrom 指向旧运行）并完成。
+    model.push_reply(200, assistant_text("取消后重试成功。"));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv6}/runs/{cancelled_run}/retry"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    let run = last_run(conversation);
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["retriedFrom"], cancelled_run);
+    assert_eq!(
+        messages_of(conversation).last().unwrap()["content"],
+        "取消后重试成功。"
+    );
+    let completed_run = run["runId"].as_str().unwrap().to_string();
+    // 已完成运行不可取消或重试。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv6}/runs/{completed_run}/cancel"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "agent.run-state");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv6}/runs/{completed_run}/retry"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "agent.run-state");
+
+    // 失败运行可重试（conv3 的模型鉴权失败运行）。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &format!("/api/console/agent/conversations/{conv3}"),
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let failed_run = json_body(&body)["conversation"]["runs"]
+        .as_array()
+        .unwrap()
+        .last()
+        .unwrap()["runId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    model.push_reply(200, assistant_text("鉴权恢复后的回复。"));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv3}/runs/{failed_run}/retry"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    let run = last_run(conversation);
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["retriedFrom"], failed_run);
+    assert_eq!(
+        messages_of(conversation).last().unwrap()["content"],
+        "鉴权恢复后的回复。"
+    );
+
+    // 8g) Agent 定时任务：创建/校验/立即执行（专属对话）/调度器（ops task-run）执行到期任务/更新/删除。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/scheduled",
+        Some(
+            &json!({
+                "title": "",
+                "prompt": "检查站点健康",
+                "intervalHours": 6,
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "agent.scheduled");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/scheduled",
+        Some(
+            &json!({
+                "title": "健康播报",
+                "prompt": "检查站点健康并总结",
+                "intervalHours": 6,
+                "enabled": true,
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let created = json_body(&body);
+    assert_eq!(created["scheduledTasks"].as_array().unwrap().len(), 1);
+    let task_a = created["scheduledTasks"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    assert!(task_a.starts_with("stask-"), "{task_a}");
+    assert_eq!(created["scheduledTasks"][0]["due"], true);
+    assert_eq!(created["scheduledTasks"][0]["prompt"], "检查站点健康并总结");
+
+    // 立即执行：在专属对话中追加提示词并完成一轮运行。
+    model.push_reply(200, assistant_text("健康播报完成。"));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/scheduled/{task_a}/run"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    assert_eq!(conversation["title"], "健康播报");
+    assert_eq!(
+        messages_of(conversation)[0]["content"],
+        "检查站点健康并总结"
+    );
+    assert_eq!(last_run(conversation)["status"], "completed");
+    assert_eq!(
+        messages_of(conversation).last().unwrap()["content"],
+        "健康播报完成。"
+    );
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/agent",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    let task_a_view = view["scheduledTasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == task_a.as_str())
+        .unwrap();
+    assert_eq!(task_a_view["due"], false);
+    assert_eq!(task_a_view["lastStatus"], "completed");
+    assert!(task_a_view["conversationId"].is_string());
+
+    // 第二个定时任务交由外部定时器（ops task-run --task agent.scheduled）执行。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/scheduled",
+        Some(
+            &json!({
+                "title": "备份巡检",
+                "prompt": "汇总备份状态",
+                "intervalHours": 24,
+                "enabled": true,
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let task_b = json_body(&body)["scheduledTasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["title"] == "备份巡检")
+        .unwrap()["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    model.push_reply(200, assistant_text("调度器执行完成。"));
+    let site_str = site.to_str().unwrap().to_string();
+    let (ok, stdout, stderr) = run_ops(&[
+        "task-run",
+        "--task",
+        "agent.scheduled",
+        "--site-dir",
+        &site_str,
+    ]);
+    assert!(ok, "ops task-run agent.scheduled 失败：{stderr}\n{stdout}");
+    let report = json_body(&stdout);
+    let task_report = &report["tasks"][0];
+    assert_eq!(task_report["taskId"], "agent.scheduled");
+    assert_eq!(task_report["ran"], true);
+    assert_eq!(task_report["ok"], true, "{stdout}");
+    let ops_tasks = task_report["detail"]["tasks"].as_array().unwrap();
+    assert_eq!(ops_tasks.len(), 1, "{stdout}");
+    assert_eq!(ops_tasks[0]["taskId"], task_b.as_str());
+    assert_eq!(ops_tasks[0]["status"], "completed", "{stdout}");
+    let scheduled_conv = ops_tasks[0]["conversationId"].as_str().unwrap().to_string();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &format!("/api/console/agent/conversations/{scheduled_conv}"),
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    assert_eq!(conversation["title"], "备份巡检");
+    assert_eq!(messages_of(conversation)[0]["content"], "汇总备份状态");
+    assert_eq!(
+        messages_of(conversation).last().unwrap()["content"],
+        "调度器执行完成。"
+    );
+    // 再次运行调度器：没有到期任务，不会调用模型。
+    let requests_before = model.requests().len();
+    let (ok, stdout, stderr) = run_ops(&[
+        "task-run",
+        "--task",
+        "agent.scheduled",
+        "--site-dir",
+        &site_str,
+    ]);
+    assert!(ok, "ops task-run 二次执行失败：{stderr}\n{stdout}");
+    let report = json_body(&stdout);
+    assert_eq!(report["ok"], true);
+    assert_eq!(report["tasks"][0]["detail"]["ran"], 0, "{stdout}");
+    assert_eq!(model.requests().len(), requests_before);
+
+    // 控制台任务页包含 agent.scheduled；停用后宿主任务不再启用；更新/删除定时任务。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/tasks",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let tasks_view = json_body(&body);
+    let agent_task_view = tasks_view["tasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == "agent.scheduled")
+        .unwrap_or_else(|| panic!("控制台任务视图缺少 agent.scheduled：{body}"));
+    assert_eq!(agent_task_view["enabled"], true);
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/scheduled/{task_b}"),
+        Some(
+            &json!({
+                "title": "备份巡检",
+                "prompt": "汇总备份状态",
+                "intervalHours": 12,
+                "enabled": false,
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let updated = json_body(&body);
+    let task_b_view = updated["scheduledTasks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == task_b.as_str())
+        .unwrap();
+    assert_eq!(task_b_view["enabled"], false);
+    assert_eq!(task_b_view["intervalHours"], 12);
+    let (status, _, body) = http(
+        port,
+        "DELETE",
+        &format!("/api/console/agent/scheduled/{task_a}"),
+        None,
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["scheduledTasks"].as_array().unwrap().len(),
+        1
+    );
+    let (status, _, body) = http(
+        port,
+        "DELETE",
+        &format!("/api/console/agent/scheduled/{task_a}"),
+        None,
+        &admin_headers,
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["code"], "agent.not-found");
+
     // 9) 平台审计：记录 Agent 元信息动作，不包含消息正文、模型输出与 API Key。
     let (status, _, body) = http(
         port,
@@ -1156,6 +1540,12 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         "agent.run.failed",
         "agent.policy.update",
         "agent.tool.auto_approved",
+        "agent.run.cancelled",
+        "agent.run.retry",
+        "agent.scheduled.create",
+        "agent.scheduled.update",
+        "agent.scheduled.delete",
+        "agent.scheduled.run",
     ] {
         assert!(
             actions.iter().any(|action| action == expected),
@@ -1168,6 +1558,14 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
     assert!(
         !body.contains("备份状态正常"),
         "审计不得包含自动批准运行的回复正文"
+    );
+    assert!(
+        !body.contains("检查站点健康并总结"),
+        "审计不得包含定时任务提示词正文"
+    );
+    assert!(
+        !body.contains("健康播报完成"),
+        "审计不得包含定时任务运行回复正文"
     );
 
     // 10) 删除对话（已结束可删），删除后读取 404。

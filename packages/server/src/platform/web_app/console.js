@@ -99,6 +99,7 @@
     agentBusy: false,
     agentTestResult: null,
     agentPolicyChoice: 'manual',
+    agentSchedForm: null,
     agentDetails: {},
     palette: { open: false, query: '', index: 0 }
   };
@@ -282,6 +283,7 @@
     state.agent = data;
     state.agentPolicyChoice = (data.toolPolicy && data.toolPolicy.mode) || 'manual';
     if (!state.agentGatewayForm) state.agentGatewayForm = agentGatewayFormFrom(data.gateway);
+    if (!state.agentSchedForm) state.agentSchedForm = { title: '', prompt: '', intervalHours: '24', enabled: true };
     var list = (data && data.conversations) || [];
     if (!state.agentConvId && list.length) state.agentConvId = list[0].id;
     var exists = list.some(function (item) { return item.id === state.agentConvId; });
@@ -349,6 +351,7 @@
       else if (route === 'agent') {
         state.agentError = '';
         state.agentGatewayForm = null;
+        state.agentSchedForm = null;
         state.agentTestResult = null;
         await loadAgent();
         if (state.agentConvId) {
@@ -1617,6 +1620,7 @@
       waiting_approval: ['等待工具审批', 'warn'],
       completed: ['已完成', 'ok'],
       failed: ['失败', 'err'],
+      cancelled: ['已取消', 'muted'],
       idle: ['空闲', 'muted']
     };
     return map[status] || [status || '—', 'muted'];
@@ -1791,6 +1795,110 @@
     }
   }
 
+  async function cancelAgentRun(runId) {
+    if (state.agentBusy || !state.agentConv) return;
+    state.agentBusy = true;
+    render();
+    try {
+      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(state.agentConv.id) + '/runs/' + encodeURIComponent(runId) + '/cancel', {});
+      state.agentConv = res.conversation;
+      toast('运行已取消', 'success');
+      await loadAgent();
+      await loadAgentConversation(state.agentConv.id);
+    } catch (err) {
+      toast((err && err.message) || '取消运行失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function retryAgentRun(runId) {
+    if (state.agentBusy || !state.agentConv) return;
+    state.agentBusy = true;
+    render();
+    var convId = state.agentConv.id;
+    try {
+      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(convId) + '/runs/' + encodeURIComponent(runId) + '/retry', {});
+      state.agentConv = res.conversation;
+      toast('已重新运行', 'success');
+      await loadAgent();
+      await loadAgentConversation(convId);
+    } catch (err) {
+      toast((err && err.message) || '重试失败', 'error');
+      try { await loadAgentConversation(convId); } catch (_) {}
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function createAgentScheduled() {
+    if (state.agentBusy) return;
+    var form = state.agentSchedForm || {};
+    var interval = parseInt(String(form.intervalHours || '').trim(), 10);
+    try {
+      await api('POST', '/api/console/agent/scheduled', {
+        title: String(form.title || '').trim(),
+        prompt: String(form.prompt || '').trim(),
+        intervalHours: isNaN(interval) ? 0 : interval,
+        enabled: form.enabled !== false
+      });
+      state.agentSchedForm = { title: '', prompt: '', intervalHours: '24', enabled: true };
+      await loadAgent();
+      toast('定时任务已创建', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '创建定时任务失败', 'error');
+    }
+  }
+
+  async function toggleAgentScheduled(task) {
+    if (state.agentBusy) return;
+    try {
+      await api('POST', '/api/console/agent/scheduled/' + encodeURIComponent(task.id), {
+        title: task.title,
+        prompt: task.prompt,
+        intervalHours: task.intervalHours,
+        enabled: !task.enabled
+      });
+      await loadAgent();
+      toast(task.enabled ? '定时任务已停用' : '定时任务已启用', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '更新定时任务失败', 'error');
+    }
+  }
+
+  async function deleteAgentScheduled(id) {
+    if (state.agentBusy) return;
+    if (!window.confirm('删除这个 Agent 定时任务？（专属对话与历史保留）')) return;
+    try {
+      await api('DELETE', '/api/console/agent/scheduled/' + encodeURIComponent(id));
+      await loadAgent();
+      toast('定时任务已删除', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '删除定时任务失败', 'error');
+    }
+  }
+
+  async function runAgentScheduled(id) {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    try {
+      var res = await api('POST', '/api/console/agent/scheduled/' + encodeURIComponent(id) + '/run', {});
+      state.agentConv = res.conversation;
+      state.agentConvId = res.conversation.id;
+      await loadAgent();
+      await loadAgentConversation(state.agentConvId);
+      toast('定时任务已执行', 'success');
+    } catch (err) {
+      toast((err && err.message) || '执行定时任务失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
   async function saveAgentPolicy(mode) {
     if (state.agentBusy) return;
     try {
@@ -1859,6 +1967,125 @@
         })
       )
     );
+  }
+
+  function renderAgentScheduledCard() {
+    var data = state.agent || {};
+    var tasks = data.scheduledTasks || [];
+    var limits = data.limits || {};
+    var form = state.agentSchedForm || { title: '', prompt: '', intervalHours: '24', enabled: true };
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '定时任务' }),
+          h('p', { class: 'card-desc', text: '定时任务定义保存在本机 Agent 状态；外部定时器运行 hivepost-server-ops task-run --due-only（或 --task agent.scheduled）时按各自间隔在专属对话中执行；工具调用受上方工具审批策略约束（等待审批的运行会让该任务在下次检查时跳过）。提示词只保存在本机并发送给模型，不写审计。' })
+        ),
+        h('span', { class: 'badge muted', text: tasks.length + ' / ' + (limits.maxScheduledTasks || 8) })
+      )
+    );
+    if (tasks.length) {
+      var list = h('div', { class: 'item-list' });
+      tasks.forEach(function (task) {
+        var st = agentRunStatusInfo(task.lastStatus || 'idle');
+        list.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: task.title }),
+              h('span', { class: 'badge ' + (task.enabled ? 'ok' : 'muted'), text: task.enabled ? '已启用' : '已停用' }),
+              h('span', { class: 'item-meta', text: '每 ' + task.intervalHours + ' 小时 · ' + (task.due ? '已到期' : '未到期') }),
+              task.lastRunAtMs ? h('span', { class: 'badge ' + st[1], text: '最近：' + st[0] }) : null
+            ),
+            h('p', { class: 'item-desc', text: task.prompt }),
+            h('p', { class: 'item-meta', text: task.id + (task.conversationId ? ' · 对话 ' + task.conversationId : '') + (task.lastRunAtMs ? ' · 上次运行 ' + formatTimestamp(task.lastRunAtMs) : ' · 尚未运行') })
+          ),
+          h('div', { class: 'item-actions' },
+            h('button', { class: 'btn btn-sm', type: 'button', text: state.agentBusy ? '处理中…' : '立即执行', disabled: state.agentBusy, onclick: function () { runAgentScheduled(task.id); } }),
+            h('button', { class: 'btn btn-sm ghost', type: 'button', text: task.enabled ? '停用' : '启用', disabled: state.agentBusy, onclick: function () { toggleAgentScheduled(task); } }),
+            h('button', { class: 'btn btn-sm ghost danger', type: 'button', text: '删除', disabled: state.agentBusy, onclick: function () { deleteAgentScheduled(task.id); } })
+          )
+        ));
+      });
+      card.appendChild(list);
+    } else {
+      card.appendChild(h('div', { class: 'empty', text: '暂无定时任务。' }));
+    }
+    var titleInput = h('input', { class: 'input', id: 'agent-sched-title', type: 'text', maxlength: '60', placeholder: '例如：每日站点健康播报', autocomplete: 'off' });
+    titleInput.value = form.title || '';
+    titleInput.addEventListener('input', function () { if (state.agentSchedForm) state.agentSchedForm.title = titleInput.value; });
+    var intervalInput = h('input', { class: 'input', id: 'agent-sched-interval', type: 'number', min: String(limits.minScheduledIntervalHours || 1), max: String(limits.maxScheduledIntervalHours || 168) });
+    intervalInput.value = form.intervalHours || '24';
+    intervalInput.addEventListener('input', function () { if (state.agentSchedForm) state.agentSchedForm.intervalHours = intervalInput.value; });
+    var enabledBox = h('input', { type: 'checkbox', id: 'agent-sched-enabled' });
+    enabledBox.checked = form.enabled !== false;
+    enabledBox.addEventListener('change', function () { if (state.agentSchedForm) state.agentSchedForm.enabled = enabledBox.checked; });
+    var promptArea = h('textarea', { class: 'input textarea agent-textarea', id: 'agent-sched-prompt', rows: '3', maxlength: '2000', placeholder: '例如：检查站点健康并总结存在的问题与建议' });
+    promptArea.value = form.prompt || '';
+    promptArea.addEventListener('input', function () { if (state.agentSchedForm) state.agentSchedForm.prompt = promptArea.value; });
+    card.appendChild(h('div', { class: 'agent-sched-form' },
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'agent-sched-title', text: '标题' }),
+          titleInput,
+          h('span', { class: 'help', text: '作为专属对话标题，便于在对话列表识别。' })
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'agent-sched-interval', text: '间隔（小时）' }),
+          intervalInput,
+          h('span', { class: 'help', text: '1–168 小时，按上次运行时间判断到期。' })
+        )
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-sched-prompt', text: '提示词' }),
+        promptArea
+      ),
+      h('label', { class: 'agent-check', for: 'agent-sched-enabled' }, enabledBox, h('span', { text: '启用（外部定时器按到期执行）' })),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn primary btn-sm', type: 'button', text: '新增定时任务', disabled: state.agentBusy, onclick: createAgentScheduled })
+      )
+    ));
+    return card;
+  }
+
+  function renderAgentRunHistory(conv, lastRun) {
+    var runs = (conv.runs || []).slice().reverse();
+    if (!runs.length) return null;
+    var box = h('div', { class: 'agent-run-history' },
+      h('div', { class: 'item-title-row' },
+        h('strong', { text: '运行历史' }),
+        h('span', { class: 'item-meta', text: '最近 ' + runs.length + ' 次' })
+      )
+    );
+    var list = h('div', { class: 'item-list' });
+    runs.forEach(function (run) {
+      var info = agentRunStatusInfo(run.status);
+      var isLatest = Boolean(lastRun && run.runId === lastRun.runId);
+      var actions = [];
+      if (isLatest && !state.agentBusy && (run.status === 'waiting_approval' || run.status === 'running')) {
+        actions.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '取消运行', onclick: function () { cancelAgentRun(run.runId); } }));
+      }
+      if (isLatest && !state.agentBusy && (run.status === 'failed' || run.status === 'cancelled')) {
+        actions.push(h('button', { class: 'btn btn-sm', type: 'button', text: '重试', onclick: function () { retryAgentRun(run.runId); } }));
+      }
+      var meta = [];
+      if (run.turns) meta.push(run.turns + ' 次模型调用');
+      if (run.usage && run.usage.totalTokens) meta.push('Token ' + run.usage.totalTokens);
+      if (run.retriedFrom) meta.push('重试自 ' + run.retriedFrom);
+      if (run.error) meta.push(run.error + (run.errorMessage ? '：' + run.errorMessage : ''));
+      list.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('span', { class: 'mono', text: run.runId }),
+            h('span', { class: 'badge ' + info[1], text: info[0] }),
+            h('span', { class: 'item-meta', text: formatTimestamp(run.startedAtMs) })
+          ),
+          meta.length ? h('p', { class: 'item-desc', text: meta.join(' · ') }) : null
+        ),
+        actions.length ? h('div', { class: 'item-actions' }, actions) : null
+      ));
+    });
+    box.appendChild(list);
+    return box;
   }
 
   function renderAgentGatewayCard() {
@@ -2021,6 +2248,7 @@
     }
     wrap.appendChild(renderAgentGatewayCard());
     wrap.appendChild(renderAgentPolicyCard());
+    wrap.appendChild(renderAgentScheduledCard());
 
     var conversations = data.conversations || [];
     var tools = data.tools || [];
@@ -2089,6 +2317,8 @@
       main.appendChild(renderAgentMessages(conv));
       var runState = renderAgentRunState(conv);
       if (runState) main.appendChild(runState);
+      var runHistory = renderAgentRunHistory(conv, lastRun);
+      if (runHistory) main.appendChild(runHistory);
       if (lastRun && lastRun.status === 'running') {
         main.appendChild(h('div', { class: 'notice', text: '模型响应中…' }));
       }

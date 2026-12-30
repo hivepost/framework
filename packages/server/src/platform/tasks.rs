@@ -20,6 +20,7 @@ const TASK_RUNS_REL: &str = "ops/task-runs.json";
 const TASK_RUNS_SCHEMA: u32 = 1;
 pub const TASK_BACKUP_SCHEDULED: &str = "backup.scheduled";
 pub const TASK_NOTIFICATIONS_COMPACT: &str = "notifications.compact";
+pub const TASK_AGENT_SCHEDULED: &str = "agent.scheduled";
 const COMPACT_INTERVAL_HOURS: u32 = 24;
 
 struct TaskDescriptor {
@@ -40,6 +41,12 @@ const TASKS: &[TaskDescriptor] = &[
         id: TASK_NOTIFICATIONS_COMPACT,
         title: "通知日志整理",
         description: "把系统通知日志整理为最近 200 条，避免长期运行后无限增长。",
+        needs_password: false,
+    },
+    TaskDescriptor {
+        id: TASK_AGENT_SCHEDULED,
+        title: "Agent 定时任务",
+        description: "执行到期的 Agent 定时任务定义：在各自专属对话中运行模型与工具调用闭环（受工具审批策略约束），运行与事件统一记录。",
         needs_password: false,
     },
 ];
@@ -150,6 +157,13 @@ fn task_schedule(data_dir: &Path, task_id: &str) -> TaskScheduleInfo {
         TASK_NOTIFICATIONS_COMPACT => TaskScheduleInfo {
             enabled: true,
             interval_hours: Some(COMPACT_INTERVAL_HOURS),
+            retention: None,
+            last_attempt_from_status: None,
+        },
+        TASK_AGENT_SCHEDULED => TaskScheduleInfo {
+            enabled: super::agent::has_enabled_scheduled_tasks(data_dir),
+            // 宿主每小时检查一次，每个 Agent 定时任务自己的间隔在 runner 内按 lastRunAtMs 判断。
+            interval_hours: Some(1),
             retention: None,
             last_attempt_from_status: None,
         },
@@ -276,7 +290,7 @@ pub async fn run_task(ctx: &TaskRunContext<'_>, task_id: &str) -> TaskRunReport 
         return TaskRunReport::failed_before_run(
             task_id,
             "task.not-found",
-            "未知任务 id（可用任务：backup.scheduled、notifications.compact）",
+            "未知任务 id（可用任务：backup.scheduled、notifications.compact、agent.scheduled）",
         );
     };
     let schedule = task_schedule(ctx.data_dir, task_id);
@@ -319,6 +333,7 @@ pub async fn run_task(ctx: &TaskRunContext<'_>, task_id: &str) -> TaskRunReport 
                 )
             })
             .map_err(|message| PlatformError::new("task.notifications-compact", message)),
+        TASK_AGENT_SCHEDULED => super::agent::run_scheduled_in_ops(ctx).await,
         _ => Err(PlatformError::new("task.not-found", "未知任务")),
     };
 
@@ -394,7 +409,7 @@ pub async fn run_tasks(
         if !TASKS.iter().any(|task| task.id == task_id) {
             return Err(PlatformError::new(
                 "task.not-found",
-                format!("未知任务：{task_id}（可用：backup.scheduled、notifications.compact）"),
+                format!("未知任务：{task_id}（可用：backup.scheduled、notifications.compact、agent.scheduled）"),
             ));
         }
         if due_only {
@@ -512,7 +527,8 @@ pub fn tasks_view(data_dir: &Path, now_ms: u64) -> Value {
             "notes": [
                 "外部系统定时器（systemd timer / cron / Windows 任务计划）每小时或按需调用一次 task-run --due-only 即可，到期判断由宿主完成。",
                 "口令文件只保存在服务器本机（建议权限 600），不要写入控制台、脚本或版本库。",
-                "修改控制台「设置 → 备份」的间隔或保留份数后无需改写定时器命令。"
+                "修改控制台「设置 → 备份」的间隔或保留份数后无需改写定时器命令。",
+                "Agent 定时任务（agent.scheduled）由同一 task-run 每小时检查：有启用的定时任务时按各自间隔判断到期并在专属对话中运行；模型需已配置，工具调用受 Agent 工具审批策略约束（等待审批的运行会让该任务在下次检查时跳过直到处理完成）。"
             ]
         },
         "recentEvents": events::recent_events(data_dir, 10),
@@ -692,7 +708,7 @@ mod tests {
         let data = tmp.path();
         let view = tasks_view(data, 1000);
         let tasks = view["tasks"].as_array().unwrap();
-        assert_eq!(tasks.len(), 2);
+        assert_eq!(tasks.len(), 3);
         for task in tasks {
             assert!(task["id"].is_string());
             assert!(task["title"].is_string());
@@ -716,6 +732,14 @@ mod tests {
         assert_eq!(compact["enabled"], true);
         assert_eq!(compact["due"], true);
         assert_eq!(compact["needsPassword"], false);
+        let agent_task = tasks
+            .iter()
+            .find(|task| task["id"] == TASK_AGENT_SCHEDULED)
+            .unwrap();
+        assert_eq!(agent_task["enabled"], false);
+        assert_eq!(agent_task["due"], false);
+        assert_eq!(agent_task["needsPassword"], false);
+        assert_eq!(agent_task["intervalHours"], 1);
         assert!(view["deploy"]["dueCommand"]
             .as_str()
             .unwrap()

@@ -317,7 +317,7 @@ async fn plugin_event_subscriptions_dispatch_and_console_catalog_end_to_end() {
     assert_eq!(status, 200, "{body}");
     let initial = json_body(&body);
     let host_events = initial["hostEvents"].as_array().unwrap();
-    assert_eq!(host_events.len(), 11, "{body}");
+    assert_eq!(host_events.len(), 12, "{body}");
     assert!(host_events
         .iter()
         .any(|item| item["kind"] == "task.succeeded" && item["title"] == "任务执行成功"));
@@ -328,6 +328,7 @@ async fn plugin_event_subscriptions_dispatch_and_console_catalog_end_to_end() {
         "agent.run.waiting_approval",
         "agent.run.completed",
         "agent.run.failed",
+        "agent.run.cancelled",
     ] {
         assert!(
             host_events.iter().any(|item| item["kind"] == kind),
