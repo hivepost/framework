@@ -191,3 +191,8 @@ required-features = ["platform"]
 name = "upgrade_restart"
 path = "tests/upgrade_restart.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "extension_updates"
+path = "tests/extension_updates.rs"
+required-features = ["platform"]

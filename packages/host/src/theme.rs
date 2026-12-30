@@ -147,6 +147,19 @@ fn parse_theme(raw: &str, label: &str) -> Result<ThemeManifest, KernelError> {
     Ok(theme)
 }
 
+/// 校验单个主题包目录（扩展更新管道用）：读取并校验 `<dir>/theme.json`（schema/id/form/layout），
+/// 不检查目录名与 id 是否一致，不做装配与落盘。
+pub fn validate_theme_package_dir(dir: &Path) -> Result<ThemeManifest, KernelError> {
+    let file = dir.join("theme.json");
+    let raw = fs::read_to_string(&file).map_err(|e| {
+        KernelError::coded(
+            "theme.io",
+            format!("读取主题失败（{}）：{e}", file.display()),
+        )
+    })?;
+    parse_theme(&raw, "扩展更新包")
+}
+
 /// 内置主题清单（产品注册了官方内置主题时以它替换通用默认主题）。
 pub fn builtin_themes() -> Result<Vec<ThemeManifest>, KernelError> {
     let mut out = Vec::new();

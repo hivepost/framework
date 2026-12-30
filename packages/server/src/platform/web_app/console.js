@@ -89,6 +89,8 @@
     rollbackBusy: false,
     rollbackNote: '',
     upgradesBusy: false,
+    extensionsBusy: false,
+    extensionsManifestText: '',
     updatesLastManifestRaw: null,
     events: null,
     eventsError: '',
@@ -1569,6 +1571,269 @@
     }
   }
 
+  function kindLabel(kind) {
+    return { plugin: '插件', theme: '主题', app: '应用' }[kind] || kind || '扩展';
+  }
+
+  function extensionStatusInfo(status) {
+    if (status === 'available') return ['可更新', 'ok'];
+    if (status === 'up-to-date') return ['已是最新', 'ok'];
+    if (status === 'downgrade') return ['拒绝降级', 'warn'];
+    if (status === 'requires-host') return ['宿主版本不满足', 'warn'];
+    if (status === 'source-too-old') return ['来源版本过低', 'warn'];
+    if (status === 'not-installed') return ['未安装', 'muted'];
+    return [status || '不兼容', 'muted'];
+  }
+
+  async function checkExtensions() {
+    if (state.extensionsBusy) return;
+    var raw = (state.extensionsManifestText || '').trim();
+    var body = {};
+    if (raw) {
+      try {
+        body.manifest = JSON.parse(raw);
+      } catch (_) {
+        state.updatesResultError = '离线扩展更新清单不是合法 JSON。';
+        render();
+        return;
+      }
+    }
+    state.extensionsBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      await api('POST', '/api/console/updates/extensions/check', body);
+      state.extensionsManifestText = '';
+      await loadUpdates();
+      toast('扩展更新检查完成');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.extensionsBusy = false;
+    render();
+  }
+
+  async function stageExtension(kind, id, version) {
+    if (state.extensionsBusy) return;
+    state.extensionsBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      await api('POST', '/api/console/updates/extensions/stage', { kind: kind, id: id, version: version });
+      await loadUpdates();
+      toast('扩展更新包已暂存并校验通过');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.extensionsBusy = false;
+    render();
+  }
+
+  async function uploadExtension(kind, id, version, file, input) {
+    if (!file) return;
+    if (state.extensionsBusy) { if (input) input.value = ''; return; }
+    state.extensionsBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      var query = '?kind=' + encodeURIComponent(kind) + '&id=' + encodeURIComponent(id) + '&version=' + encodeURIComponent(version);
+      var res = await fetch('/api/console/updates/extensions/upload' + query, {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/zip', 'X-Hivepost-CSRF': state.csrf },
+        body: file
+      });
+      var data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (res.status === 401) { location.replace('/login?next=' + encodeURIComponent('/console')); throw new Error('未登录'); }
+      if (!res.ok) {
+        var err = new Error((data && (data.error || data.message)) || ('上传失败（' + res.status + '）'));
+        if (data && data.code) err.code = data.code;
+        throw err;
+      }
+      await loadUpdates();
+      toast('离线扩展包已暂存并校验通过');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    if (input) input.value = '';
+    state.extensionsBusy = false;
+    render();
+  }
+
+  async function applyExtensionItem(kind, id, version, confirmPermissions, confirmDestructive) {
+    if (state.extensionsBusy) return;
+    state.extensionsBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      var res;
+      try {
+        res = await api('POST', '/api/console/updates/extensions/apply', {
+          items: [{ kind: kind, id: id, version: version, confirmPermissions: !!confirmPermissions, confirmDestructive: !!confirmDestructive }]
+        });
+      } catch (err) {
+        if (err && err.code === 'extension.permissions-unconfirmed' && !confirmPermissions) {
+          if (!window.confirm(err.message + ' 确认新增权限/信任变更并继续应用？')) {
+            state.extensionsBusy = false;
+            render();
+            return;
+          }
+          res = await api('POST', '/api/console/updates/extensions/apply', {
+            items: [{ kind: kind, id: id, version: version, confirmPermissions: true, confirmDestructive: !!confirmDestructive }]
+          });
+        } else if (err && err.code === 'extension.destructive-confirm' && !confirmDestructive) {
+          if (!window.confirm(err.message + ' 确认继续应用破坏性迁移？（如仍提示需要升级前备份，请改用运维 CLI app-upgrade）')) {
+            state.extensionsBusy = false;
+            render();
+            return;
+          }
+          res = await api('POST', '/api/console/updates/extensions/apply', {
+            items: [{ kind: kind, id: id, version: version, confirmPermissions: !!confirmPermissions, confirmDestructive: true }]
+          });
+        } else {
+          throw err;
+        }
+      }
+      var note = '扩展更新已应用（' + kindLabel(kind) + ' ' + id + ' v' + version + '）';
+      if (res && res.needsEnable) note += '；插件已停用，请重新启用并授予新增权限';
+      toast(note);
+      await loadUpdates();
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.extensionsBusy = false;
+    render();
+  }
+
+  async function applyAllStagedExtensions(staged) {
+    if (state.extensionsBusy || !staged || !staged.length) return;
+    if (!window.confirm('将批量应用 ' + staged.length + ' 个已暂存扩展更新（逐项执行并返回结果；确认即视为同意其中的新增权限/信任变更）；继续？')) return;
+    state.extensionsBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      var items = staged.map(function (entry) {
+        return { kind: entry.kind, id: entry.id, version: entry.version, confirmPermissions: true };
+      });
+      var res = await api('POST', '/api/console/updates/extensions/apply', { items: items });
+      toast('批量扩展更新完成：成功 ' + (res.applied || 0) + ' 个，失败 ' + (res.failed || 0) + ' 个');
+      await loadUpdates();
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.extensionsBusy = false;
+    render();
+  }
+
+  function extensionUpdatesCard(data) {
+    var ext = data.extensionUpdates || {};
+    var last = ext.lastCheck || null;
+    var staged = ext.staged || [];
+    var items = last ? (last.items || []) : [];
+    var stagedMap = {};
+    staged.forEach(function (entry) { stagedMap[entry.kind + '/' + entry.id] = entry; });
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '扩展更新' }),
+        h('span', { class: 'badge ' + (last && last.availableCount > 0 ? 'ok' : 'muted'), text: last ? ((last.availableCount || 0) + ' 个可更新') : '未检查' })
+      ),
+      h('p', { class: 'card-desc', text: '插件 / 主题 / 应用复用同一签名扩展更新清单：验签 → 兼容门控 → 暂存校验 → 应用并重载；插件新增权限或信任变更需二次确认。' })
+    );
+    card.appendChild(h('dl', { class: 'rows' },
+      kvRow('扩展更新源', ext.feed && ext.feed.configured ? '已配置' : '未配置', (ext.feed && ext.feed.env) || ''),
+      kvRow('最近检查', last ? formatTimestamp(last.checkedAtMs) : '尚未检查', last ? ((last.source === 'offline' ? '离线清单' : '官方源') + ' · ' + last.channel) : ''),
+      kvRow('已暂存', String(staged.length) + ' 个', '')
+    ));
+    if (ext.lastError) {
+      card.appendChild(h('div', { class: 'notice error', text: ext.lastError.message || String(ext.lastError.code || '扩展更新检查失败') }));
+    }
+    if (last && items.length) {
+      var list = h('div', { class: 'item-list' });
+      items.forEach(function (item) {
+        var st = extensionStatusInfo(item.status);
+        var stg = stagedMap[item.kind + '/' + item.id];
+        if (stg && stg.version !== item.version) stg = null;
+        var body = h('div', { class: 'item-body' },
+          h('div', { class: 'item-title', text: kindLabel(item.kind) + ' ' + item.id + '  v' + (item.installedVersion || '—') + ' → v' + item.version }),
+          h('div', { class: 'item-meta', text: [
+            item.requiresHost ? '宿主 ' + item.requiresHost : '',
+            item.minFromVersion ? '最低来源 v' + item.minFromVersion : '',
+            item.releaseNotes || ''
+          ].filter(Boolean).join(' · ') })
+        );
+        var actions = h('div', { class: 'item-actions' });
+        if (item.status === 'available') {
+          if (stg) {
+            actions.appendChild(h('span', { class: 'badge accent', text: '已暂存（' + (stg.source === 'offline' ? '离线包' : '官方源') + '）' }));
+            var applyBtn = h('button', {
+              class: 'btn btn-sm', type: 'button', text: state.extensionsBusy ? '正在处理…' : '应用更新',
+              onclick: function () { applyExtensionItem(item.kind, item.id, item.version); }
+            });
+            applyBtn.disabled = !!state.extensionsBusy;
+            actions.appendChild(applyBtn);
+          } else {
+            if (item.package && item.package.url) {
+              var stageBtn = h('button', {
+                class: 'btn btn-sm', type: 'button', text: state.extensionsBusy ? '正在处理…' : '下载并暂存',
+                onclick: function () { stageExtension(item.kind, item.id, item.version); }
+              });
+              stageBtn.disabled = !!state.extensionsBusy;
+              actions.appendChild(stageBtn);
+            }
+            var uploadInput = h('input', {
+              class: 'input', type: 'file', accept: '.zip,application/zip',
+              onchange: function (ev) { uploadExtension(item.kind, item.id, item.version, ev.target.files && ev.target.files[0], ev.target); }
+            });
+            uploadInput.disabled = !!state.extensionsBusy;
+            actions.appendChild(uploadInput);
+          }
+        }
+        list.appendChild(h('div', { class: 'item' },
+          h('span', { class: 'badge ' + st[1], text: st[0] }),
+          body,
+          actions
+        ));
+      });
+      card.appendChild(list);
+    }
+    if (staged.length > 1) {
+      var batchBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: state.extensionsBusy ? '正在处理…' : '批量应用已暂存（' + staged.length + '）',
+        onclick: function () { applyAllStagedExtensions(staged); }
+      });
+      batchBtn.disabled = !!state.extensionsBusy;
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '批量应用逐项执行并返回逐项结果，确认即同意新增权限/信任变更' }),
+        h('span', { class: 'spacer' }),
+        batchBtn
+      ));
+    }
+    var extArea = h('textarea', {
+      class: 'input textarea mono', id: 'extensions-manifest', rows: '3',
+      placeholder: '粘贴离线扩展更新清单 JSON（含 signature 字段）',
+      spellcheck: 'false',
+      oninput: function (ev) { state.extensionsManifestText = ev.target.value; }
+    });
+    extArea.value = state.extensionsManifestText || '';
+    var extBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: state.extensionsBusy ? '正在检查…' : '检查扩展更新',
+      onclick: checkExtensions
+    });
+    extBtn.disabled = !!state.extensionsBusy;
+    card.appendChild(extArea);
+    card.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '离线清单同样强制验签；未提供清单时从 HIVEPOST_EXTENSION_FEED_URL 拉取' }),
+      h('span', { class: 'spacer' }),
+      extBtn
+    ));
+    return card;
+  }
+
   function deploymentCard(data) {
     var dep = data.deployment || {};
     var formText = { site: '站点目录', systemd: 'systemd 服务', container: '容器镜像' }[dep.form] || dep.form || '—';
@@ -1846,6 +2111,7 @@
     wrap.appendChild(deploymentCard(data));
     var upgradeSection = upgradeCard(data);
     if (upgradeSection) wrap.appendChild(upgradeSection);
+    wrap.appendChild(extensionUpdatesCard(data));
 
     var offlineArea = h('textarea', {
       class: 'input textarea mono', id: 'updates-manifest', rows: '5',

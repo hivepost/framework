@@ -273,6 +273,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::agent::routes())
         .merge(super::agent_bridge::console_routes())
         .merge(super::updates::console_routes())
+        .merge(super::extension_updates::console_routes())
         .merge(super::rollback_points::console_routes())
         .merge(super::apps::http::routes())
         .merge(super::apps::lifecycle_http::routes())
@@ -640,7 +641,9 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
     if *request.method() == Method::POST
         && matches!(
             request.uri().path(),
-            "/api/console/backups/upload" | "/api/console/updates/upgrade/stage/upload"
+            "/api/console/backups/upload"
+                | "/api/console/updates/upgrade/stage/upload"
+                | "/api/console/updates/extensions/upload"
         )
         && content_type.is_some_and(|value| {
             value

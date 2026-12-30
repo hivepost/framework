@@ -12,6 +12,7 @@
 
 pub mod api;
 pub mod app_manifest;
+pub mod extension_update_manifest;
 pub mod public_page;
 pub mod site;
 pub mod site_upgrade;

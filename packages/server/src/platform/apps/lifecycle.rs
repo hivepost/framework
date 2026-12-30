@@ -484,7 +484,7 @@ impl AppLifecycleReport {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PackageMode {
+pub(crate) enum PackageMode {
     Install,
     Upgrade,
 }
@@ -513,7 +513,7 @@ fn validate_pre_upgrade_backup(path: &Path) -> Result<(), PlatformError> {
 
 /// 安装/升级/重装包入口（CLI 运维路径；HTTP 不暴露安装/升级）。
 #[allow(clippy::too_many_arguments)]
-async fn apply_package_from_dir(
+pub(crate) async fn apply_package_from_dir(
     client: &mut Client,
     data_dir: &Path,
     package_dir: &Path,

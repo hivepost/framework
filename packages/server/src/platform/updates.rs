@@ -135,7 +135,7 @@ pub struct UpdateSettings {
 /* -------------------- 配置来源（环境变量） -------------------- */
 
 /// 受信任的官方更新签名公钥（SPKI base64url；逗号分隔，最多 4 把）。
-pub fn update_trust_keys() -> Vec<String> {
+pub(crate) fn update_trust_keys() -> Vec<String> {
     env::var(UPDATE_TRUST_KEY_ENV)
         .ok()
         .map(|raw| {
@@ -328,6 +328,7 @@ fn build_view(
         "rollback": super::rollback_points::summary(data_dir),
         "deployment": deployment::deployment_view(data_dir),
         "upgrade": upgrade_view(data_dir),
+        "extensionUpdates": super::extension_updates::summary(data_dir),
         "lastCheck": state.last_check,
         "lastError": state.last_error,
     })
@@ -1749,7 +1750,7 @@ fn http_get_bytes(
     parse_http_response(&raw, max_body, label)
 }
 
-fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
     http_get_bytes(
         url,
         MAX_FEED_BYTES,
@@ -1759,7 +1760,7 @@ fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
     )
 }
 
-fn fetch_package(url: &str, max_body: usize) -> Result<Vec<u8>, String> {
+pub(crate) fn fetch_package(url: &str, max_body: usize) -> Result<Vec<u8>, String> {
     http_get_bytes(
         url,
         max_body,

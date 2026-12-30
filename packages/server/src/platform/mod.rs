@@ -17,6 +17,7 @@ pub mod db;
 pub mod deployment;
 pub mod event_api;
 pub mod events;
+pub mod extension_updates;
 pub mod host_tools;
 pub mod instance;
 pub mod metrics;

@@ -272,6 +272,48 @@ non-instance-admins.
   Integration tests `tests/upgrade_restart.rs` cover helper lock-wait/switch/
   launch/failure-revert and a full switch → restart → finalize round trip.
 
+- Extension update pipeline (upgrade system stage 4E):
+  `packages/host/src/extension_update_manifest.rs` defines the signed
+  `extension-update-manifest` v1 (`channel`, `publishedAt`, `extensions[]` with
+  `kind` plugin/theme/app, `id`, `version`, optional `minFromVersion` /
+  `requiresHost`, `package { sha256, sizeBytes, url? }`, `releaseNotes`;
+  Ed25519 signature verified against the official `HIVEPOST_UPDATE_PUBLIC_KEY`
+  keys; fail-closed). `packages/server/src/platform/extension_updates.rs` and
+  the console routes `GET /api/console/updates/extensions`, `POST
+  /api/console/updates/extensions/check`, `.../stage`, `.../upload?kind=&id=&version=`
+  and `.../apply` drive the pipeline (instance admins + CSRF only):
+
+  * Check verifies the manifest (inline offline manifest or
+    `HIVEPOST_EXTENSION_FEED_URL`), compares installed plugins (kernel state),
+    themes (theme view) and apps (`server_apps`) against entries with
+    `requiresHost`, `minFromVersion` and downgrade gates, stores
+    `data/ops/extension-update-state.json` (0600, atomic) and audits
+    `extension.update.check`; `GET /api/console/updates` embeds an
+    `extensionUpdates` summary.
+  * Stage downloads from `package.url` or accepts an offline zip through the
+    `application/zip` upload exception, validates size and SHA-256 against the
+    verified manifest, extracts strictly (stored/deflate only, CRC-32, path and
+    size limits, no reserved directories, no duplicate entries) and validates
+    per kind (plugin manifest + publisher signature via the publisher registry,
+    theme `theme.json`, signed app package), then atomically stages into
+    `updates/extensions/<kind>/<id>/<version>/` and audits
+    `extension.update.start` / failure `extension.update.fail`.
+  * Apply accepts one item or a batch of up to 16 (batch continues on per-item
+    failures and returns per-item results). Plugins run through kernel
+    `stage_update_from_path` + `confirm_update`; new permissions or trust
+    resets require `confirmPermissions: true`, otherwise the API returns
+    `409 extension.permissions-unconfirmed` with `permissionsAdded` /
+    `trustReset`; plugin data (`keeps`) is preserved and the plugin is left
+    disabled for explicit re-enable. Themes are swapped atomically with
+    backup/rollback validation and keep `data/themes/state.json`. Apps reuse the
+    signed app upgrade path (`apply_package_from_dir`); destructive migrations
+    return `extension.destructive-confirm` and remain CLI-driven with a
+    pre-upgrade backup. Success cleans staging state and audits
+    `extension.update.success`, failures audit `extension.update.fail`.
+  * Console → System → Updates adds an "Extension updates" card with feed
+    status, offline manifest checking, per-item stage/upload/apply actions,
+    permission confirmation prompts and batch apply for staged items.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -505,6 +547,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **发布目录与切换协议（升级系统 4D-1）**：新增 `packages/server/src/platform/deployment.rs` 识别部署形态（站点目录 / systemd / 容器；`HIVEPOST_DEPLOYMENT=site|systemd|container` 可显式覆盖，自动识别容器标记与 systemd `INVOCATION_ID`/`JOURNAL_STREAM`），把校验通过的更新包安装到不可变发布目录 `releases/<版本>/`（先写临时目录再替换、跳过受保护用户路径、Unix 上恢复 `hivepost-server*` 可执行位），并维护 `current` 指针（Unix 为相对符号链接、原子 rename 切换；Windows 为目录联接）。`POST /api/console/updates/upgrade/apply` 在应用站点文件并通过健康检查后安装 `releases/<目标版本>/`（写入事务 `release` 字段，自动回滚时清理）。`POST /api/console/updates/upgrade/switch` 要求事务处于 `applied`，把 `current` 切换至 `releases/<目标版本>/`、事务进入 `switched`、清理超过 5 个的旧发布（永不删除 current 指向的发布）并审计 `system.upgrade.success`（`stage: switched`）。容器与 systemd 形态不原地修改文件：`apply`/`switch` 返回 `409 upgrade.manual-deploy` 并给出重建镜像或部署后 `systemctl restart` 的提示；`GET /api/console/updates` 新增 `deployment: { form, inPlaceUpgrade, restartMode, currentRelease, releases, guidance }`。回滚点文件快照排除 `releases/` 与 `current`，恢复后按恢复出的 `VERSION` 重新对齐 `current`。控制台「系统 → 更新」新增「部署形态」卡与「切换到新发布」按钮；Unix 自重启与 Windows updater helper 留待 4D-2。
 
 **跨平台重启协议（升级系统 4D-2）**：`POST /api/console/updates/upgrade/switch` 同时负责重启服务。Unix 上先原子切换 `current` 符号链接，再以原参数加 `--site-dir` 拉起新发布目录中的服务端程序并注入 `HIVEPOST_RESTART_GRACE_MS`（新进程在旧进程退出期间重试绑定监听地址），事务记录 `restart: { mode: "self", launchedPid }`，旧进程写完响应后优雅退出（1.5 秒兜底强制退出）。Windows 上先写 `data/ops/upgrade-restart-plan.json`（0600）并独占持有 `data/ops/upgrade-restart.lock`，再启动分离的 updater helper（`hivepost-server __hivepost-upgrade-helper --plan <文件>`）后退出；helper 等待重启锁释放（即旧进程退出）后把 `current` 目录联接切到 `releases/<版本>/`，以日志重定向拉起新程序并写 `data/ops/upgrade-restart-result.json`（失败时把事务由 `switched` 回退为 `applied`）。新进程启动时 `finalize_restart_on_boot` 识别 `switched` 事务且 `current` 指向目标发布，清理事务、裁剪旧发布、标记重启结果并审计 `system.upgrade.success`（`stage: restarted`，系统身份）；`upgrade.lastRestart` 暴露最近重启结果。控制台「系统 → 更新」展示重启进度/结果并在重启后自动刷新。集成测试 `tests/upgrade_restart.rs` 覆盖 helper 等待锁/切换/拉起/失败回退与完整切换-重启-收尾链路。
+
+**扩展更新管道（升级系统 4E）**：`packages/host/src/extension_update_manifest.rs` 定义签名 `extension-update-manifest` v1（通道 `stable`/`security`、`publishedAt`、`extensions[]`：`kind`（plugin/theme/app）、`id`、`version`、可选 `minFromVersion`/`requiresHost`、`package { sha256, sizeBytes, url? }`、`releaseNotes`；Ed25519 签名复用官方更新公钥 `HIVEPOST_UPDATE_PUBLIC_KEY` 验签、fail-closed）。`packages/server/src/platform/extension_updates.rs` 提供控制台接口（仅实例管理员 + CSRF）：`GET /api/console/updates/extensions`、`POST .../check`、`.../stage`、`.../upload?kind=&id=&version=`（`application/zip` 上传例外）、`.../apply`。检查支持离线清单或 `HIVEPOST_EXTENSION_FEED_URL`，对比已安装插件（内核状态）/主题（主题视图）/应用（`server_apps`）版本，执行 `requiresHost`、`minFromVersion` 与降级门控，状态写 `data/ops/extension-update-state.json`（0600、原子写）并审计 `extension.update.check`；`GET /api/console/updates` 内嵌 `extensionUpdates` 摘要。暂存按 `package.url` 下载或上传离线 zip，校验大小与 SHA-256，严格解包（仅 stored/deflate、CRC-32、路径/大小/条目上限、禁止保留目录与重复条目）并按类型校验（插件清单与发布者验签、主题 `theme.json`、签名应用包），原子写入 `updates/extensions/<kind>/<id>/<version>/`，审计 `extension.update.start`/失败 `extension.update.fail`。应用支持单项或最多 16 项批量（批量逐项执行、失败不中断并返回逐项结果）：插件走内核 `stage_update_from_path` + `confirm_update`（新增权限或信任重置需 `confirmPermissions: true`，否则返回 `409 extension.permissions-unconfirmed` 并附 `permissionsAdded`/`trustReset`；插件 `keeps` 数据保留，更新后插件停用需显式重新启用）；主题先备份再原子替换并做装配校验（失败回退），保留 `data/themes/state.json`；应用复用签名应用包升级通道 `apply_package_from_dir`（破坏性迁移返回 `extension.destructive-confirm`，仍走需升级前备份的运维 CLI）；成功后清理暂存并审计 `extension.update.success`。控制台「系统 → 更新」新增「扩展更新」卡：扩展更新源状态、离线清单检查、逐项下载暂存/离线上传/应用、新增权限确认弹窗与已暂存批量应用。
 
 ### CI 与发布
 
