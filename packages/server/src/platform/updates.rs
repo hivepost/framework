@@ -1520,6 +1520,15 @@ pub(crate) fn remove_switch_request(data_dir: &Path) -> bool {
     fs::remove_file(switch_request_path(data_dir)).is_ok()
 }
 
+/// 回滚点恢复成功后清理升级事务与待切换请求；返回 (事务是否移除, 请求是否移除)。
+pub(crate) fn clear_upgrade_state_after_restore(data_dir: &Path) -> (bool, bool) {
+    let tx_existed = upgrade_tx_path(data_dir).is_file();
+    remove_upgrade_tx(data_dir);
+    let tx_removed = tx_existed && !upgrade_tx_path(data_dir).exists();
+    let request_removed = remove_switch_request(data_dir);
+    (tx_removed, request_removed)
+}
+
 fn validate_switch_request(
     request: &SwitchRequest,
     tx: Option<&UpgradeTransaction>,
@@ -3534,19 +3543,64 @@ fn write_upgrade_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
     Err("替换目标文件失败".to_string())
 }
 
-/// 应用后的健康检查：站点配置/状态可读、模板与插件清单合法、宿主健康检查无 error。
-async fn post_apply_health(state: &PlatformWebState) -> Result<(), String> {
+fn health_summary_item(id: &str, label: &str, ok: bool, summary: &str) -> Value {
+    json!({
+        "id": id,
+        "label": label,
+        "status": if ok { "ok" } else { "error" },
+        "ok": ok,
+        "summary": summary,
+    })
+}
+
+/// 应用/恢复后的站点健康检查共享实现（`post_apply_health` 与回滚点恢复健康摘要复用）：
+/// 返回 (致命错误, 健康摘要)。摘要只含固定标签/状态与站点健康的脱敏摘要，
+/// 不回显连接串、口令、密钥或绝对路径。
+async fn evaluate_post_upgrade_health(state: &PlatformWebState) -> (Option<String>, Value) {
     let Some(root) = site_backup::site_root_from_data_dir(&state.data_dir) else {
-        return Err("站点目录不可用".to_string());
+        return (
+            Some("站点目录不可用".to_string()),
+            json!({
+                "status": "error",
+                "checkedAtMs": site_backup::now_unix_ms(),
+                "checks": [health_summary_item("site-root", "站点目录", false, "站点目录不可用")],
+                "failedChecks": ["site-root"],
+                "restartRecommended": true,
+            }),
+        );
     };
     let layout = hivepost_host::site::SiteLayout::new(root.clone());
-    match hivepost_host::site::SiteConfig::load(&layout) {
-        Ok(Some(_)) => {}
-        _ => return Err("站点配置缺失或损坏".to_string()),
+    let mut fatal: Option<String> = None;
+    let mut checks: Vec<Value> = Vec::new();
+    let config_ok = matches!(hivepost_host::site::SiteConfig::load(&layout), Ok(Some(_)));
+    checks.push(health_summary_item(
+        "site-config",
+        "站点配置",
+        config_ok,
+        if config_ok {
+            "站点配置可读"
+        } else {
+            "站点配置缺失或损坏"
+        },
+    ));
+    if !config_ok && fatal.is_none() {
+        fatal = Some("站点配置缺失或损坏".to_string());
     }
-    if hivepost_host::site_upgrade::load_site_state(&layout).is_err() {
-        return Err("站点状态文件损坏".to_string());
+    let state_ok = hivepost_host::site_upgrade::load_site_state(&layout).is_ok();
+    checks.push(health_summary_item(
+        "site-state",
+        "站点状态",
+        state_ok,
+        if state_ok {
+            "站点状态文件可读"
+        } else {
+            "站点状态文件损坏"
+        },
+    ));
+    if !state_ok && fatal.is_none() {
+        fatal = Some("站点状态文件损坏".to_string());
     }
+    let mut plugins_ok = true;
     let plugins_dir = root.join("plugins");
     if plugins_dir.is_dir() {
         if let Ok(children) = fs::read_dir(&plugins_dir) {
@@ -3555,30 +3609,123 @@ async fn post_apply_health(state: &PlatformWebState) -> Result<(), String> {
                 if manifest_path.is_file()
                     && hivepost_core::manifest::Manifest::from_file(&manifest_path).is_err()
                 {
-                    return Err("已安装插件清单校验失败".to_string());
+                    plugins_ok = false;
+                    break;
                 }
             }
         }
     }
+    checks.push(health_summary_item(
+        "plugins",
+        "已安装插件",
+        plugins_ok,
+        if plugins_ok {
+            "已安装插件清单校验通过"
+        } else {
+            "已安装插件清单校验失败"
+        },
+    ));
+    if !plugins_ok && fatal.is_none() {
+        fatal = Some("已安装插件清单校验失败".to_string());
+    }
+    let mut themes_ok = true;
+    let mut theme_error: Option<String> = None;
     let themes_dir = root.join("themes");
     if themes_dir.is_dir() {
         if let Ok(children) = fs::read_dir(&themes_dir) {
             for child in children.filter_map(|entry| entry.ok()) {
                 let manifest_path = child.path().join("theme.json");
                 if manifest_path.is_file() {
-                    let text = fs::read_to_string(&manifest_path)
-                        .map_err(|_| "主题清单不可读".to_string())?;
-                    serde_json::from_str::<Value>(&text)
-                        .map_err(|_| "主题清单 JSON 非法".to_string())?;
+                    match fs::read_to_string(&manifest_path) {
+                        Ok(text) => {
+                            if serde_json::from_str::<Value>(&text).is_err() {
+                                themes_ok = false;
+                                theme_error = Some("主题清单 JSON 非法".to_string());
+                                break;
+                            }
+                        }
+                        Err(_) => {
+                            themes_ok = false;
+                            theme_error = Some("主题清单不可读".to_string());
+                            break;
+                        }
+                    }
                 }
             }
         }
     }
-    let health = super::console::collect_site_health(state).await;
-    if health.get("status").and_then(Value::as_str) == Some("error") {
-        return Err("站点健康检查存在异常项".to_string());
+    let theme_summary = theme_error
+        .clone()
+        .unwrap_or_else(|| "主题清单校验通过".to_string());
+    checks.push(health_summary_item(
+        "themes",
+        "主题清单",
+        themes_ok,
+        &theme_summary,
+    ));
+    if let Some(message) = theme_error {
+        if fatal.is_none() {
+            fatal = Some(message);
+        }
     }
-    Ok(())
+    let host_health = super::console::collect_site_health(state).await;
+    let host_status = host_health
+        .get("status")
+        .and_then(Value::as_str)
+        .unwrap_or("error");
+    if let Some(items) = host_health.get("checks").and_then(Value::as_array) {
+        for item in items {
+            let status = item
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("error");
+            checks.push(json!({
+                "id": item.get("id").cloned().unwrap_or(Value::Null),
+                "label": item.get("label").cloned().unwrap_or(Value::Null),
+                "status": status,
+                "ok": status == "ok",
+                "summary": item.get("summary").cloned().unwrap_or(Value::String(String::new())),
+            }));
+        }
+    }
+    if host_status == "error" && fatal.is_none() {
+        fatal = Some("站点健康检查存在异常项".to_string());
+    }
+    let failed_checks: Vec<String> = checks
+        .iter()
+        .filter(|check| check["status"] == "error")
+        .filter_map(|check| check["id"].as_str().map(str::to_string))
+        .collect();
+    let has_warning = checks.iter().any(|check| check["status"] == "warning");
+    let status = if fatal.is_some() || host_status == "error" || !failed_checks.is_empty() {
+        "error"
+    } else if has_warning || host_status == "warning" {
+        "warning"
+    } else {
+        "ok"
+    };
+    let summary = json!({
+        "status": status,
+        "checkedAtMs": site_backup::now_unix_ms(),
+        "checks": checks,
+        "failedChecks": failed_checks,
+        "restartRecommended": true,
+    });
+    (fatal, summary)
+}
+
+/// 应用后的健康检查：站点配置/状态可读、模板与插件清单合法、宿主健康检查无 error。
+async fn post_apply_health(state: &PlatformWebState) -> Result<(), String> {
+    let (fatal, _summary) = evaluate_post_upgrade_health(state).await;
+    match fatal {
+        Some(message) => Err(message),
+        None => Ok(()),
+    }
+}
+
+/// 回滚点恢复后的健康检查摘要（复用应用后的同一套语义；不泄露敏感值）。
+pub(crate) async fn restore_health_summary(state: &PlatformWebState) -> Value {
+    evaluate_post_upgrade_health(state).await.1
 }
 
 /// 当前升级事务是否已切换发布且 `current` 已指向目标版本（重启后收尾/下次准备可直接清理）。
@@ -5341,6 +5488,44 @@ mod tests {
         assert!(remove_switch_request(data_dir));
         assert!(!remove_switch_request(data_dir));
         assert!(read_switch_request(data_dir).unwrap().is_none());
+    }
+
+    #[test]
+    fn maintenance_window_state_reports_next_start_and_invalid_window_as_closed() {
+        // 1970-01-01 00:00 UTC 是星期四（ISO 4）；周一 01:30 UTC 的下次开始 = 4 天 90 分钟。
+        let window = MaintenanceWindow {
+            enabled: true,
+            weekdays: vec![1],
+            start_minute: 90,
+            duration_minutes: 30,
+        };
+        window.validate().unwrap();
+        let state = maintenance_window_state(&window, 0);
+        assert_eq!(state["enabled"], true);
+        assert_eq!(state["allowedNow"], false);
+        assert_eq!(state["inWindow"], false);
+        assert_eq!(state["timezone"], "UTC");
+        assert_eq!(state["nextStartAtMs"], json!(4 * DAY_MS + 90 * MINUTE_MS));
+        assert!(state["windowEndsAtMs"].is_null());
+        // 窗口内：结束时间 = 开始 + 持续时长，下次开始 = 一周后同一时刻。
+        let start = 4 * DAY_MS + 90 * MINUTE_MS;
+        let inside = maintenance_window_state(&window, start + 5 * MINUTE_MS);
+        assert_eq!(inside["inWindow"], true);
+        assert_eq!(inside["allowedNow"], true);
+        assert_eq!(inside["windowEndsAtMs"], json!(start + 30 * MINUTE_MS));
+        assert_eq!(inside["nextStartAtMs"], json!(start + WEEK_MS));
+        // 非法窗口：即使 enabled 也 fail-closed。
+        let bad = MaintenanceWindow {
+            enabled: true,
+            weekdays: vec![],
+            start_minute: 0,
+            duration_minutes: 60,
+        };
+        let bad_state = maintenance_window_state(&bad, 0);
+        assert_eq!(bad_state["allowedNow"], false);
+        assert_eq!(bad_state["inWindow"], false);
+        assert!(bad_state["nextStartAtMs"].is_null());
+        assert!(bad_state["windowEndsAtMs"].is_null());
     }
 
     #[test]

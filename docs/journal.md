@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-31 · 4G-3 升级系统：回滚入口强化 + 维护窗口本地时区显示
+- 做了什么：`updates.rs` 抽出共享健康检查 `evaluate_post_upgrade_health`（应用后健康检查复用；新增 `restore_health_summary` 返回脱敏检查项/失败项/restartRecommended）与 `clear_upgrade_state_after_restore`（清理升级事务 + 切换请求）；`rollback_points.rs` 快照排除 `upgrade-switch-request.json`，恢复响应新增 `restored.health`、`upgradeCleared`、`restartRecommended`，restore 审计记录 `healthStatus`/`healthFailedChecks`/`healthCheckCount`/`upgradeTransactionRemoved`/`switchRequestRemoved`/`restartRecommended`；控制台恢复改用分项确认对话框（说明数据库/站点文件/current 对齐/清理事务与请求/重启建议），回滚点卡标记当前升级事务关联与「一键恢复升级前状态」、展示恢复结果/健康检查/下一步指引，升级准备卡关联回滚点并提示恢复入口；维护窗口存储与后端保持 UTC，控制台表单/状态/下次窗口按浏览器本地时区展示并标注 UTC 等价（本地↔UTC 周计划换算处理跨日与星期位移，保存换算回 UTC）；补中英词条与 CSS。
+- 验证：`updates.rs` 单测新增 UTC 窗口状态/下次开始/结束/非法窗口 fail-closed；`tests/rollback_points.rs` 断言恢复后清理伪升级事务与切换请求、健康摘要检查项与 overall 状态、`upgradeCleared`、审计健康/清理字段且不含密钥；`tests/upgrade_apply.rs`（含失败自动回滚健康语义）等升级测试通过；`node --check` console.js/i18n.js，并用 Node 核对本地↔UTC 换算（UTC+8/UTC-5 跨日/跨周轮换算往返一致）；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）、`xtask verify-template`、模块边界门禁、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：4G 完成；发版（统一 bump 版本号、打 tag、推 Release）等用户指令；或继续 §5 验收项。
+
 ## 2026-12-31 · 4G-2 升级系统：更新导航红点与待切换发布提示
 - 做了什么：`updates.rs` 新增 `badge_view` 与 `GET /api/console/updates/badge`（仅实例管理员，成员 403）：可用更新（含版本）/阻断更新（含阻断数）/待切换（applied）/待重启（switched）/待处理切换请求/升级事务阶段与目标版本/未读更新提醒/关注计数与色调，不泄露令牌/密钥/路径；`console.rs` 的 `GET /api/console/overview` 对实例管理员内嵌 `updateBadge`；控制台侧栏「系统 → 更新」数字红点/警示徽标（`.nav-badge`）、全局待切换/待重启横幅（`.update-banner`，含「前往更新页」）、更新页待处理请求自动刷新；进入控制台、进入更新页、检查/设置/准备/取消/暂存/上传/解包/应用/回滚/扩展/标记提醒已读与重启后刷新徽标；补中英词条与 CSS。
 - 验证：`tests/updates.rs` 断言徽标初始状态、总览内嵌、阻断与可用状态变化（tone/count/version/blockedCount）、成员 403 且不泄露公钥；`tests/upgrade_prepare.rs` 断言准备后 `upgradeInProgress`/`transactionStage=rollback-point-ready`、取消后清空与令牌不泄露；`tests/upgrade_apply.rs` 断言 applied 后 `pendingSwitch=true`/`transactionStage=applied`/`tone=danger` 且不泄露事务令牌；`tests/upgrade_auto.rs` 断言自动应用后 `switchRequested=true`；`node --check` console.js/i18n.js、`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）、`xtask verify-template`、模块边界门禁、`git diff --check` 全绿。

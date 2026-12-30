@@ -576,3 +576,10 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
 }
 .update-banner-body { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 2px; }
 .update-banner-body span { color: var(--ink-2); }
+.rollback-report {
+  margin-top: 12px; padding: 12px; border: 1px solid var(--line);
+  border-radius: var(--radius-sm); background: var(--bg-subtle);
+}
+.rollback-report .rows { margin-top: 8px; }
+.rollback-report .item-list { margin-top: 8px; }
+.rollback-report .help { margin: 8px 0 0; }

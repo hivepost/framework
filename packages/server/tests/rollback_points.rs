@@ -74,6 +74,7 @@ fn spawn_site(site: &Path) -> (ServerGuard, u16) {
         .env_remove("HIVEPOST_MCP_TOKEN")
         .env_remove("HIVEPOST_UPDATE_PUBLIC_KEY")
         .env_remove("HIVEPOST_UPDATE_FEED_URL")
+        .env("HIVEPOST_SWITCH_REQUEST_POLL_MS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -384,7 +385,41 @@ async fn rollback_points_create_verify_restore_and_audit_end_to_end() {
     );
     assert_eq!(status, 200, "{body}");
 
-    // 8) 恢复回滚点：数据库与站点文件一致回滚，排除目录保持不动，维护状态还原为恢复前。
+    // 8) 恢复回滚点：数据库与站点文件一致回滚，排除目录保持不动，维护状态还原为恢复前；
+    //    同时清理升级事务与待切换请求，并返回恢复后健康检查摘要与下一步指引。
+    let tx_path = site.join("data/ops/upgrade-transaction.json");
+    let request_path = site.join("data/ops/upgrade-switch-request.json");
+    fs::write(
+        &tx_path,
+        json!({
+            "schema": 1,
+            "token": "t".repeat(32),
+            "stage": "applied",
+            "fromVersion": "0.3.2",
+            "toVersion": "0.4.0",
+            "channel": "security",
+            "trigger": "auto",
+            "sha256": "a".repeat(64),
+            "keyFingerprint": "b".repeat(16),
+            "maintenancePrevEnabled": false,
+            "startedAtMs": 1,
+            "updatedAtMs": 1
+        })
+        .to_string(),
+    )
+    .unwrap();
+    fs::write(
+        &request_path,
+        json!({
+            "schema": 1,
+            "token": "t".repeat(32),
+            "toVersion": "0.4.0",
+            "requestedAtMs": 1,
+            "source": "auto"
+        })
+        .to_string(),
+    )
+    .unwrap();
     let (status, _, body) = http(
         port,
         "POST",
@@ -400,6 +435,51 @@ async fn rollback_points_create_verify_restore_and_audit_end_to_end() {
     assert!(restored["restored"]["filesRemoved"].as_u64().unwrap() >= 1);
     assert_eq!(restored["restored"]["maintenanceRestored"], true);
     assert!(restored["restored"]["database"]["rows"].as_u64().unwrap() > 0);
+    assert_eq!(restored["restored"]["restartRecommended"], true);
+    assert_eq!(
+        restored["restored"]["upgradeCleared"]["transactionRemoved"],
+        true
+    );
+    assert_eq!(
+        restored["restored"]["upgradeCleared"]["switchRequestRemoved"],
+        true
+    );
+    assert!(!tx_path.exists(), "恢复后应清理升级事务");
+    assert!(!request_path.exists(), "恢复后应清理待切换请求");
+    let health = &restored["restored"]["health"];
+    assert!(
+        health["status"] == "ok" || health["status"] == "warning",
+        "恢复后健康摘要状态应可用：{health}"
+    );
+    assert_eq!(health["restartRecommended"], true, "{health}");
+    let health_checks = health["checks"].as_array().unwrap();
+    for id in [
+        "site-config",
+        "site-state",
+        "plugins",
+        "themes",
+        "database",
+        "disk",
+    ] {
+        assert!(
+            health_checks.iter().any(|check| check["id"] == id),
+            "健康摘要缺少检查项 {id}：{health}"
+        );
+    }
+    assert!(
+        health_checks
+            .iter()
+            .any(|check| check["id"] == "database" && check["status"] == "ok"),
+        "{health}"
+    );
+    assert!(
+        health_checks
+            .iter()
+            .any(|check| check["id"] == "disk" && check["status"] == "ok"),
+        "{health}"
+    );
+    assert!(health["failedChecks"].is_array(), "{health}");
+    assert!(!body.contains(&key_hex), "健康摘要不得包含宿主回滚密钥");
 
     assert_eq!(
         fs::read_to_string(site.join("user-note.txt")).unwrap(),
@@ -556,6 +636,24 @@ async fn rollback_points_create_verify_restore_and_audit_end_to_end() {
             "审计缺少成功的 {op} 记录：{body}"
         );
     }
+    let restore_event = events
+        .iter()
+        .find(|event| event["detail"]["op"] == "restore" && event["outcome"] == "success")
+        .expect("缺少 restore 审计");
+    assert_eq!(
+        restore_event["detail"]["healthStatus"],
+        restored["restored"]["health"]["status"]
+    );
+    assert_eq!(restore_event["detail"]["healthStatus"], "warning");
+    assert_eq!(restore_event["detail"]["restartRecommended"], true);
+    assert!(
+        restore_event["detail"]["healthCheckCount"]
+            .as_u64()
+            .unwrap()
+            >= 5
+    );
+    assert_eq!(restore_event["detail"]["upgradeTransactionRemoved"], true);
+    assert_eq!(restore_event["detail"]["switchRequestRemoved"], true);
     assert!(
         events
             .iter()

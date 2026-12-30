@@ -88,6 +88,7 @@
     updatesManifestText: '',
     rollbackBusy: false,
     rollbackNote: '',
+    rollbackReport: null,
     upgradesBusy: false,
     extensionsBusy: false,
     extensionsManifestText: '',
@@ -425,6 +426,7 @@
         state.updatesError = '';
         state.updatesResultError = '';
         state.rollbackNote = '';
+        state.rollbackReport = null;
         state.updatesLastManifestRaw = null;
         await loadUpdates();
       }
@@ -1440,13 +1442,32 @@
 
   async function restoreRollbackPoint(id) {
     if (state.rollbackBusy) return;
-    if (!window.confirm('恢复回滚点会先把站点切入维护模式，再用该回滚点覆盖当前数据库与站点文件（备份/日志/更新暂存目录保持不变）；恢复完成后建议重启服务。继续恢复 ' + id + '？')) return;
+    var point = null;
+    var points = (state.updates && state.updates.rollback && state.updates.rollback.points) || [];
+    points.forEach(function (entry) { if (entry.pointId === id) point = entry; });
+    var confirmed = await showConfirmDialog({
+      title: '恢复回滚点',
+      desc: '将用回滚点 ' + id + ' 恢复站点：数据库逻辑快照与站点文件会被覆盖还原，并按恢复出的 VERSION 重新对齐 current 发布指针（备份、日志与更新暂存目录保持不变）；同时清理当前升级事务与待切换请求。恢复完成后建议重启服务。',
+      rows: [
+        ['回滚点', id],
+        ['触发来源', point && point.trigger === 'upgrade' ? '升级自动创建' : '手动创建'],
+        ['来源版本', 'v' + ((point && point.fromVersion) || '—')],
+        ['恢复内容', '数据库 + 站点文件 + 发布指针对齐']
+      ],
+      warning: '恢复期间站点会短暂进入维护模式；确认继续恢复？',
+      confirmText: '确认恢复',
+      danger: true
+    });
+    if (!confirmed) return;
     state.rollbackBusy = true;
     state.updatesResultError = '';
     state.rollbackNote = '';
+    state.rollbackReport = null;
     render();
     try {
-      await api('POST', '/api/console/updates/rollback-points/' + encodeURIComponent(id) + '/restore', {});
+      var res = await api('POST', '/api/console/updates/rollback-points/' + encodeURIComponent(id) + '/restore', {});
+      state.rollbackReport = (res && res.restored) || null;
+      state.rollbackNote = '已从回滚点恢复' + (state.rollbackReport && state.rollbackReport.restartRecommended ? '，建议重启服务' : '');
       await refreshUpdatesAfterRollback('已从回滚点恢复，建议重启服务');
     } catch (err) {
       state.updatesResultError = rollbackErrorText(err);
@@ -2069,14 +2090,22 @@
     if (pendingSwitchRequest) {
       card.appendChild(h('div', { class: 'notice', text: '已请求切换重启：服务端即将自动切换发布并重启（新进程启动后自动收尾）；页面会自动刷新，也可点击下方按钮立即切换。' }));
     }
+    var upgradeLinkedPoint = null;
+    var rollbackPointList = (data.rollback && data.rollback.points) || [];
+    rollbackPointList.forEach(function (entry) {
+      if (tx.rollbackPointId && entry.pointId === tx.rollbackPointId) upgradeLinkedPoint = entry;
+    });
     if (up.error) {
       card.appendChild(h('div', { class: 'notice error', text: up.error }));
     } else if (tx.toVersion) {
       card.appendChild(h('dl', { class: 'rows' },
         kvRow('目标版本', 'v' + tx.toVersion, '当前 v' + (tx.fromVersion || '—')),
-        kvRow('升级回滚点', tx.rollbackPointId || '—', tx.channel || ''),
+        kvRow('升级回滚点', tx.rollbackPointId || '—', upgradeLinkedPoint ? ('关联回滚点 · ' + (upgradeLinkedPoint.trigger === 'upgrade' ? '升级自动创建' : '手动创建') + ' · ' + formatTimestamp(upgradeLinkedPoint.createdAtMs)) : (tx.channel || '')),
         kvRow('开始时间', formatTimestamp(tx.startedAtMs))
       ));
+      if (tx.stage === 'applied' || tx.stage === 'switched') {
+        card.appendChild(h('div', { class: 'notice warn', text: '如切换或重启失败，可在下方「回滚点」卡对关联的升级回滚点执行一键恢复（会同时清理当前升级事务与待切换请求，恢复后建议重启）。' }));
+      }
     }
     if (tx.staged) {
       var staged = tx.staged;
@@ -2183,6 +2212,7 @@
   function rollbackCard(data) {
     var rb = data.rollback || {};
     var points = rb.points || [];
+    var currentTx = (data.upgrade && data.upgrade.transaction) || null;
     var statusText = '仅站点目录模式可用';
     var statusClass = 'muted';
     if (rb.capable) {
@@ -2196,17 +2226,25 @@
       points.forEach(function (point) {
         var db = point.database || {};
         var files = point.files || {};
+        var linked = !!(currentTx && currentTx.rollbackPointId && currentTx.rollbackPointId === point.pointId);
+        var isUpgrade = point.trigger === 'upgrade';
+        var badges = [h('span', { class: 'badge muted', text: isUpgrade ? '升级自动' : '手动' })];
+        if (linked) badges.push(h('span', { class: 'badge accent', text: '当前升级事务回滚点' }));
         list.appendChild(h('div', { class: 'item' },
           h('div', { class: 'item-body' },
             h('div', { class: 'item-title-row' },
               h('h3', { class: 'item-title mono', text: point.pointId || '—' }),
-              h('span', { class: 'badge muted', text: point.trigger === 'upgrade' ? '升级自动' : '手动' })
+              badges
             ),
             h('div', { class: 'item-meta', text: '创建于 ' + formatTimestamp(point.createdAtMs) + ' · 来源版本 v' + (point.fromVersion || '—') + ' · 数据库 ' + (db.rows || 0) + ' 行 / ' + (db.tableCount || 0) + ' 表 · 文件 ' + (files.count || 0) + ' 个 / ' + formatBytes(files.bytes) + ' · 占用 ' + formatBytes(point.sizeBytes) })
           ),
           h('div', { class: 'item-actions' },
             h('button', { class: 'btn ghost btn-sm', type: 'button', text: '校验', onclick: function () { verifyRollbackPoint(point.pointId); } }),
-            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '恢复', onclick: function () { restoreRollbackPoint(point.pointId); } }),
+            h('button', {
+              class: 'btn ' + (isUpgrade || linked ? 'primary ' : 'ghost ') + 'btn-sm', type: 'button',
+              text: isUpgrade ? '一键恢复升级前状态' : '恢复',
+              onclick: function () { restoreRollbackPoint(point.pointId); }
+            }),
             h('button', { class: 'btn ghost btn-sm', type: 'button', text: '删除', onclick: function () { deleteRollbackPoint(point.pointId); } })
           )
         ));
@@ -2222,10 +2260,56 @@
         h('h2', { class: 'card-title', text: '回滚点' }),
         h('span', { class: 'badge ' + statusClass, text: statusText })
       ),
-      h('p', { class: 'card-desc', text: '回滚点 = 数据库逻辑快照 + 站点文件快照，由宿主本机临时密钥加密保护，不依赖备份口令、仅宿主可读；恢复会短暂进入维护模式，完成后建议重启服务。最多保留 ' + (rb.maxPoints || 5) + ' 个，超出自动淘汰最旧。' })
+      h('p', { class: 'card-desc', text: '回滚点 = 数据库逻辑快照 + 站点文件快照，由宿主本机临时密钥加密保护，不依赖备份口令、仅宿主可读；恢复会短暂进入维护模式，清理当前升级事务与待切换请求，并按恢复出的 VERSION 对齐 current 发布指针，完成后建议重启服务。最多保留 ' + (rb.maxPoints || 5) + ' 个，超出自动淘汰最旧。' })
     );
     if (state.rollbackNote) {
       card.appendChild(h('div', { class: 'notice', text: state.rollbackNote }));
+    }
+    var report = state.rollbackReport;
+    if (report) {
+      var health = report.health || {};
+      var healthStatus = health.status || 'warning';
+      var healthLabel = { ok: '正常', warning: '需要留意', error: '存在异常' }[healthStatus] || healthStatus;
+      var healthCls = healthStatus === 'ok' ? 'ok' : (healthStatus === 'error' ? 'err' : 'warn');
+      var cleared = report.upgradeCleared || {};
+      var reportBox = h('div', { class: 'rollback-report' },
+        h('div', { class: 'item-title-row' },
+          h('strong', { text: '恢复结果' }),
+          h('span', { class: 'badge ' + healthCls, text: '恢复后健康：' + healthLabel }),
+          h('span', { class: 'badge ' + (report.restartRecommended ? 'warn' : 'muted'), text: report.restartRecommended ? '建议重启服务' : '无需重启' })
+        ),
+        h('dl', { class: 'rows' },
+          kvRow('回滚点', report.pointId || '—', ''),
+          kvRow('恢复文件', String(report.filesRestored || 0) + ' 个', '移除快照外 ' + String(report.filesRemoved || 0) + ' 个'),
+          kvRow('数据库', String((report.database && report.database.rows) || 0) + ' 行', String((report.database && report.database.tableCount) || 0) + ' 表 · schema v' + ((report.database && report.database.schemaVersion) || '—')),
+          kvRow('升级事务与切换请求', (cleared.transactionRemoved ? '升级事务已清理' : '无升级事务') + ' / ' + (cleared.switchRequestRemoved ? '切换请求已清理' : '无切换请求'), '')
+        )
+      );
+      var checks = health.checks || [];
+      if (checks.length) {
+        var checkList = h('div', { class: 'item-list' });
+        checks.forEach(function (check) {
+          var st = check.status || 'warning';
+          var stCls = st === 'ok' ? 'ok' : (st === 'error' ? 'err' : 'warn');
+          var stText = { ok: '正常', warning: '需要留意', error: '异常' }[st] || st;
+          checkList.appendChild(h('div', { class: 'item' },
+            h('div', { class: 'item-body' },
+              h('div', { class: 'item-title-row' },
+                h('h3', { class: 'item-title', text: check.label || check.id || '检查项' }),
+                h('span', { class: 'badge ' + stCls, text: stText })
+              ),
+              h('p', { class: 'item-desc', text: check.summary || '' })
+            )
+          ));
+        });
+        reportBox.appendChild(checkList);
+      }
+      reportBox.appendChild(h('p', { class: 'help', text: '下一步：建议重启服务后确认站点可访问；如健康检查有警告或异常项，可到「站点健康」查看处理建议；必要时可再次校验回滚点或从其他回滚点恢复。' }));
+      reportBox.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '查看站点健康', onclick: function () { navigate('health'); } })
+      ));
+      card.appendChild(reportBox);
     }
     card.appendChild(list);
     card.appendChild(h('div', { class: 'card-foot' },
@@ -2254,11 +2338,102 @@
     return hh * 60 + mm;
   }
 
+  function updateLocalOffsetMinutes() {
+    var offset = -new Date().getTimezoneOffset();
+    return isFinite(offset) ? offset : 0;
+  }
+
+  function updateOffsetLabel(offset) {
+    if (!offset) return 'UTC';
+    var sign = offset > 0 ? '+' : '-';
+    var abs = Math.abs(offset);
+    var hh = Math.floor(abs / 60);
+    var mm = abs % 60;
+    return 'UTC' + sign + (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+
+  function updateLocalTimeZoneLabel() {
+    var offsetLabel = updateOffsetLabel(updateLocalOffsetMinutes());
+    try {
+      var zone = Intl.DateTimeFormat().resolvedOptions().timeZone;
+      if (zone) return zone + '（' + offsetLabel + '）';
+    } catch (_) {}
+    return '本地时间（' + offsetLabel + '）';
+  }
+
+  function updateModulo7(value) {
+    return ((value % 7) + 7) % 7;
+  }
+
+  function updateFloorDiv(value, divisor) {
+    return Math.floor(value / divisor);
+  }
+
+  // UTC 周计划（ISO 星期 1..7 + 当天分钟数）→ 浏览器本地时区的等价周计划。
+  function updateUtcToLocalSchedule(win, offset) {
+    var start = typeof win.startMinute === 'number' && win.startMinute >= 0 ? Math.floor(win.startMinute) : 0;
+    var shift = updateFloorDiv(start + offset, 1440);
+    var localMinute = ((start + offset) % 1440 + 1440) % 1440;
+    var days = [];
+    (win.weekdays || []).forEach(function (day) {
+      if (typeof day === 'number' && day >= 1 && day <= 7) {
+        var localDay = updateModulo7(day - 1 + shift) + 1;
+        if (days.indexOf(localDay) < 0) days.push(localDay);
+      }
+    });
+    days.sort(function (a, b) { return a - b; });
+    return { weekdays: days, startMinute: localMinute, offsetMinutes: offset };
+  }
+
+  // 浏览器本地时区的周计划 → 存储/后端计算使用的 UTC 周计划（ISO 星期 1..7 + 当天分钟数）。
+  function updateLocalToUtcSchedule(weekdays, localStartMinute, offset) {
+    var shift = updateFloorDiv(localStartMinute - offset, 1440);
+    var utcMinute = ((localStartMinute - offset) % 1440 + 1440) % 1440;
+    var days = [];
+    (weekdays || []).forEach(function (day) {
+      if (typeof day === 'number' && day >= 1 && day <= 7) {
+        var utcDay = updateModulo7(day - 1 + shift) + 1;
+        if (days.indexOf(utcDay) < 0) days.push(utcDay);
+      }
+    });
+    days.sort(function (a, b) { return a - b; });
+    return { weekdays: days, startMinute: utcMinute };
+  }
+
+  function updateWeekdayListText(days) {
+    var sorted = (days || []).slice().sort(function (a, b) { return a - b; });
+    if (!sorted.length) return '—';
+    return sorted.map(function (day) { return UPDATE_WEEKDAY_LABELS[day - 1] || ('周' + day); }).join('、');
+  }
+
+  function formatUtcTimestamp(ms) {
+    if (typeof ms !== 'number' || ms <= 0) return '—';
+    try { return new Date(ms).toISOString().slice(0, 16).replace('T', ' ') + ' UTC'; } catch (_) { return String(ms); }
+  }
+
   function updateWindowSummary(data) {
     var w = (data && data.window) || {};
-    if (!w.enabled) return { text: '未启用（不限时间）', cls: 'muted' };
-    if (w.inWindow) return { text: '窗口开放中' + (w.windowEndsAtMs ? ' · 至 ' + formatTimestamp(w.windowEndsAtMs) : ''), cls: 'ok' };
-    return { text: '未在窗口内' + (w.nextStartAtMs ? ' · 下次 ' + formatTimestamp(w.nextStartAtMs) : ''), cls: 'muted' };
+    if (!w.enabled) {
+      return { text: '未启用（不限制时间）', localText: '未启用（不限制时间）', utcText: '', cls: 'muted' };
+    }
+    if (w.inWindow) {
+      var localEnd = formatTimestamp(w.windowEndsAtMs);
+      var utcEnd = formatUtcTimestamp(w.windowEndsAtMs);
+      return {
+        text: '窗口开放中' + (w.windowEndsAtMs ? ' · 至 ' + localEnd + '（' + utcEnd + '）' : ''),
+        localText: '窗口开放中' + (w.windowEndsAtMs ? ' · 至 ' + localEnd : ''),
+        utcText: w.windowEndsAtMs ? utcEnd : '',
+        cls: 'ok'
+      };
+    }
+    var localNext = formatTimestamp(w.nextStartAtMs);
+    var utcNext = formatUtcTimestamp(w.nextStartAtMs);
+    return {
+      text: '未在窗口内' + (w.nextStartAtMs ? ' · 下次 ' + localNext + '（' + utcNext + '）' : ''),
+      localText: '未在窗口内' + (w.nextStartAtMs ? ' · 下次 ' + localNext : ''),
+      utcText: w.nextStartAtMs ? utcNext : '',
+      cls: 'muted'
+    };
   }
 
   async function saveUpdateSettings(form) {
@@ -2278,7 +2453,7 @@
       return;
     }
     if (!(startMinute >= 0 && startMinute < 1440)) {
-      toast('维护窗口开始时间格式应为 HH:MM（UTC）', 'error');
+      toast('维护窗口开始时间格式应为 HH:MM', 'error');
       return;
     }
     if (!(duration >= 15 && duration <= 720)) {
@@ -2289,6 +2464,8 @@
       var ok = window.confirm('开启后仅在维护窗口内自动安装 security 通道的安全更新：仍强制验签、平台/版本/schema/扩展兼容门控，并在应用前自动创建升级回滚点；失败会自动回滚。确定显式开启自动安全更新？');
       if (!ok) return;
     }
+    var offset = updateLocalOffsetMinutes();
+    var utcSchedule = updateLocalToUtcSchedule(weekdays, startMinute, offset);
     state.updatesBusy = true;
     state.updatesResultError = '';
     render();
@@ -2298,8 +2475,8 @@
         autoSecurityEnabled: autoEnabled,
         maintenanceWindow: {
           enabled: !!form.windowInput.checked,
-          weekdays: weekdays,
-          startMinute: startMinute,
+          weekdays: utcSchedule.weekdays,
+          startMinute: utcSchedule.startMinute,
           durationMinutes: duration
         }
       });
@@ -2316,6 +2493,9 @@
     var settings = data.settings || {};
     var win = settings.maintenanceWindow || { enabled: false, weekdays: [6, 7], startMinute: 1080, durationMinutes: 120 };
     var summary = updateWindowSummary(data);
+    var offset = updateLocalOffsetMinutes();
+    var localWin = updateUtcToLocalSchedule(win, offset);
+    var zoneLabel = updateLocalTimeZoneLabel();
     var autoInput = h('input', { type: 'checkbox', id: 'updates-auto-security' });
     autoInput.checked = settings.autoSecurityEnabled === true;
     autoInput.disabled = !!state.updatesBusy;
@@ -2323,7 +2503,7 @@
     windowInput.checked = win.enabled === true;
     windowInput.disabled = !!state.updatesBusy;
     var selectedDays = {};
-    (win.weekdays || []).forEach(function (day) { selectedDays[day] = true; });
+    (localWin.weekdays || []).forEach(function (day) { selectedDays[day] = true; });
     var weekdayInputs = UPDATE_WEEKDAY_LABELS.map(function (label, index) {
       var box = h('input', { type: 'checkbox', id: 'updates-weekday-' + (index + 1), value: String(index + 1), 'aria-label': label });
       box.checked = !!selectedDays[index + 1];
@@ -2331,7 +2511,7 @@
       return box;
     });
     var startInput = h('input', { class: 'input', id: 'updates-window-start', type: 'time', step: '60' });
-    startInput.value = updateStartTimeText(win.startMinute);
+    startInput.value = updateStartTimeText(localWin.startMinute);
     startInput.disabled = !!state.updatesBusy;
     var durationInput = h('input', { class: 'input', id: 'updates-window-duration', type: 'number', min: '15', max: '720', step: '5' });
     durationInput.value = String(win.durationMinutes || 120);
@@ -2349,9 +2529,17 @@
       }
     });
     saveBtn.disabled = !!state.updatesBusy;
+    var localWinText = win.enabled
+      ? (updateWeekdayListText(localWin.weekdays) + ' · ' + updateStartTimeText(localWin.startMinute) + ' 开始 · 持续 ' + (win.durationMinutes || 120) + ' 分钟')
+      : '未启用';
+    var utcWinText = win.enabled
+      ? (updateWeekdayListText(win.weekdays) + ' · ' + updateStartTimeText(win.startMinute) + ' UTC · 持续 ' + (win.durationMinutes || 120) + ' 分钟')
+      : '未启用（不限制时间）';
     var settingsRows = h('dl', { class: 'rows' },
       kvRow('自动安全更新', settings.autoSecurityEnabled ? '已开启（仅 security 通道）' : '已关闭（默认）', '需前端手动确认 stable 更新'),
-      kvRow('维护窗口（UTC）', win.enabled ? (summary.text) : '未启用', win.enabled ? '周一~周日 ' + UPDATE_WEEKDAY_LABELS.join('/') + ' · 开始 ' + updateStartTimeText(win.startMinute) + ' · 持续 ' + (win.durationMinutes || 120) + ' 分钟' : '未启用时自动安全更新不受时间窗口限制')
+      kvRow('维护窗口（本地时间）', localWinText, zoneLabel),
+      kvRow('UTC 等价计划', utcWinText, '存储与后端计算保持 UTC'),
+      kvRow('窗口状态', win.enabled ? summary.text : '未启用（不限制时间）', summary.cls === 'ok' ? '窗口开放中' : '')
     );
     var lastAuto = (data.autoUpdate && data.autoUpdate.lastAttempt) || null;
     if (lastAuto) {
@@ -2368,7 +2556,7 @@
       h('div', { class: 'item-title-row' },
         h('h2', { class: 'card-title', text: '自动安全更新与维护窗口' }),
         h('span', { class: 'badge ' + (settings.autoSecurityEnabled ? 'warn' : 'muted'), text: settings.autoSecurityEnabled ? '自动安全更新已开启' : '默认关闭' }),
-        h('span', { class: 'badge ' + summary.cls, text: summary.text })
+        h('span', { class: 'badge ' + summary.cls, text: summary.localText })
       ),
       h('p', { class: 'card-desc', text: '自动安全更新默认关闭，只有实例管理员可以显式开启；开启后永远只自动安装 security 通道的安全更新，且仍执行完整前置门控（验签/平台/降级/最低来源版本/schema/扩展兼容）、升级锁、维护模式与升级前自动回滚点；功能与 stable 更新永远手动确认。' }),
       settingsRows,
@@ -2380,11 +2568,11 @@
       h('div', { class: 'field' },
         h('label', { class: 'check', for: 'updates-window-enabled' }, windowInput,
           h('span', { text: '仅在维护窗口内允许自动安全更新' })),
-        h('span', { class: 'help', text: '维护窗口按 UTC 周计划计算（可跨午夜），只约束自动安全更新；手动升级与本地操作仍可随时执行。' })
+        h('span', { class: 'help', text: '维护窗口按 UTC 周计划存储与计算（可跨午夜）；表单按浏览器本地时区填写并自动换算为 UTC，只约束自动安全更新；手动升级与本地操作仍可随时执行。' })
       ),
       h('div', { class: 'field-grid' },
         h('div', { class: 'field' },
-          h('label', { text: '星期（UTC）' }),
+          h('label', { text: '星期（本地时间）' }),
           h('div', { class: 'agent-tool-calls' }, UPDATE_WEEKDAY_LABELS.map(function (label, index) {
             return h('label', { class: 'check', for: 'updates-weekday-' + (index + 1) },
               weekdayInputs[index],
@@ -2392,9 +2580,9 @@
           }))
         ),
         h('div', { class: 'field' },
-          h('label', { for: 'updates-window-start', text: '开始时间（UTC）' }),
+          h('label', { for: 'updates-window-start', text: '开始时间（本地时间）' }),
           startInput,
-          h('span', { class: 'help', text: '例如 18:00 UTC 表示当天 18:00 开始。' })
+          h('span', { class: 'help', text: '按浏览器本地时区（' + zoneLabel + '）填写，保存时自动换算为 UTC 周计划。' })
         ),
         h('div', { class: 'field' },
           h('label', { for: 'updates-window-duration', text: '持续时长（分钟）' }),

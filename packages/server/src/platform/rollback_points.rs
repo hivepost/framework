@@ -690,6 +690,8 @@ fn is_excluded_rel(rel: &str) -> bool {
         || rel == "data/ops/rollback-key.tmp"
         || rel == "data/ops/upgrade-transaction.json"
         || rel == "data/ops/upgrade-transaction.json.tmp"
+        || rel == "data/ops/upgrade-switch-request.json"
+        || rel == "data/ops/upgrade-switch-request.json.tmp"
 }
 
 fn walk_site_files(
@@ -1360,6 +1362,32 @@ async fn restore_point(
     let result = restore_point_inner(&state, &point_id).await;
     match result {
         Ok(restored) => {
+            // 恢复成功后清理升级事务与待处理切换请求（避免旧事务/旧请求继续驱动发布切换）。
+            let (upgrade_tx_removed, switch_request_removed) =
+                super::updates::clear_upgrade_state_after_restore(&state.data_dir);
+            // 恢复后健康检查摘要（复用站点健康/应用后健康检查语义，不回显敏感值）。
+            let health = super::updates::restore_health_summary(&state).await;
+            let health_status = health
+                .get("status")
+                .and_then(Value::as_str)
+                .unwrap_or("warning")
+                .to_string();
+            let health_checks = health
+                .get("checks")
+                .and_then(Value::as_array)
+                .map(Vec::len)
+                .unwrap_or(0);
+            let health_failed_checks: Vec<String> = health
+                .get("checks")
+                .and_then(Value::as_array)
+                .map(|items| {
+                    items
+                        .iter()
+                        .filter(|item| item["status"] == "error")
+                        .filter_map(|item| item["id"].as_str().map(str::to_string))
+                        .collect()
+                })
+                .unwrap_or_default();
             audit_rollback(
                 &state,
                 &session,
@@ -1372,6 +1400,12 @@ async fn restore_point(
                     "filesRemoved": restored.files_removed,
                     "dbRows": restored.db_rows,
                     "dbTables": restored.db_tables,
+                    "healthStatus": health_status,
+                    "healthFailedChecks": health_failed_checks,
+                    "healthCheckCount": health_checks,
+                    "upgradeTransactionRemoved": upgrade_tx_removed,
+                    "switchRequestRemoved": switch_request_removed,
+                    "restartRecommended": true,
                     "durationMs": started.elapsed().as_millis() as u64,
                 }),
             )
@@ -1388,6 +1422,12 @@ async fn restore_point(
                         "rows": restored.db_rows,
                     },
                     "maintenanceRestored": true,
+                    "health": health,
+                    "upgradeCleared": {
+                        "transactionRemoved": upgrade_tx_removed,
+                        "switchRequestRemoved": switch_request_removed,
+                    },
+                    "restartRecommended": true,
                 },
                 "rollback": summary(&state.data_dir),
             }))
@@ -1497,8 +1537,6 @@ async fn restore_point_inner(
         };
     // 6) 还原恢复前的维护模式状态（文件/数据库快照里的旧状态不生效）。
     restore_maintenance();
-    // 7) 旧升级事务的待切换请求随恢复失效，避免 watcher 在恢复后误切换发布。
-    super::updates::remove_switch_request(&state.data_dir);
     Ok(RestoreOutcome {
         files_restored: opened.files.len(),
         files_removed,

@@ -430,6 +430,31 @@ non-instance-admins.
   marking notices read and after a restart. The Updates page also schedules a
   refresh when an automatic switch request is pending.
 
+- Rollback restore hardening and local-time maintenance window (upgrade system
+  stage 4G-3): rollback point restore now clears the current upgrade
+  transaction and pending switch request (switch requests are excluded from
+  rollback snapshots), returns a post-restore health summary
+  (`restored.health`: overall status, per-check status/summary for site
+  config/state/plugins/themes plus the sanitized site health checks, failed
+  check ids, `restartRecommended`), and reports
+  `upgradeCleared: { transactionRemoved, switchRequestRemoved }`. The restore
+  audit `system.upgrade.rollback` records `healthStatus`,
+  `healthFailedChecks`, `healthCheckCount`, `upgradeTransactionRemoved`,
+  `switchRequestRemoved` and `restartRecommended` without sensitive values.
+  The console restore confirmation explains database/site-file restore,
+  `current` release realignment, transaction/request cleanup and the restart
+  recommendation; the Rollback points card marks the point linked to the
+  current upgrade transaction, offers a one-click restore action for upgrade
+  points, and renders the restore result with health checks and next steps.
+  The maintenance window is still stored and evaluated in UTC (API
+  unchanged), but the console shows configured weekdays/start/duration and
+  the active/next window in the browser local timezone with UTC equivalents;
+  the settings form edits in local time and converts back to a UTC weekly
+  schedule on save (handling day rollover; conversion uses the current
+  browser UTC offset while the stored UTC plan stays authoritative). Chinese
+  and English copy is updated; unit tests cover UTC window state/next bounds
+  and invalid windows, and integration tests cover restore health/audit/cleanup.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -675,6 +700,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **自动安全更新闭环到 switched（升级系统 4G-1）**：`update.auto` 应用成功（事务 `applied`、`trigger: auto`、`channel: security`、部署形态 `site`）后，ops 进程原子写入 `data/ops/upgrade-switch-request.json`（schema 1、0600，含事务令牌、目标版本、`requestedAtMs`、来源 `auto`）。服务端启动平台路由后挂载轻量 watcher（轮询间隔由 `HIVEPOST_SWITCH_REQUEST_POLL_MS` 控制，默认 2000ms，`0` 关闭供测试使用）：仅当请求与当前事务匹配（阶段 `applied`、`trigger: auto`、`security` 通道、令牌与目标版本一致、部署形态为站点目录、24 小时内未过期）时消费请求（先删除请求防重入），以系统会话（`actorType: system`、`auto: true`、固定请求 id `auto-switch-request`）调用与 `POST /api/console/updates/upgrade/switch` 相同的切换实现：Unix 自重启 / Windows updater helper，新进程启动时 `finalize_restart_on_boot` 收尾到 `restarted`（审计 `stage: restarted` 且 `trigger: auto`、`auto: true`）。无效/过期/部署形态不符/不匹配请求删除并审计 `system.upgrade.switch-request`（failure），不重试、不改动事务；切换失败保留 `applied` 并留下切换失败审计；应用失败回滚、取消、新的升级准备、手动切换、启动收尾与回滚点恢复都会清理或使旧请求失效。`GET /api/console/updates` 的 `upgrade.switchRequest` 暴露待切换请求摘要（不回显令牌），更新页显示「已请求切换重启」状态；集成测试 `tests/upgrade_switch_request.rs` 覆盖无效/过期/不匹配请求丢弃与审计、有效请求触发真实切换重启并由新进程系统身份收尾，`tests/upgrade_auto.rs` 断言切换请求文件（schema/0600/令牌/字段）以及关闭/非 security/错签名路径不产生请求。
 
 **更新导航红点与待切换发布提示（升级系统 4G-2）**：新增轻量接口 `GET /api/console/updates/badge`（仅实例管理员，普通成员 403），并在 `GET /api/console/overview` 内嵌 `updateBadge`：返回是否有可用更新（含版本）/被阻断更新（含阻断数）/待切换发布（事务 `applied`）/待重启（事务 `switched`）/待处理切换请求/升级事务阶段与目标版本/未读更新提醒数/关注计数与色调，不泄露令牌、密钥或路径。控制台侧栏「系统 → 更新」显示红色/警示数字徽标；控制台任意页面顶部在有待切换/待重启发布时显示醒目横幅与「前往更新页」入口；进入控制台、进入更新页、执行更新/回滚/扩展动作、标记提醒已读与重启收尾后都会刷新徽标；更新页在存在待处理自动切换请求时自动定时刷新。补中英词条与 CSS。
+
+**回滚入口强化与维护窗口本地时区显示（升级系统 4G-3）**：回滚点恢复成功后清理当前升级事务与待处理切换请求（切换请求同样从回滚点快照排除），响应 `restored.health` 返回恢复后健康检查摘要（总体状态、站点配置/状态/插件/主题检查 + 脱敏后的站点健康检查项、`failedChecks`、`restartRecommended`，不回显连接串/口令/密钥/路径），`restored.upgradeCleared` 返回 `{ transactionRemoved, switchRequestRemoved }`；审计 `system.upgrade.rollback` 的 restore 记录新增 `healthStatus`、`healthFailedChecks`、`healthCheckCount`、`upgradeTransactionRemoved`、`switchRequestRemoved`、`restartRecommended`。控制台恢复确认对话框改用明确的分项确认（数据库/站点文件/`current` 发布对齐/清理事务与待切换请求/重启建议）；回滚点卡标记「当前升级事务回滚点」，升级回滚点提供「一键恢复升级前状态」，恢复后展示恢复结果、健康检查与下一步指引；升级准备卡同步展示关联回滚点并提示恢复入口。维护窗口存储与后端计算保持 UTC（API 不变），控制台将配置的星期/开始时间/时长与「窗口开放中/下次窗口」按浏览器本地时区显示并同时标注 UTC 等价值；设置表单按本地时区填写、保存时换算回 UTC 周计划（正确处理跨日与星期位移；换算使用当前浏览器偏移，存储的 UTC 计划始终为准）；补中英词条；后端窗口计算单测与回滚点恢复健康检查/审计/清理请求测试覆盖。
 
 ### CI 与发布
 
