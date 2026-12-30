@@ -556,3 +556,6 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
 .agent-sched-form .field:first-child { margin-top: 10px; }
 .agent-sched-form .textarea { min-height: 66px; }
 .bridge-token { margin-top: 6px; }
+.field-inline { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
+.field-inline .select { width: auto; min-width: 150px; }
+.update-notes { margin: 6px 0 0; white-space: pre-line; color: var(--ink-2); line-height: 1.6; }

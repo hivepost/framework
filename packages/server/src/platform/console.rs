@@ -61,6 +61,9 @@ struct ConsoleSettingsFile {
     /// Agent 模型网关配置（API Key 只写不回显；OpenAI 兼容 `/chat/completions`）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     model_gateway: Option<ModelGatewayConfig>,
+    /// 升级更新偏好（当前仅更新通道 `stable` / `security`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    updates: Option<super::updates::UpdateSettings>,
 }
 
 fn default_schema() -> u32 {
@@ -109,6 +112,27 @@ pub(crate) fn save_model_gateway_config(
 /// 读取已保存的定时备份计划（未配置时返回默认关闭值）。
 pub(crate) fn saved_backup_schedule(data_dir: &Path) -> BackupScheduleConfig {
     load_settings(data_dir).backup_schedule.unwrap_or_default()
+}
+
+/// 读取已保存的更新通道（缺省或非法时回退 `stable`）。
+pub(crate) fn saved_update_channel(data_dir: &Path) -> String {
+    load_settings(data_dir)
+        .updates
+        .map(|value| value.channel)
+        .filter(|channel| {
+            hivepost_host::update_manifest::UPDATE_CHANNELS.contains(&channel.as_str())
+        })
+        .unwrap_or_else(|| "stable".to_string())
+}
+
+/// 保存更新通道（保留其它设置项；Unix 0600）。
+pub(crate) fn save_update_channel(data_dir: &Path, channel: &str) -> Result<(), String> {
+    let mut next = load_settings(data_dir);
+    next.schema = CONSOLE_SETTINGS_SCHEMA;
+    next.updates = Some(super::updates::UpdateSettings {
+        channel: channel.to_string(),
+    });
+    save_settings(data_dir, &next)
 }
 
 fn validate_site_name(raw: &str) -> Result<Option<String>, String> {

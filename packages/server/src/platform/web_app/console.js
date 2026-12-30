@@ -21,6 +21,7 @@
     tasks: { title: '任务', section: '系统' },
     events: { title: '事件', section: '系统' },
     health: { title: '站点健康', section: '系统' },
+    updates: { title: '更新', section: '系统' },
     audit: { title: '审计', section: '系统' }
   };
   var NAV = [
@@ -39,6 +40,7 @@
     audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.2 2.8 7.2 7 9 4.2-1.8 7-4.8 7-9V6z"/><path d="M9 12h6M9 9h6M9 15h4"/></svg>',
     health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
     tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    updates: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 19h16"/></svg>',
     events: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a8 8 0 0 1 16 0"/><path d="M7.5 11a4.5 4.5 0 0 1 9 0"/><circle cx="12" cy="11" r="1.4"/><path d="M12 13v7"/></svg>',
     tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
     agent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="12" cy="3" r="1"/><path d="M9 12.5h.01M15 12.5h.01"/><path d="M9.5 16h5"/></svg>',
@@ -79,6 +81,11 @@
     healthError: '',
     tasks: null,
     tasksError: '',
+    updates: null,
+    updatesError: '',
+    updatesResultError: '',
+    updatesBusy: false,
+    updatesManifestText: '',
     events: null,
     eventsError: '',
     audit: null,
@@ -322,6 +329,7 @@
   }
   async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
   async function loadTasks() { state.tasks = await api('GET', '/api/console/tasks'); }
+  async function loadUpdates() { state.updates = await api('GET', '/api/console/updates'); }
   async function loadEvents() { state.events = await api('GET', '/api/console/events'); }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
@@ -387,6 +395,15 @@
         state.healthError = '';
         await loadHealth();
       }
+      else if (route === 'health') {
+        state.healthError = '';
+        await loadHealth();
+      }
+      else if (route === 'updates') {
+        state.updatesError = '';
+        state.updatesResultError = '';
+        await loadUpdates();
+      }
       else if (route === 'tasks') {
         state.tasksError = '';
         await loadTasks();
@@ -450,7 +467,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'updates' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -555,6 +572,7 @@
     if (state.route === 'tasks') return viewTasks();
     if (state.route === 'events') return viewEvents();
     if (state.route === 'health') return viewHealth();
+    if (state.route === 'updates') return viewUpdates();
     if (state.route === 'audit') return viewAudit();
     return viewOverview();
   }
@@ -1253,6 +1271,220 @@
       h('p', { class: 'card-desc', text: '共 ' + checks.length + ' 项；警告项不阻断服务，异常项建议立即处理。' }),
       list
     ));
+    return wrap;
+  }
+
+  /* -------------------- 视图：更新 -------------------- */
+
+  async function runUpdateCheck(manifest) {
+    if (state.updatesBusy) return;
+    state.updatesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      var body = {};
+      var channelSelect = document.getElementById('updates-channel');
+      if (channelSelect && channelSelect.value) body.channel = channelSelect.value;
+      if (manifest) body.manifest = manifest;
+      state.updates = await api('POST', '/api/console/updates/check', body);
+      if (manifest) state.updatesManifestText = '';
+    } catch (err) {
+      var message = err && err.message ? err.message : String(err);
+      if (err && err.code) message += '（' + err.code + '）';
+      state.updatesResultError = message;
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.updatesBusy = false;
+    render();
+  }
+
+  function checkOfflineManifest() {
+    var raw = (state.updatesManifestText || '').trim();
+    if (!raw) {
+      state.updatesResultError = '请先粘贴离线更新清单 JSON。';
+      render();
+      return;
+    }
+    var parsed;
+    try {
+      parsed = JSON.parse(raw);
+    } catch (_) {
+      state.updatesResultError = '离线更新清单不是合法 JSON。';
+      render();
+      return;
+    }
+    runUpdateCheck(parsed);
+  }
+
+  function updateStatusInfo(status) {
+    if (status === 'available') return ['可更新', 'ok'];
+    if (status === 'blocked') return ['被阻断', 'warn'];
+    if (status === 'up-to-date') return ['已是最新', 'ok'];
+    return [status || '—', 'muted'];
+  }
+
+  function blockerLabel(blocker) {
+    var kind = blocker.kind === 'app' ? '应用' : '插件';
+    return kind + ' ' + (blocker.id || '—') + ' v' + (blocker.version || '?') + ' 要求 ' + (blocker.requirement || '—');
+  }
+
+  function viewUpdates() {
+    var wrap = h('div', null, pageHead('系统', '更新', '检查可用更新、校验更新清单签名与兼容性；当前版本只做发现与校验，下载、安装、回滚与重启切换在后续版本开放。'));
+    if (state.updatesError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesError }));
+    if (state.updatesResultError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesResultError }));
+    var data = state.updates;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在读取更新状态…'));
+      return wrap;
+    }
+    var trust = data.trustRoot || {};
+    var feed = data.feed || {};
+    var channelSelect = h('select', { class: 'select', id: 'updates-channel' },
+      (data.channels || []).map(function (id) {
+        var option = h('option', { value: id, text: id === 'security' ? '安全更新（security）' : '稳定版（stable）' });
+        if (id === data.channel) option.selected = true;
+        return option;
+      }));
+    var checkBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: state.updatesBusy ? '正在检查…' : '检查更新',
+      onclick: function () { if (!state.updatesBusy) runUpdateCheck(null); }
+    });
+    checkBtn.disabled = !!state.updatesBusy;
+
+    var dl = h('dl', { class: 'rows' },
+      kvRow('当前版本', 'v' + (data.currentVersion || '—'), data.platform || ''),
+      kvRow('站点数据 schema', 'v' + (data.siteSchema || '—'), '程序支持 v' + (data.supportedSiteSchema || '—')),
+      kvRow('更新通道', data.channel || 'stable', data.channel === 'security' ? '安全更新' : '稳定版'),
+      kvRow('更新签名信任根', trust.configured ? '已配置（' + (trust.keyCount || 0) + ' 把公钥）' : '未配置', trust.env || ''),
+      kvRow('官方更新源', feed.configured ? '已配置' : '未配置', feed.configured ? '' : '可导入离线清单'),
+      kvRow('自动更新', '默认关闭', '本版本未开放自动安装')
+    );
+    if ((trust.fingerprints || []).length) {
+      dl.appendChild(h('div', { class: 'row' },
+        h('dt', { text: '密钥指纹' }),
+        h('dd', null, h('code', { class: 'mono', text: trust.fingerprints.join(' ') }))
+      ));
+    }
+    wrap.appendChild(h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '当前站点' }),
+        h('span', { class: 'badge ' + (trust.configured ? 'ok' : 'warn'), text: trust.configured ? '验签已就绪' : '缺少信任根' })
+      ),
+      h('p', { class: 'card-desc', text: '更新源只认官方签名源与手动离线清单：更新清单必须由受信任的官方更新公钥签名，验签失败一律拒绝。' }),
+      dl,
+      h('div', { class: 'card-foot' },
+        h('label', { class: 'field-inline', for: 'updates-channel' }, h('span', { text: '通道' }), channelSelect),
+        h('span', { class: 'spacer' }),
+        checkBtn
+      )
+    ));
+
+    var offlineArea = h('textarea', {
+      class: 'input textarea mono', id: 'updates-manifest', rows: '5',
+      placeholder: '在此粘贴离线更新清单 JSON（含 signature 字段）',
+      spellcheck: 'false',
+      oninput: function (ev) { state.updatesManifestText = ev.target.value; }
+    });
+    offlineArea.value = state.updatesManifestText || '';
+    var offlineBtn = h('button', { class: 'btn btn-sm', type: 'button', text: '校验离线清单', onclick: checkOfflineManifest });
+    offlineBtn.disabled = !!state.updatesBusy;
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '离线更新清单' }),
+      h('p', { class: 'card-desc', text: '内网或无外网环境可粘贴官方签发的更新清单；同样强制验签、降级/最低来源版本、schema 与扩展兼容门控。' }),
+      offlineArea,
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '不会执行未签名或验签失败的清单' }),
+        h('span', { class: 'spacer' }),
+        offlineBtn
+      )
+    ));
+
+    var last = data.lastCheck || null;
+    if (!last) {
+      wrap.appendChild(h('section', { class: 'card' },
+        h('h2', { class: 'card-title', text: '最近检查' }),
+        h('p', { class: 'card-desc', text: '尚未检查更新。配置官方源后点击「检查更新」，或在下方粘贴离线清单。' })
+      ));
+    } else {
+      var info = updateStatusInfo(last.status);
+      var m = last.manifest || {};
+      var pkg = m.package || {};
+      var resultDl = h('dl', { class: 'rows' },
+        kvRow('检查结果', info[0], (last.source === 'offline' ? '离线清单' : '官方源') + ' · 通道 ' + (last.channel || '—')),
+        kvRow('检查时间', formatTimestamp(last.checkedAtMs)),
+        kvRow('当前版本 → 目标版本', 'v' + (last.currentVersion || '—') + ' → v' + (m.version || '—')),
+        kvRow('更新包大小', formatBytes(pkg.sizeBytes)),
+        kvRow('发布时间', m.publishedAt || '—'),
+        kvRow('签名密钥指纹', last.keyFingerprint || '—')
+      );
+      if (pkg.sha256) {
+        resultDl.appendChild(h('div', { class: 'row' },
+          h('dt', { text: '更新包 SHA-256' }),
+          h('dd', null, h('code', { class: 'mono', text: pkg.sha256 }))
+        ));
+      }
+      var resultCard = h('section', { class: 'card' },
+        h('div', { class: 'item-title-row' },
+          h('h2', { class: 'card-title', text: '最近检查' }),
+          h('span', { class: 'badge ' + info[1], text: info[0] })
+        ),
+        resultDl
+      );
+      if (last.status === 'available') {
+        resultCard.appendChild(h('div', { class: 'notice', text: '该版本可更新且已通过签名与兼容性校验。下载、暂存、安装与回滚将在后续升级引擎中开放。' }));
+      } else if (last.status === 'blocked') {
+        resultCard.appendChild(h('div', { class: 'notice warn', text: '存在与目标版本不兼容的已安装扩展，升级已被阻断；请先处理下方阻断项。' }));
+      }
+      if (m.releaseNotes) {
+        resultCard.appendChild(h('h3', { class: 'item-title', text: '更新日志' }));
+        resultCard.appendChild(h('p', { class: 'update-notes', text: m.releaseNotes }));
+      }
+      var checks = last.checks || [];
+      if (checks.length) {
+        var checkList = h('div', { class: 'item-list' });
+        checks.forEach(function (check) {
+          checkList.appendChild(h('div', { class: 'item' },
+            h('div', { class: 'item-body' },
+              h('div', { class: 'item-title-row' },
+                h('h3', { class: 'item-title', text: check.label || check.id || '检查项' }),
+                h('span', { class: 'badge ' + (check.ok ? 'ok' : 'err'), text: check.ok ? '通过' : '未通过' })
+              ),
+              h('p', { class: 'item-desc', text: check.detail || '' })
+            )
+          ));
+        });
+        resultCard.appendChild(h('h3', { class: 'item-title', text: '兼容性检查' }));
+        resultCard.appendChild(checkList);
+      }
+      var blockers = last.blockers || [];
+      if (blockers.length) {
+        var blockerList = h('div', { class: 'item-list' });
+        blockers.forEach(function (blocker) {
+          blockerList.appendChild(h('div', { class: 'item' },
+            h('div', { class: 'item-body' },
+              h('div', { class: 'item-title-row' },
+                h('h3', { class: 'item-title', text: blockerLabel(blocker) }),
+                h('span', { class: 'badge err', text: '不兼容' })
+              )
+            )
+          ));
+        });
+        resultCard.appendChild(h('h3', { class: 'item-title', text: '阻断项' }));
+        resultCard.appendChild(blockerList);
+      }
+      wrap.appendChild(resultCard);
+    }
+
+    var lastError = data.lastError || null;
+    if (lastError) {
+      wrap.appendChild(h('section', { class: 'card' },
+        h('div', { class: 'item-title-row' },
+          h('h2', { class: 'card-title', text: '最近一次失败' }),
+          h('span', { class: 'badge err', text: lastError.code || '错误' })
+        ),
+        h('p', { class: 'card-desc', text: (lastError.message || '') + ' · ' + formatTimestamp(lastError.atMs) })
+      ));
+    }
     return wrap;
   }
 

@@ -1197,6 +1197,27 @@ pub fn parse_app_manifest(bytes: &[u8]) -> Result<AppManifest, PlatformError> {
     Ok(manifest)
 }
 
+/// 判断给定平台版本（`M.m.p`）是否落在清单 `platformVersion` 区间内（升级兼容门控用）。
+/// 区间或版本非法时返回 `false`（fail-closed）。
+pub fn platform_version_allows(platform_version: &str, host_version: &str) -> bool {
+    let (lower, upper) = match parse_platform_range(platform_version.trim()) {
+        Ok(value) => value,
+        Err(_) => return false,
+    };
+    let Some(host) = parse_version_triple(host_version.trim()) else {
+        return false;
+    };
+    if compare_version(&host, &lower) == Ordering::Less {
+        return false;
+    }
+    if let Some(upper) = upper {
+        if compare_version(&host, &upper) != Ordering::Less {
+            return false;
+        }
+    }
+    true
+}
+
 pub fn compare_version(left: &[u32; 3], right: &[u32; 3]) -> Ordering {
     left.cmp(right)
 }

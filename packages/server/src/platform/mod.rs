@@ -30,6 +30,7 @@ pub mod site_backup;
 pub mod smtp;
 pub mod tasks;
 pub mod totp;
+pub mod updates;
 pub mod web;
 pub mod workspace;
 pub mod workspace_e2ee;

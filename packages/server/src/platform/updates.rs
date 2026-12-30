@@ -1,0 +1,1167 @@
+//! 升级系统 · 更新检查与兼容门控（§4.4 更新契约 / 发现更新 / 前置兼容判定）：
+//!
+//! - 更新源只认官方签名源或手动离线清单：更新清单必须用受信任的官方更新公钥
+//!   （`HIVEPOST_UPDATE_PUBLIC_KEY`，可逗号分隔多把）验签，验签失败一律拒绝（`update.signature`）；
+//! - 控制台接口（仅实例管理员 + CSRF，由保护路由守卫强制）：
+//!   - `GET /api/console/updates`：当前版本、站点 schema、平台、通道、信任根与官方源配置状态、
+//!     最近检查结果/错误（`data/ops/update-state.json`，0600、原子写）；
+//!   - `POST /api/console/updates/check`：`{ channel?, manifest? }`，离线清单优先，否则从
+//!     `HIVEPOST_UPDATE_FEED_URL` 拉取；依次做验签 → 通道/平台 → 降级/最低来源版本 →
+//!     站点 schema（超前 fail-closed、schemaRange 门控）→ 已安装扩展兼容（插件 `hostVersion`、
+//!     平台应用 `platformVersion`）；通过且无阻断时状态 `available`，有扩展阻断时 `blocked`；
+//! - 审计 `system.update.check`（成功/拒绝均记元信息，不含清单正文与任何密钥）；
+//! - 新版本首次可用时发布宿主事件 `system.upgrade.available`（复用事件总线与升级通知订阅），
+//!   同一版本只公告一次；
+//! - 本切片只做发现与校验：下载/暂存/应用/回滚/重启与自动安装留在后续切片。
+
+use super::apps::manifest::platform_version_allows;
+use super::auth::PlatformSession;
+use super::events;
+use super::logging::RequestContext;
+use super::site_backup;
+use super::web::PlatformWebState;
+use super::workspace::{json_error, with_kernel};
+use axum::body::Bytes;
+use axum::extract::State;
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use hivepost_core::manifest::VersionReq;
+use hivepost_host::site::SiteLayout;
+use hivepost_host::site_upgrade::{load_site_state, SITE_STATE_SCHEMA};
+use hivepost_host::update_manifest::{
+    compare_versions, current_platform, verify_update_manifest, UpdateManifest,
+};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+use std::cmp::Ordering;
+use std::env;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{TcpStream, ToSocketAddrs};
+use std::path::{Path, PathBuf};
+use std::time::{Duration, Instant};
+
+const STATE_REL: &str = "ops/update-state.json";
+const STATE_SCHEMA: u32 = 1;
+const MAX_STATE_BYTES: u64 = 256 * 1024;
+const MAX_FEED_BYTES: usize = 128 * 1024;
+const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
+const MAX_TRUST_KEYS: usize = 4;
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
+const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
+pub const UPDATE_TRUST_KEY_ENV: &str = "HIVEPOST_UPDATE_PUBLIC_KEY";
+pub const UPDATE_FEED_URL_ENV: &str = "HIVEPOST_UPDATE_FEED_URL";
+const AUDIT_ACTION: &str = "system.update.check";
+
+pub fn console_routes() -> Router<PlatformWebState> {
+    Router::new()
+        .route("/api/console/updates", get(updates_get))
+        .route("/api/console/updates/check", post(updates_check))
+}
+
+/// 控制台设置里的更新偏好（`console/settings.json` 的 `updates` 字段，当前仅通道）。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct UpdateSettings {
+    pub channel: String,
+}
+
+/* -------------------- 配置来源（环境变量） -------------------- */
+
+/// 受信任的官方更新签名公钥（SPKI base64url；逗号分隔，最多 4 把）。
+pub fn update_trust_keys() -> Vec<String> {
+    env::var(UPDATE_TRUST_KEY_ENV)
+        .ok()
+        .map(|raw| {
+            raw.split(',')
+                .map(str::trim)
+                .filter(|item| !item.is_empty())
+                .take(MAX_TRUST_KEYS)
+                .map(str::to_string)
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn update_feed_url() -> Option<String> {
+    env::var(UPDATE_FEED_URL_ENV)
+        .ok()
+        .map(|raw| raw.trim().to_string())
+        .filter(|raw| parse_http_url(raw).is_some())
+}
+
+fn key_fingerprints(keys: &[String]) -> Vec<String> {
+    keys.iter()
+        .map(|key| {
+            hivepost_core::publisher::key_fingerprint(key.trim())
+                .unwrap_or_else(|| hivepost_core::digest::content_sha256_hex(key.trim().as_bytes()))
+        })
+        .collect()
+}
+
+/* -------------------- 持久化状态（data/ops/update-state.json） -------------------- */
+
+#[derive(Debug, Clone, Default)]
+struct UpdateStateFile {
+    last_check: Option<Value>,
+    last_error: Option<Value>,
+    announced_version: Option<String>,
+}
+
+fn state_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(STATE_REL)
+}
+
+fn load_state(data_dir: &Path) -> UpdateStateFile {
+    let path = state_path(data_dir);
+    let Ok(meta) = fs::metadata(&path) else {
+        return UpdateStateFile::default();
+    };
+    if meta.len() > MAX_STATE_BYTES {
+        return UpdateStateFile::default();
+    }
+    let Ok(raw) = fs::read_to_string(&path) else {
+        return UpdateStateFile::default();
+    };
+    let Ok(value) = serde_json::from_str::<Value>(&raw) else {
+        return UpdateStateFile::default();
+    };
+    if value.get("schema").and_then(Value::as_u64) != Some(u64::from(STATE_SCHEMA)) {
+        return UpdateStateFile::default();
+    }
+    UpdateStateFile {
+        last_check: value.get("lastCheck").cloned().filter(Value::is_object),
+        last_error: value.get("lastError").cloned().filter(Value::is_object),
+        announced_version: value
+            .get("announcedVersion")
+            .and_then(Value::as_str)
+            .map(str::to_string),
+    }
+}
+
+fn save_state(data_dir: &Path, state: &UpdateStateFile) -> Result<(), String> {
+    let path = state_path(data_dir);
+    let Some(parent) = path.parent() else {
+        return Err("更新状态路径非法".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建更新状态目录失败：{e}"))?;
+    let mut object = serde_json::Map::new();
+    object.insert("schema".to_string(), json!(STATE_SCHEMA));
+    if let Some(check) = &state.last_check {
+        object.insert("lastCheck".to_string(), check.clone());
+    }
+    if let Some(error) = &state.last_error {
+        object.insert("lastError".to_string(), error.clone());
+    }
+    if let Some(version) = &state.announced_version {
+        object.insert("announcedVersion".to_string(), json!(version));
+    }
+    let body = serde_json::to_vec(&Value::Object(object))
+        .map_err(|e| format!("序列化更新状态失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &body).map_err(|e| format!("写入更新状态失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("替换更新状态失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/* -------------------- 站点现状（schema / 超前判定） -------------------- */
+
+struct SiteFacts {
+    schema: u32,
+    supported_schema: u32,
+    ahead: bool,
+    state_error: bool,
+}
+
+fn site_facts(data_dir: &Path) -> SiteFacts {
+    let supported_schema = SITE_STATE_SCHEMA;
+    let Some(root) = site_backup::site_root_from_data_dir(data_dir) else {
+        return SiteFacts {
+            schema: supported_schema,
+            supported_schema,
+            ahead: false,
+            state_error: false,
+        };
+    };
+    let layout = SiteLayout::new(root);
+    match load_site_state(&layout) {
+        Ok(Some(state)) => SiteFacts {
+            schema: state.schema,
+            supported_schema,
+            ahead: state.schema > supported_schema,
+            state_error: false,
+        },
+        Ok(None) => SiteFacts {
+            schema: supported_schema,
+            supported_schema,
+            ahead: false,
+            state_error: false,
+        },
+        Err(_) => SiteFacts {
+            schema: supported_schema,
+            supported_schema,
+            ahead: false,
+            state_error: true,
+        },
+    }
+}
+
+/* -------------------- 视图 -------------------- */
+
+fn require_admin(session: &PlatformSession) -> Result<(), Response> {
+    if session.instance_admin {
+        Ok(())
+    } else {
+        Err(json_error(
+            StatusCode::FORBIDDEN,
+            "console.forbidden",
+            "仅实例管理员可管理站点更新",
+        ))
+    }
+}
+
+fn build_view(
+    data_dir: &Path,
+    channel: &str,
+    keys: &[String],
+    feed_configured: bool,
+    state: &UpdateStateFile,
+) -> Value {
+    let facts = site_facts(data_dir);
+    let fingerprints = key_fingerprints(keys);
+    json!({
+        "currentVersion": env!("CARGO_PKG_VERSION"),
+        "siteSchema": facts.schema,
+        "supportedSiteSchema": facts.supported_schema,
+        "siteStateError": facts.state_error,
+        "platform": current_platform(),
+        "channel": channel,
+        "channels": hivepost_host::update_manifest::UPDATE_CHANNELS,
+        "trustRoot": {
+            "configured": !keys.is_empty(),
+            "keyCount": keys.len(),
+            "fingerprints": fingerprints,
+            "env": UPDATE_TRUST_KEY_ENV,
+        },
+        "feed": {
+            "configured": feed_configured,
+            "env": UPDATE_FEED_URL_ENV,
+        },
+        "installSupported": false,
+        "autoUpdate": { "supported": false, "enabled": false },
+        "lastCheck": state.last_check,
+        "lastError": state.last_error,
+    })
+}
+
+async fn updates_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    let stored = load_state(&state.data_dir);
+    Json(build_view(
+        &state.data_dir,
+        &channel,
+        &keys,
+        update_feed_url().is_some(),
+        &stored,
+    ))
+    .into_response()
+}
+
+/* -------------------- 更新检查 -------------------- */
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct CheckRequest {
+    #[serde(default)]
+    channel: Option<String>,
+    #[serde(default)]
+    manifest: Option<Value>,
+}
+
+struct CheckFailure {
+    status: StatusCode,
+    code: &'static str,
+    message: String,
+}
+
+impl CheckFailure {
+    fn new(status: StatusCode, code: &'static str, message: impl Into<String>) -> Self {
+        Self {
+            status,
+            code,
+            message: message.into(),
+        }
+    }
+}
+
+async fn audit_check(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    outcome: &str,
+    detail: Value,
+) {
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            AUDIT_ACTION,
+            outcome,
+            Some(request_ctx.request_id.as_str()),
+            Some("site"),
+            Some("update"),
+            detail,
+        )
+        .await;
+}
+
+async fn updates_check(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    let request: CheckRequest = if body.iter().all(|b| b.is_ascii_whitespace()) {
+        CheckRequest {
+            channel: None,
+            manifest: None,
+        }
+    } else {
+        match serde_json::from_slice::<CheckRequest>(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "update.request",
+                    "请求体不是合法 JSON、缺少必填字段或含未知字段",
+                )
+            }
+        }
+    };
+    let now_ms = site_backup::now_unix_ms();
+    let requested_channel = request
+        .channel
+        .as_deref()
+        .map(str::trim)
+        .map(str::to_string);
+    if let Some(channel) = &requested_channel {
+        if !hivepost_host::update_manifest::UPDATE_CHANNELS.contains(&channel.as_str()) {
+            return json_error(
+                StatusCode::BAD_REQUEST,
+                "update.channel",
+                "更新通道只支持 stable / security",
+            );
+        }
+        if let Err(error) = super::console::save_update_channel(&state.data_dir, channel) {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", error);
+        }
+    }
+    let channel =
+        requested_channel.unwrap_or_else(|| super::console::saved_update_channel(&state.data_dir));
+    let source = if request.manifest.is_some() {
+        "offline"
+    } else {
+        "feed"
+    };
+    let keys = update_trust_keys();
+
+    let result = run_check(&state, &channel, source, request.manifest, &keys, now_ms).await;
+
+    match result {
+        Ok(executed) => {
+            let mut stored = load_state(&state.data_dir);
+            stored.last_check = Some(executed.check.clone());
+            stored.last_error = None;
+            let mut announce = false;
+            if executed.status == "available"
+                && stored.announced_version.as_deref() != Some(executed.version.as_str())
+            {
+                stored.announced_version = Some(executed.version.clone());
+                announce = true;
+            }
+            if let Err(error) = save_state(&state.data_dir, &stored) {
+                return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", error);
+            }
+            if announce {
+                let _ = events::publish_event(
+                    &state.data_dir,
+                    "system.upgrade.available",
+                    json!({
+                        "version": executed.version,
+                        "fromVersion": env!("CARGO_PKG_VERSION"),
+                        "channel": channel,
+                        "sha256": executed.package_sha256,
+                    }),
+                    now_ms,
+                );
+            }
+            audit_check(
+                &state,
+                &session,
+                &request_ctx,
+                "success",
+                json!({
+                    "channel": channel,
+                    "source": source,
+                    "status": executed.status,
+                    "version": executed.version,
+                    "fromVersion": env!("CARGO_PKG_VERSION"),
+                    "sha256": executed.package_sha256,
+                    "keyFingerprint": executed.key_fingerprint,
+                    "blockerCount": executed.blocker_count,
+                }),
+            )
+            .await;
+            Json(build_view(
+                &state.data_dir,
+                &channel,
+                &keys,
+                update_feed_url().is_some(),
+                &stored,
+            ))
+            .into_response()
+        }
+        Err(failure) => {
+            let mut stored = load_state(&state.data_dir);
+            stored.last_error = Some(json!({
+                "atMs": now_ms,
+                "code": failure.code,
+                "message": failure.message,
+                "channel": channel,
+                "source": source,
+            }));
+            let _ = save_state(&state.data_dir, &stored);
+            audit_check(
+                &state,
+                &session,
+                &request_ctx,
+                "failure",
+                json!({
+                    "channel": channel,
+                    "source": source,
+                    "code": failure.code,
+                    "fromVersion": env!("CARGO_PKG_VERSION"),
+                }),
+            )
+            .await;
+            json_error(failure.status, failure.code, failure.message)
+        }
+    }
+}
+
+struct ExecutedCheck {
+    check: Value,
+    status: &'static str,
+    version: String,
+    package_sha256: String,
+    key_fingerprint: String,
+    blocker_count: usize,
+}
+
+fn fail_code(code: &'static str, status: StatusCode, message: impl Into<String>) -> CheckFailure {
+    CheckFailure::new(status, code, message)
+}
+
+async fn run_check(
+    state: &PlatformWebState,
+    channel: &str,
+    source: &'static str,
+    inline_manifest: Option<Value>,
+    keys: &[String],
+    now_ms: u64,
+) -> Result<ExecutedCheck, CheckFailure> {
+    // 1) 取清单：离线清单优先，否则从官方源拉取。
+    let raw_value: Value = match inline_manifest {
+        Some(value) if value.is_object() => value,
+        Some(_) => {
+            return Err(fail_code(
+                "update.manifest",
+                StatusCode::BAD_REQUEST,
+                "离线更新清单必须是 JSON 对象",
+            ))
+        }
+        None => {
+            let Some(url) = update_feed_url() else {
+                return Err(fail_code(
+                    "update.source",
+                    StatusCode::CONFLICT,
+                    format!("未配置更新源（{UPDATE_FEED_URL_ENV}），且未导入离线更新清单"),
+                ));
+            };
+            let bytes = fetch_feed(&url)
+                .map_err(|message| fail_code("update.fetch", StatusCode::BAD_GATEWAY, message))?;
+            serde_json::from_slice::<Value>(&bytes).map_err(|_| {
+                fail_code(
+                    "update.manifest",
+                    StatusCode::BAD_REQUEST,
+                    "更新源返回的清单不是合法 JSON",
+                )
+            })?
+        }
+    };
+
+    // 2) 信任根与验签。
+    if keys.is_empty() {
+        return Err(fail_code(
+            "update.trust-root",
+            StatusCode::SERVICE_UNAVAILABLE,
+            format!("未配置更新验签公钥（{UPDATE_TRUST_KEY_ENV}），无法校验更新清单"),
+        ));
+    }
+    let verified = verify_update_manifest(&raw_value, keys).map_err(|error| {
+        let status = if error.code == "update.trust-root" {
+            StatusCode::SERVICE_UNAVAILABLE
+        } else {
+            StatusCode::BAD_REQUEST
+        };
+        CheckFailure::new(status, error.code, error.message)
+    })?;
+    let manifest: UpdateManifest = verified.manifest;
+    let current = env!("CARGO_PKG_VERSION");
+    let current_triple =
+        hivepost_host::update_manifest::parse_version_triple(current).ok_or_else(|| {
+            fail_code(
+                "update.manifest",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "当前程序版本号无法解析",
+            )
+        })?;
+    // 3) 通道与平台门控。
+    if manifest.channel != channel {
+        return Err(fail_code(
+            "update.channel",
+            StatusCode::CONFLICT,
+            format!(
+                "更新清单渠道（{}）与当前选择渠道（{channel}）不一致",
+                manifest.channel
+            ),
+        ));
+    }
+    let platform = current_platform();
+    if !manifest.platforms.iter().any(|item| item == platform) {
+        return Err(fail_code(
+            "update.platform",
+            StatusCode::CONFLICT,
+            format!("该更新包不支持当前平台（{platform}）"),
+        ));
+    }
+
+    // 4) 版本门控：降级拒绝、最低来源版本。
+    let ordering = compare_versions(&manifest.version, current).unwrap_or(Ordering::Equal);
+    if ordering == Ordering::Less {
+        return Err(fail_code(
+            "update.downgrade",
+            StatusCode::CONFLICT,
+            format!(
+                "拒绝降级：更新版本 {} 低于当前版本 {current}",
+                manifest.version
+            ),
+        ));
+    }
+    if let Some(min_from) = &manifest.min_from_version {
+        let min_triple = hivepost_host::update_manifest::parse_version_triple(min_from)
+            .ok_or_else(|| {
+                fail_code(
+                    "update.manifest",
+                    StatusCode::BAD_REQUEST,
+                    "更新清单 minFromVersion 非法",
+                )
+            })?;
+        if current_triple < min_triple {
+            return Err(fail_code(
+                "update.source-too-old",
+                StatusCode::CONFLICT,
+                format!("当前版本 {current} 低于该更新要求的最低来源版本 {min_from}，请先完成中间版本升级"),
+            ));
+        }
+    }
+
+    // 5) 站点 schema 门控：站点状态超前 fail-closed，来源 schema 必须落在清单区间内。
+    let facts = site_facts(&state.data_dir);
+    if facts.state_error {
+        return Err(fail_code(
+            "update.state",
+            StatusCode::CONFLICT,
+            "站点状态文件损坏，无法判定数据兼容性",
+        ));
+    }
+    if facts.ahead {
+        return Err(fail_code(
+            "update.state-ahead",
+            StatusCode::CONFLICT,
+            format!(
+                "站点数据 schema v{} 高于当前程序支持的 v{}，拒绝继续升级检查",
+                facts.schema, facts.supported_schema
+            ),
+        ));
+    }
+    if facts.schema < manifest.schema_range.min || facts.schema > manifest.schema_range.max {
+        return Err(fail_code(
+            "update.schema-range",
+            StatusCode::CONFLICT,
+            format!(
+                "站点数据 schema v{} 不在该更新支持的来源区间 v{}–v{} 内",
+                facts.schema, manifest.schema_range.min, manifest.schema_range.max
+            ),
+        ));
+    }
+
+    // 6) 已安装扩展兼容门控（仅对更高版本执行）。
+    let up_to_date = ordering == Ordering::Equal;
+    let blockers = if up_to_date {
+        Vec::new()
+    } else {
+        scan_extensions(state, &manifest.version).await?
+    };
+    let compatible = blockers.is_empty();
+    let status = if up_to_date {
+        "up-to-date"
+    } else if compatible {
+        "available"
+    } else {
+        "blocked"
+    };
+
+    let checks = build_checks(
+        channel,
+        platform,
+        &manifest,
+        current,
+        facts.schema,
+        up_to_date,
+        &blockers,
+    );
+
+    let check = json!({
+        "checkedAtMs": now_ms,
+        "source": source,
+        "channel": channel,
+        "currentVersion": current,
+        "siteSchema": facts.schema,
+        "status": status,
+        "compatible": compatible,
+        "keyFingerprint": verified.key_fingerprint,
+        "manifest": manifest,
+        "checks": checks,
+        "blockers": blockers,
+    });
+    let version = manifest.version.clone();
+    let package_sha256 = manifest.package.sha256.clone();
+    let blocker_count = blockers.len();
+    Ok(ExecutedCheck {
+        check,
+        status,
+        version,
+        package_sha256,
+        key_fingerprint: verified.key_fingerprint,
+        blocker_count,
+    })
+}
+
+fn build_checks(
+    channel: &str,
+    platform: &str,
+    manifest: &UpdateManifest,
+    current: &str,
+    site_schema: u32,
+    up_to_date: bool,
+    blockers: &[Value],
+) -> Vec<Value> {
+    let version_detail = if up_to_date {
+        format!("当前版本 {current} 已是最新")
+    } else {
+        format!("目标版本 {}（当前 {current}）", manifest.version)
+    };
+    vec![
+        json!({
+            "id": "channel",
+            "label": "更新通道",
+            "ok": true,
+            "detail": format!("通道 {channel} 与当前选择一致"),
+        }),
+        json!({
+            "id": "platform",
+            "label": "目标平台",
+            "ok": true,
+            "detail": format!("支持当前平台 {platform}"),
+        }),
+        json!({
+            "id": "version",
+            "label": "版本",
+            "ok": true,
+            "detail": version_detail,
+        }),
+        json!({
+            "id": "sourceVersion",
+            "label": "最低来源版本",
+            "ok": true,
+            "detail": match &manifest.min_from_version {
+                Some(min) => format!("当前 {current} 不低于 {min}"),
+                None => "清单未限制最低来源版本".to_string(),
+            },
+        }),
+        json!({
+            "id": "siteSchema",
+            "label": "站点数据 schema",
+            "ok": true,
+            "detail": format!(
+                "站点 schema v{site_schema} 在支持区间 v{}–v{} 内",
+                manifest.schema_range.min, manifest.schema_range.max
+            ),
+        }),
+        json!({
+            "id": "extensions",
+            "label": "扩展兼容性",
+            "ok": blockers.is_empty(),
+            "detail": if up_to_date {
+                "当前版本已是最新，未执行扩展兼容性校验".to_string()
+            } else if blockers.is_empty() {
+                "已安装插件与应用均兼容目标版本".to_string()
+            } else {
+                format!("有 {} 个已安装扩展与目标版本不兼容，升级将被阻断", blockers.len())
+            },
+        }),
+    ]
+}
+
+/* -------------------- 已安装扩展扫描 -------------------- */
+
+async fn scan_extensions(
+    state: &PlatformWebState,
+    target_version: &str,
+) -> Result<Vec<Value>, CheckFailure> {
+    let mut blockers: Vec<Value> = Vec::new();
+
+    // 已安装插件：内核状态里的 hostVersion 约束必须允许目标版本。
+    let installed =
+        with_kernel(state, |kernel| Ok(kernel.state()?.installed.clone())).map_err(|_| {
+            fail_code(
+                "update.extensions",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "读取已安装插件状态失败，无法判定扩展兼容性",
+            )
+        })?;
+    for plugin in &installed {
+        let requirement = plugin.manifest.host_version.trim().to_string();
+        let compatible = VersionReq::parse(&requirement)
+            .map(|req| req.allows(target_version))
+            .unwrap_or(false);
+        if !compatible {
+            blockers.push(json!({
+                "kind": "plugin",
+                "id": plugin.manifest.id,
+                "version": plugin.manifest.version,
+                "requirement": requirement,
+                "reason": "host-version",
+                "enabled": plugin.enabled,
+            }));
+        }
+    }
+
+    // 已安装平台应用：manifest_json 里的 platformVersion 区间必须允许目标版本。
+    let rows = state
+        .db
+        .run(|client| {
+            Box::pin(async move {
+                client
+                    .query(
+                        "SELECT app_id, version, status, manifest_json \
+                         FROM hivepost_platform.server_apps \
+                         WHERE status IN ('installed', 'disabled')",
+                        &[],
+                    )
+                    .await
+            })
+        })
+        .await
+        .map_err(|_| {
+            fail_code(
+                "update.extensions",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "读取已安装应用清单失败，无法判定扩展兼容性",
+            )
+        })?;
+    for row in rows {
+        let app_id: String = row.try_get(0).unwrap_or_default();
+        let version: String = row.try_get(1).unwrap_or_default();
+        let status: String = row.try_get(2).unwrap_or_default();
+        let manifest_json: String = row.try_get(3).unwrap_or_default();
+        let platform_range = serde_json::from_str::<Value>(&manifest_json)
+            .ok()
+            .and_then(|value| {
+                value
+                    .get("platformVersion")
+                    .and_then(Value::as_str)
+                    .map(str::to_string)
+            });
+        let requirement = platform_range
+            .clone()
+            .unwrap_or_else(|| "unknown".to_string());
+        let compatible = platform_range
+            .as_deref()
+            .map(|range| platform_version_allows(range, target_version))
+            .unwrap_or(false);
+        if !compatible {
+            blockers.push(json!({
+                "kind": "app",
+                "id": app_id,
+                "version": version,
+                "requirement": requirement,
+                "reason": "platform-version",
+                "status": status,
+            }));
+        }
+    }
+
+    blockers.sort_by(|left, right| {
+        let key = |value: &Value| {
+            (
+                value
+                    .get("kind")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+                value
+                    .get("id")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            )
+        };
+        key(left).cmp(&key(right))
+    });
+    Ok(blockers)
+}
+
+/* -------------------- 官方更新源 HTTP(S) 拉取 -------------------- */
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct HttpTarget {
+    tls: bool,
+    host: String,
+    port: u16,
+    path: String,
+}
+
+fn parse_http_url(url: &str) -> Option<HttpTarget> {
+    let trimmed = url.trim();
+    if trimmed.is_empty()
+        || trimmed.chars().count() > 512
+        || trimmed.chars().any(|c| c.is_control() || c.is_whitespace())
+        || trimmed.contains('#')
+    {
+        return None;
+    }
+    let (tls, rest) = if let Some(rest) = trimmed.strip_prefix("https://") {
+        (true, rest)
+    } else if let Some(rest) = trimmed.strip_prefix("http://") {
+        (false, rest)
+    } else {
+        return None;
+    };
+    let (authority, path) = match rest.find('/') {
+        Some(index) => (&rest[..index], rest[index..].to_string()),
+        None => (rest, "/".to_string()),
+    };
+    if authority.is_empty() || authority.contains('@') || authority.contains('?') {
+        return None;
+    }
+    let default_port = if tls { 443 } else { 80 };
+    let (host, port) = match authority.rsplit_once(':') {
+        Some((host, raw_port)) => {
+            if raw_port.is_empty() || !raw_port.bytes().all(|b| b.is_ascii_digit()) {
+                return None;
+            }
+            let port = raw_port.parse::<u16>().ok()?;
+            if port == 0 {
+                return None;
+            }
+            (host.to_string(), port)
+        }
+        None => (authority.to_string(), default_port),
+    };
+    if host.is_empty()
+        || !host
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
+    {
+        return None;
+    }
+    Some(HttpTarget {
+        tls,
+        host,
+        port,
+        path,
+    })
+}
+
+enum FetchStream {
+    Plain(TcpStream),
+    Tls(Box<native_tls::TlsStream<TcpStream>>),
+}
+
+impl Read for FetchStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        match self {
+            FetchStream::Plain(stream) => stream.read(buf),
+            FetchStream::Tls(stream) => stream.read(buf),
+        }
+    }
+}
+
+impl Write for FetchStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        match self {
+            FetchStream::Plain(stream) => stream.write(buf),
+            FetchStream::Tls(stream) => stream.write(buf),
+        }
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        match self {
+            FetchStream::Plain(stream) => stream.flush(),
+            FetchStream::Tls(stream) => stream.flush(),
+        }
+    }
+}
+
+fn connect_target(target: &HttpTarget) -> Result<FetchStream, String> {
+    let addrs: Vec<_> = (target.host.as_str(), target.port)
+        .to_socket_addrs()
+        .map_err(|_| "解析更新源主机失败".to_string())?
+        .collect();
+    if addrs.is_empty() {
+        return Err("无法解析更新源主机".to_string());
+    }
+    let mut last_error = None;
+    let mut stream = None;
+    for addr in addrs {
+        match TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT) {
+            Ok(ok) => {
+                stream = Some(ok);
+                break;
+            }
+            Err(error) => last_error = Some(error),
+        }
+    }
+    let Some(stream) = stream else {
+        return Err(format!(
+            "连接更新源失败：{}",
+            last_error
+                .map(|error| error.to_string())
+                .unwrap_or_else(|| "未知错误".to_string())
+        ));
+    };
+    let _ = stream.set_read_timeout(Some(FETCH_TIMEOUT));
+    let _ = stream.set_write_timeout(Some(FETCH_TIMEOUT));
+    let _ = stream.set_nodelay(true);
+    if !target.tls {
+        return Ok(FetchStream::Plain(stream));
+    }
+    let connector = native_tls::TlsConnector::new().map_err(|_| "初始化 TLS 失败".to_string())?;
+    match connector.connect(&target.host, stream) {
+        Ok(tls) => Ok(FetchStream::Tls(Box::new(tls))),
+        Err(native_tls::HandshakeError::Failure(_)) => Err("更新源 TLS 握手失败".to_string()),
+        Err(native_tls::HandshakeError::WouldBlock(_)) => Err("更新源 TLS 握手超时".to_string()),
+    }
+}
+
+fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
+    let target = parse_http_url(url).ok_or_else(|| {
+        "更新源地址非法（仅支持 http:// 或 https://，且不含空白/片段）".to_string()
+    })?;
+    let mut stream = connect_target(&target)?;
+    let host_header = if target.port == if target.tls { 443 } else { 80 } {
+        target.host.clone()
+    } else {
+        format!("{}:{}", target.host, target.port)
+    };
+    let request = format!(
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: hivepost-updater/1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        target.path
+    );
+    stream
+        .write_all(request.as_bytes())
+        .map_err(|_| "发送更新源请求失败".to_string())?;
+    let _ = stream.flush();
+
+    let deadline = Instant::now() + FETCH_TIMEOUT;
+    let cap = MAX_FEED_BYTES + MAX_HTTP_HEADER_BYTES;
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 4096];
+    loop {
+        if Instant::now() >= deadline {
+            return Err("读取更新源响应超时".to_string());
+        }
+        match stream.read(&mut buf) {
+            Ok(0) => break,
+            Ok(n) => {
+                raw.extend_from_slice(&buf[..n]);
+                if raw.len() > cap {
+                    return Err("更新源响应超过大小上限".to_string());
+                }
+            }
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                return Err("读取更新源响应超时".to_string())
+            }
+            Err(_) => return Err("读取更新源响应失败".to_string()),
+        }
+    }
+    parse_http_response(&raw)
+}
+
+fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+    let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
+        return Err("更新源响应格式非法".to_string());
+    };
+    if split > MAX_HTTP_HEADER_BYTES {
+        return Err("更新源响应头过大".to_string());
+    }
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "更新源响应头非法".to_string())?;
+    let mut lines = head.split("\r\n");
+    let status_line = lines.next().unwrap_or("");
+    let status_code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|code| code.parse::<u16>().ok())
+        .ok_or_else(|| "更新源响应状态行非法".to_string())?;
+    if status_code != 200 {
+        return Err(format!("更新源返回 HTTP {status_code}"));
+    }
+    let mut chunked = false;
+    let mut content_length: Option<usize> = None;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        } else if name == "content-length" {
+            content_length = value.parse::<usize>().ok();
+        }
+    }
+    let body = &raw[split + 4..];
+    let payload = if chunked {
+        decode_chunked(body)?
+    } else if let Some(length) = content_length {
+        if length > MAX_FEED_BYTES {
+            return Err("更新源响应超过大小上限".to_string());
+        }
+        if body.len() < length {
+            return Err("更新源响应不完整".to_string());
+        }
+        body[..length].to_vec()
+    } else {
+        body.to_vec()
+    };
+    if payload.len() > MAX_FEED_BYTES {
+        return Err("更新源响应超过大小上限".to_string());
+    }
+    Ok(payload)
+}
+
+fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+    let mut out: Vec<u8> = Vec::new();
+    loop {
+        let Some(line_end) = data.windows(2).position(|window| window == b"\r\n") else {
+            return Err("更新源分块响应不完整".to_string());
+        };
+        let size_line = std::str::from_utf8(&data[..line_end])
+            .map_err(|_| "更新源分块响应格式非法".to_string())?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| "更新源分块响应长度非法".to_string())?;
+        data = &data[line_end + 2..];
+        if size == 0 {
+            break;
+        }
+        if data.len() < size + 2 {
+            return Err("更新源分块响应不完整".to_string());
+        }
+        if out.len() + size > MAX_FEED_BYTES {
+            return Err("更新源响应超过大小上限".to_string());
+        }
+        out.extend_from_slice(&data[..size]);
+        if &data[size..size + 2] != b"\r\n" {
+            return Err("更新源分块响应格式非法".to_string());
+        }
+        data = &data[size + 2..];
+    }
+    Ok(out)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn http_url_parsing_requires_http_or_https_and_rejects_userinfo_or_query_authority() {
+        let parsed = parse_http_url("https://updates.example.com/feed/stable.json").unwrap();
+        assert!(parsed.tls);
+        assert_eq!(parsed.host, "updates.example.com");
+        assert_eq!(parsed.port, 443);
+        assert_eq!(parsed.path, "/feed/stable.json");
+
+        let plain = parse_http_url("http://127.0.0.1:8080").unwrap();
+        assert!(!plain.tls);
+        assert_eq!(plain.host, "127.0.0.1");
+        assert_eq!(plain.port, 8080);
+        assert_eq!(plain.path, "/");
+
+        for bad in [
+            "",
+            "ftp://example.com/x",
+            "https://user:pass@example.com/x",
+            "https://example.com/x#frag",
+            "https://example.com:0/x",
+            "https://exa mple.com/x",
+            "file:///etc/passwd",
+        ] {
+            assert!(parse_http_url(bad).is_none(), "应拒绝非法更新源地址：{bad}");
+        }
+    }
+
+    #[test]
+    fn http_response_parsing_handles_content_length_and_chunked_bodies() {
+        let plain =
+            b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
+        assert_eq!(parse_http_response(plain).unwrap(), b"{}");
+
+        let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
+        assert_eq!(parse_http_response(chunked).unwrap(), b"{\"a\":1}");
+
+        let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
+        assert!(parse_http_response(not_found).unwrap_err().contains("404"));
+    }
+}

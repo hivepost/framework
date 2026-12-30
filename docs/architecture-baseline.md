@@ -31,7 +31,7 @@ HivePost 是**双面服务器**：
 
 | 领域 | 基线决定 | 现状 / 代码位置 |
 |---|---|---|
-| 安装与站点生命周期 | 站点目录 + 版本化迁移 + 超前 fail-closed + 覆盖升级；升级另见 §4 | `entry.rs` `site_host.rs` `packages/host/site*`；缺更新检查与在线升级 |
+| 安装与站点生命周期 | 站点目录 + 版本化迁移 + 超前 fail-closed + 覆盖升级；升级另见 §4 | `entry.rs` `site_host.rs` `packages/host/site*`；更新发现/验签/兼容门控已落地（`host/update_manifest.rs` `platform/updates.rs` 控制台「系统 → 更新」，见 §4.4 进度）；缺更新引擎（staging/回滚点/应用/重启切换） |
 | 控制台交互 | Halo 式：命令面板、批量操作、设置可搜索、骨架屏、设计令牌 | `web_app/console.*`：已有侧栏/命令面板/亮暗/设置分类；缺批量、设置搜索、骨架屏、设计令牌 |
 | 内容模型 | 类型化内容契约（PG 表/JSONB，不建 EAV/options 垃圾场），服务端可读 | 缺；控制台「内容」目前是事实日志视图 |
 | 媒体/附件 | 内容寻址、MIME 校验、尺寸变体、alt、配额、孤儿清理、纳入备份 | 缺 |
@@ -84,6 +84,10 @@ HivePost 是**双面服务器**：
 - 审计动作：`system.update.check` / `system.upgrade.start` / `system.upgrade.success` / `system.upgrade.fail` / `system.upgrade.rollback` / `extension.update.*`。
 - 验收用例：错签名拒绝、降级拒绝、schema 超前拒绝、升级中断可回滚、回滚恢复数据库与程序文件、非管理员 403、缺 CSRF 403、不兼容扩展阻断、升级后健康检查全绿。
 
+**落地进度**：
+- 4A 已完成：`update-manifest` v1 契约与 Ed25519 验签（`packages/host/src/update_manifest.rs`）；官方签名源 / 离线清单检查、通道 / 平台 / 降级 / 最低来源版本 / 站点 schema（含超前 fail-closed）/ 扩展兼容门控（插件 `hostVersion`、平台应用 `platformVersion`）、`data/ops/update-state.json`、审计 `system.update.check`、事件 `system.upgrade.available`（同版本只公告一次）与 `GET/POST /api/console/updates*`（`packages/server/src/platform/updates.rs`）；控制台「系统 → 更新」页。已覆盖错签名拒绝、降级拒绝、schema 超前拒绝/区间拒绝、非管理员 403、缺 CSRF 403、不兼容扩展阻断。
+- 4B 起待做：回滚点（4B）、更新引擎事务（4C）、跨平台替换/重启（4D）、扩展更新管道（4E）、更新页完善/通知/维护窗口（4F）。
+
 ## 5. 架构完成判据
 
 1. **对外服务面最小闭环**（WordPress 核心子集对等）：类型化内容 + 媒体 + 服务端渲染公开主题 + 外部用户/权限 + 缓存/SEO；用一条最小只读公开页验证。
@@ -114,6 +118,7 @@ HivePost 是**双面服务器**：
 - 公开页渲染：`packages/host/src/public_page.rs`、`theme.rs`；`packages/core/src/manifest.rs`（`publicPages`）、`kernel.rs`（`run_public_page`）
 - 事件契约：`packages/core/src/manifest.rs`（`events` / `HOST_EVENT_KINDS`）、`kernel.rs`（`event_catalog` / `dispatch_event` / `open_read_only`）；`packages/server/src/platform/events.rs`、`event_api.rs`
 - Agent：`packages/server/src/platform/model_gateway.rs`（模型网关）、`agent.rs`（第一方系统应用运行时：对话/运行、工具调用闭环与定时任务、控制台 `/api/console/agent*`）、`agent_bridge.rs`（桌面桥契约 v1：节点配对/令牌、`/api/agent-bridge/v1/*` 节点端点、桥任务与保险柜摘要约束）、`web.rs` `PlatformWebState.agent`/`bridge`、`console.rs`（`console/settings.json` 的 `modelGateway`）、`web_app/console.js`（工作台 → Agent）
+- 升级：`packages/host/src/update_manifest.rs`（更新清单契约 v1 / 范围校验 / 验签）、`packages/host/src/site_upgrade.rs`（站点状态与覆盖升级迁移）、`packages/server/src/platform/updates.rs`（更新检查 API + 兼容门控 + 官方源拉取 + `data/ops/update-state.json`）、`console.rs`（`console/settings.json` 的 `updates.channel`）、`web_app/console.js`（系统 → 更新）
 - 身份/安全：`auth.rs`、`totp.rs`、`password_policy.rs`、`recovery_rate.rs`、`metrics.rs`
 - 工作区与加密：`workspace.rs`、`workspace_e2ee.rs`、`workspace_e2ee_http.rs`
 - 扩展/应用：`admin_plugins.rs`、`instance.rs`、`apps/`、`packages/core`、`packages/host`

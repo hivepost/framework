@@ -112,6 +112,25 @@ overridable in console settings) is shown on the login page, workspace home, ins
 console titles; enabling maintenance mode adds a notice to the login page and returns 503 to
 non-instance-admins.
 
+- Update checks (upgrade system stage 4A): Console → System → Updates (instance admins only)
+  shows the current version, site data schema, target platform, update channel (`stable` /
+  `security`), signing trust-root status and official feed status, plus the latest check result
+  stored in `data/ops/update-state.json` (mode 0600, atomic write). `POST
+  /api/console/updates/check` verifies a signed `update-manifest` v1 (channel, version,
+  `minFromVersion`, `schemaRange`, target platforms, package SHA-256/size, release notes,
+  `publishedAt`, Ed25519 `signature` over the JCS-canonicalized manifest without `signature`)
+  before anything else — the manifest comes either from a pasted offline manifest or is fetched
+  from `HIVEPOST_UPDATE_FEED_URL` with `HIVEPOST_UPDATE_PUBLIC_KEY` (SPKI base64url, comma
+  separated) as the trusted official update key. Bad or missing signatures fail closed
+  (`update.signature`); downgrades (`update.downgrade`), too-low source versions
+  (`update.source-too-old`), out-of-range site schemas (`update.schema-range`), ahead site state
+  (`update.state-ahead`), channel/platform mismatches and incompatible installed extensions
+  (plugin `hostVersion`, platform app `platformVersion`) block or reject the update (`blocked`
+  status with a blocker list). Each check is audited as `system.update.check` (metadata only,
+  never the release-notes body or key material); a newly available version publishes
+  `system.upgrade.available` once per version. This stage only discovers and validates updates:
+  download, staging, install, rollback points and restart switching arrive in later stages.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -331,6 +350,8 @@ cargo run -p xtask -- package-server --profile release
 zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops`、`VERSION`、`README.txt`、内置官方 `plugins/`、示例配置 `config/hivepost.example.json`、示例主题 `themes/hivepost-sample/`、示例应用 `apps/hivepost-sample/`，以及空的 `data/`、`backups/`、`logs/`。前端页面与默认主题编译在程序内，随程序升级。
 
 在解压目录里直接运行 `hivepost-server`（无需参数）：exe 所在目录含 `config/` 与 `plugins/` 时自动作为站点根。覆盖升级：停服 → 把新 zip 解压覆盖到同一目录（覆盖程序、`VERSION`、`README.txt`、`config/hivepost.example.json`、内置 `plugins/` 与示例主题/应用）→ 重新启动。`config/hivepost.json`、`data/`、`backups/`、`logs/` 与用户新增的主题/插件/应用不在 zip 里，原样保留。启动自动迁移：站点状态（`data/site-state.json`，`hivepost_host::site_upgrade` 版本化站点迁移；降级启动 `site.version-ahead` 与数据超前 `site.state-ahead` 均 fail-closed）、数据库 schema（连接时自动应用待执行迁移，带校验和与锁）、内核状态（`align_state`）。
+
+**更新检查（升级系统 4A）**：控制台「系统 → 更新」（仅实例管理员）展示当前版本、站点数据 schema、目标平台、更新通道（`stable` / `security`）、更新签名信任根与官方更新源配置状态，以及最近一次检查结果（存 `data/ops/update-state.json`，0600、原子写）。`POST /api/console/updates/check` 先校验签名更新清单 `update-manifest` v1（渠道、版本、`minFromVersion`、`schemaRange`、目标平台、包 SHA-256/大小、更新日志、`publishedAt`，以及对去掉 `signature` 后的清单做 JCS 规范化后的 Ed25519 签名）；清单来源为粘贴的离线清单或从 `HIVEPOST_UPDATE_FEED_URL` 拉取，受信任的官方更新公钥来自 `HIVEPOST_UPDATE_PUBLIC_KEY`（SPKI base64url，逗号分隔可配多把）。错签名/缺签名一律拒绝（`update.signature`）；降级（`update.downgrade`）、最低来源版本不足（`update.source-too-old`）、站点 schema 不在区间（`update.schema-range`）、站点数据超前（`update.state-ahead`）、通道/平台不符、以及已安装扩展不兼容（插件 `hostVersion`、平台应用 `platformVersion`）会阻断或拒绝更新（阻断时状态 `blocked` 并列出阻断项）。每次检查写审计 `system.update.check`（只记元信息，不记更新日志正文与密钥）；新版本首次可用时只公告一次 `system.upgrade.available`。本切片只做发现与校验：下载、暂存、安装、回滚点与重启切换在后续切片落地。
 
 ### CI 与发布
 
