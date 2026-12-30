@@ -314,6 +314,27 @@ non-instance-admins.
     status, offline manifest checking, per-item stage/upload/apply actions,
     permission confirmation prompts and batch apply for staged items.
 
+- Update notifications and in-system notices (upgrade system stage 4F-1):
+  upgrade and extension update lifecycles publish host events through the event
+  bus: applying an update publishes `system.upgrade.succeeded`, apply failures
+  publish `system.upgrade.failed`, a successful auto-rollback also publishes
+  `system.upgrade.rollback`, and extension apply publishes per-item
+  `extension.update.succeeded` / `extension.update.failed` (both added to the
+  `HOST_EVENT_KINDS` whitelist so plugins can subscribe read-only). The existing
+  subscriber delivers SMTP email for every event (`skipped` when SMTP or the
+  notification address is unset). `packages/server/src/platform/notices.rs`
+  stores in-system notices in `data/ops/system-notices.json` (schema 1, mode
+  0600, atomic, up to 50 records); the event bus appends redacted notices for
+  the update events (versions, stage, extension id, error code — never tokens
+  or bodies). `GET /api/console/updates` now embeds `notifications` (recent
+  update email deliveries) and `notices` (unread count + recent notices), and
+  `GET /api/console/agent` embeds `notices`. Protected routes `POST
+  /api/console/notices/{notice_id}/read` and `POST /api/console/notices/read-all`
+  (instance admins + CSRF only; unknown ids return `404 notice.not-found`;
+  audited as `system.notice.read`). Console → System → Updates adds an "Update
+  notifications" card (notices with mark-read actions plus recent email
+  deliveries), and the Agent page adds a "System notices" card.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -549,6 +570,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **跨平台重启协议（升级系统 4D-2）**：`POST /api/console/updates/upgrade/switch` 同时负责重启服务。Unix 上先原子切换 `current` 符号链接，再以原参数加 `--site-dir` 拉起新发布目录中的服务端程序并注入 `HIVEPOST_RESTART_GRACE_MS`（新进程在旧进程退出期间重试绑定监听地址），事务记录 `restart: { mode: "self", launchedPid }`，旧进程写完响应后优雅退出（1.5 秒兜底强制退出）。Windows 上先写 `data/ops/upgrade-restart-plan.json`（0600）并独占持有 `data/ops/upgrade-restart.lock`，再启动分离的 updater helper（`hivepost-server __hivepost-upgrade-helper --plan <文件>`）后退出；helper 等待重启锁释放（即旧进程退出）后把 `current` 目录联接切到 `releases/<版本>/`，以日志重定向拉起新程序并写 `data/ops/upgrade-restart-result.json`（失败时把事务由 `switched` 回退为 `applied`）。新进程启动时 `finalize_restart_on_boot` 识别 `switched` 事务且 `current` 指向目标发布，清理事务、裁剪旧发布、标记重启结果并审计 `system.upgrade.success`（`stage: restarted`，系统身份）；`upgrade.lastRestart` 暴露最近重启结果。控制台「系统 → 更新」展示重启进度/结果并在重启后自动刷新。集成测试 `tests/upgrade_restart.rs` 覆盖 helper 等待锁/切换/拉起/失败回退与完整切换-重启-收尾链路。
 
 **扩展更新管道（升级系统 4E）**：`packages/host/src/extension_update_manifest.rs` 定义签名 `extension-update-manifest` v1（通道 `stable`/`security`、`publishedAt`、`extensions[]`：`kind`（plugin/theme/app）、`id`、`version`、可选 `minFromVersion`/`requiresHost`、`package { sha256, sizeBytes, url? }`、`releaseNotes`；Ed25519 签名复用官方更新公钥 `HIVEPOST_UPDATE_PUBLIC_KEY` 验签、fail-closed）。`packages/server/src/platform/extension_updates.rs` 提供控制台接口（仅实例管理员 + CSRF）：`GET /api/console/updates/extensions`、`POST .../check`、`.../stage`、`.../upload?kind=&id=&version=`（`application/zip` 上传例外）、`.../apply`。检查支持离线清单或 `HIVEPOST_EXTENSION_FEED_URL`，对比已安装插件（内核状态）/主题（主题视图）/应用（`server_apps`）版本，执行 `requiresHost`、`minFromVersion` 与降级门控，状态写 `data/ops/extension-update-state.json`（0600、原子写）并审计 `extension.update.check`；`GET /api/console/updates` 内嵌 `extensionUpdates` 摘要。暂存按 `package.url` 下载或上传离线 zip，校验大小与 SHA-256，严格解包（仅 stored/deflate、CRC-32、路径/大小/条目上限、禁止保留目录与重复条目）并按类型校验（插件清单与发布者验签、主题 `theme.json`、签名应用包），原子写入 `updates/extensions/<kind>/<id>/<version>/`，审计 `extension.update.start`/失败 `extension.update.fail`。应用支持单项或最多 16 项批量（批量逐项执行、失败不中断并返回逐项结果）：插件走内核 `stage_update_from_path` + `confirm_update`（新增权限或信任重置需 `confirmPermissions: true`，否则返回 `409 extension.permissions-unconfirmed` 并附 `permissionsAdded`/`trustReset`；插件 `keeps` 数据保留，更新后插件停用需显式重新启用）；主题先备份再原子替换并做装配校验（失败回退），保留 `data/themes/state.json`；应用复用签名应用包升级通道 `apply_package_from_dir`（破坏性迁移返回 `extension.destructive-confirm`，仍走需升级前备份的运维 CLI）；成功后清理暂存并审计 `extension.update.success`。控制台「系统 → 更新」新增「扩展更新」卡：扩展更新源状态、离线清单检查、逐项下载暂存/离线上传/应用、新增权限确认弹窗与已暂存批量应用。
+
+**更新通知与站内提醒（升级系统 4F-1）**：升级与扩展更新生命周期统一经宿主事件总线通知：应用更新成功发布 `system.upgrade.succeeded`，应用失败发布 `system.upgrade.failed`，自动回滚成功再发布 `system.upgrade.rollback`；扩展更新逐项发布 `extension.update.succeeded` / `extension.update.failed`（已加入 `HOST_EVENT_KINDS` 白名单，插件可只读订阅）。既有订阅者按事件发送 SMTP 通知（未配置 SMTP/通知邮箱时记为 `skipped`）。新增 `packages/server/src/platform/notices.rs`：站内系统提醒落盘 `data/ops/system-notices.json`（schema 1、0600、原子写、最多 50 条），事件总线为上述更新事件自动追加脱敏提醒（版本号、阶段、扩展 id、错误码，不含令牌/正文）；`GET /api/console/updates` 新增 `notifications`（最近更新发信记录）与 `notices`（未读数 + 最近提醒），`GET /api/console/agent` 新增 `notices`。新增保护接口 `POST /api/console/notices/{notice_id}/read` 与 `POST /api/console/notices/read-all`（仅实例管理员 + CSRF，不存在的提醒返回 404 `notice.not-found`，审计 `system.notice.read`）。控制台更新页新增「更新通知」卡（站内提醒、全部/单条标记已读、最近发信记录），Agent 页新增「系统提醒」卡；中英词条同步。
 
 ### CI 与发布
 

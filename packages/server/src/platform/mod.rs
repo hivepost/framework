@@ -23,6 +23,7 @@ pub mod instance;
 pub mod metrics;
 pub mod migrations;
 pub mod model_gateway;
+pub mod notices;
 pub mod notify;
 pub mod password_policy;
 pub mod public_site;

@@ -77,6 +77,16 @@ pub const HOST_EVENT_KINDS: &[(&str, &str, &str)] = &[
         "系统升级失败后自动回滚",
     ),
     (
+        "extension.update.succeeded",
+        "扩展更新成功",
+        "插件/主题/应用更新已应用",
+    ),
+    (
+        "extension.update.failed",
+        "扩展更新失败",
+        "插件/主题/应用更新应用失败",
+    ),
+    (
         "agent.run.waiting_approval",
         "Agent 等待工具审批",
         "Agent 运行登记了待确认工具调用并等待控制台批准",

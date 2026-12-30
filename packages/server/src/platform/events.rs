@@ -233,6 +233,98 @@ fn dispatch_plugin_subscribers(data_dir: &Path, event: &EventRecord) {
     let _ = append_delivery_records(data_dir, &records);
 }
 
+fn notice_for_event(kind: &str, payload: &Value) -> (String, String) {
+    let text = |key: &str| {
+        payload
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string)
+    };
+    let from = text("fromVersion").unwrap_or_default();
+    let to = text("toVersion")
+        .or_else(|| text("version"))
+        .unwrap_or_default();
+    let version_path = if from.is_empty() {
+        if to.is_empty() {
+            String::new()
+        } else {
+            format!("v{to}")
+        }
+    } else if to.is_empty() {
+        format!("v{from}")
+    } else {
+        format!("v{from} → v{to}")
+    };
+    let mut detail_parts: Vec<String> = Vec::new();
+    if let Some(channel) = text("channel") {
+        detail_parts.push(format!("通道 {channel}"));
+    }
+    if let Some(ext_kind) = text("extensionKind") {
+        let id = text("id").unwrap_or_else(|| "—".to_string());
+        detail_parts.push(format!("{ext_kind} {id}"));
+    }
+    if let Some(stage) = text("stage") {
+        detail_parts.push(format!("阶段 {stage}"));
+    }
+    if let Some(reason) = text("reason") {
+        detail_parts.push(reason);
+    }
+    if let Some(code) = text("code") {
+        detail_parts.push(format!("错误码 {code}"));
+    }
+    if let Some(message) = text("message") {
+        detail_parts.push(message);
+    }
+    let title = match kind {
+        "system.upgrade.available" => {
+            if version_path.is_empty() {
+                "有可用更新".to_string()
+            } else {
+                format!("有可用更新 {version_path}")
+            }
+        }
+        "system.upgrade.succeeded" => {
+            if version_path.is_empty() {
+                "系统升级成功".to_string()
+            } else {
+                format!("系统升级成功 {version_path}")
+            }
+        }
+        "system.upgrade.failed" => {
+            if version_path.is_empty() {
+                "系统升级失败".to_string()
+            } else {
+                format!("系统升级失败 {version_path}")
+            }
+        }
+        "system.upgrade.rollback" => "系统升级已回滚".to_string(),
+        "extension.update.succeeded" => {
+            let label = format!(
+                "{} {}",
+                text("extensionKind").unwrap_or_default(),
+                text("id").unwrap_or_default()
+            );
+            if version_path.is_empty() {
+                format!("扩展更新成功 {}", label.trim())
+            } else {
+                format!("扩展更新成功 {} {version_path}", label.trim())
+            }
+        }
+        "extension.update.failed" => {
+            let label = format!(
+                "{} {}",
+                text("extensionKind").unwrap_or_default(),
+                text("id").unwrap_or_default()
+            );
+            format!("扩展更新失败 {}", label.trim())
+        }
+        _ => "更新通知".to_string(),
+    };
+    (title.trim().to_string(), detail_parts.join(" · "))
+}
+
 fn dispatch_subscribers(data_dir: &Path, event: &EventRecord, now_ms: u64) {
     match event.kind.as_str() {
         "backup.scheduled.failed" => {
@@ -248,11 +340,10 @@ fn dispatch_subscribers(data_dir: &Path, event: &EventRecord, now_ms: u64) {
                 .unwrap_or("");
             notify::notify_backup_failed(data_dir, failure_code, detail, now_ms);
         }
-        "system.upgrade.available"
-        | "system.upgrade.succeeded"
-        | "system.upgrade.failed"
-        | "system.upgrade.rollback" => {
+        kind if notify::is_update_event_kind(kind) => {
             notify::notify_upgrade_event(data_dir, &event.kind, &event.payload, now_ms);
+            let (title, detail) = notice_for_event(&event.kind, &event.payload);
+            let _ = super::notices::push_notice(data_dir, &event.kind, &title, &detail, now_ms);
         }
         _ => {}
     }

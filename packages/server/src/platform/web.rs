@@ -273,6 +273,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::agent::routes())
         .merge(super::agent_bridge::console_routes())
         .merge(super::updates::console_routes())
+        .merge(super::notices::console_routes())
         .merge(super::extension_updates::console_routes())
         .merge(super::rollback_points::console_routes())
         .merge(super::apps::http::routes())

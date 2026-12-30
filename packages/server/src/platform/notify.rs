@@ -196,7 +196,33 @@ pub fn notify_password_reset(
     )
 }
 
-/// 升级相关事件通知：订阅 `system.upgrade.*` 事件，发给通知接收邮箱。
+/// 升级 / 扩展更新事件标签（事件订阅与站内提醒共用）。
+pub(crate) fn update_event_label(kind: &str) -> &'static str {
+    match kind {
+        "system.upgrade.available" => "有可用更新",
+        "system.upgrade.succeeded" => "升级成功",
+        "system.upgrade.failed" => "升级失败",
+        "system.upgrade.rollback" => "升级已回滚",
+        "extension.update.succeeded" => "扩展更新成功",
+        "extension.update.failed" => "扩展更新失败",
+        _ => "更新通知",
+    }
+}
+
+/// 是否属于更新/升级类的宿主事件（写入站内提醒与更新页通知）。
+pub(crate) fn is_update_event_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "system.upgrade.available"
+            | "system.upgrade.succeeded"
+            | "system.upgrade.failed"
+            | "system.upgrade.rollback"
+            | "extension.update.succeeded"
+            | "extension.update.failed"
+    )
+}
+
+/// 升级相关事件通知：订阅 `system.upgrade.*` / `extension.update.*` 事件，发给通知接收邮箱。
 pub fn notify_upgrade_event(
     data_dir: &Path,
     kind: &str,
@@ -204,18 +230,15 @@ pub fn notify_upgrade_event(
     now_ms: u64,
 ) -> NotificationRecord {
     let site = console::effective_site_name(data_dir);
-    let label = match kind {
-        "system.upgrade.available" => "有可用更新",
-        "system.upgrade.succeeded" => "升级成功",
-        "system.upgrade.failed" => "升级失败",
-        "system.upgrade.rollback" => "升级已回滚",
-        _ => "升级通知",
-    };
+    let label = update_event_label(kind);
     let mut details = Vec::new();
     for key in [
         "version",
         "fromVersion",
         "toVersion",
+        "extensionKind",
+        "id",
+        "stage",
         "message",
         "detail",
         "reason",

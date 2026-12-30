@@ -1969,6 +1969,7 @@ async fn extension_apply(
     let mut first_failure: Option<ExtensionFailure> = None;
     for item in &request.items {
         let outcome = apply_extension_item(&state, &session, &request_ctx, item).await;
+        let event_at_ms = site_backup::now_unix_ms();
         match outcome {
             Ok(detail) => {
                 let kind = item.kind.as_str();
@@ -1992,6 +1993,18 @@ async fn extension_apply(
                     }),
                 )
                 .await;
+                let _ = super::events::publish_event(
+                    &state.data_dir,
+                    "extension.update.succeeded",
+                    json!({
+                        "extensionKind": kind,
+                        "id": id,
+                        "fromVersion": detail_for_audit.get("fromVersion").cloned().unwrap_or(Value::Null),
+                        "toVersion": item.version,
+                        "version": item.version,
+                    }),
+                    event_at_ms,
+                );
                 let mut entry = detail;
                 if let Some(object) = entry.as_object_mut() {
                     object.insert("itemOk".to_string(), json!(true));
@@ -2016,6 +2029,19 @@ async fn extension_apply(
                     }),
                 )
                 .await;
+                let _ = super::events::publish_event(
+                    &state.data_dir,
+                    "extension.update.failed",
+                    json!({
+                        "extensionKind": item.kind,
+                        "id": item.id,
+                        "toVersion": item.version,
+                        "version": item.version,
+                        "reason": "apply-failed",
+                        "code": failure.code,
+                    }),
+                    event_at_ms,
+                );
                 results.push(json!({
                     "ok": false,
                     "itemOk": false,

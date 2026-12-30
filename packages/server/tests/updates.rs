@@ -527,6 +527,88 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         .count();
     assert_eq!(available_events, 1, "同一版本只公告一次");
 
+    // 6b) 更新可用同时写入站内提醒与更新通知视图；Agent 视图可见并可标记已读。
+    let notices_file = site.join("data/ops/system-notices.json");
+    let notices_raw = fs::read_to_string(&notices_file).unwrap();
+    assert!(
+        notices_raw.contains("system.upgrade.available"),
+        "{notices_raw}"
+    );
+    assert!(notices_raw.contains("有可用更新"), "{notices_raw}");
+    assert!(notices_raw.contains("v0.4.0"), "{notices_raw}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    assert!(view["notices"]["unread"].as_u64().unwrap() >= 1, "{body}");
+    assert_eq!(
+        view["notices"]["notices"][0]["kind"],
+        "system.upgrade.available"
+    );
+    let notifications = view["notifications"].as_array().unwrap();
+    assert!(
+        notifications
+            .iter()
+            .any(|item| item["kind"] == "system.upgrade.available"
+                && item["status"] == "skipped"
+                && item["reason"] == "smtp.unconfigured"),
+        "更新通知应记录事件总线投递结果：{body}"
+    );
+    let notice_id = view["notices"]["notices"][0]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/agent",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let agent_view = json_body(&body);
+    assert!(
+        agent_view["notices"]["notices"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|item| item["id"] == notice_id.as_str() && item["read"] == false),
+        "Agent 视图应显示系统提醒：{body}"
+    );
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/notices/{notice_id}/read"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let after_read = json_body(&body);
+    assert_eq!(after_read["unread"], 0, "{body}");
+    assert_eq!(after_read["notices"][0]["read"], true, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/notices/notice-999999/read",
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["code"], "notice.not-found");
+    let (status, _, _) = http(
+        port,
+        "POST",
+        "/api/console/notices/read-all",
+        Some("{}"),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "站内提醒写操作必须携带 CSRF");
+
     // 7) 官方源拉取（chunked 响应）与通道门控：通道不一致 409；切换到 security 后可用并持久化。
     let feed_manifest = signed_manifest(
         &official,
@@ -690,6 +772,15 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         port,
         "POST",
         "/api/console/updates/check",
+        Some("{}"),
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/notices/read-all",
         Some("{}"),
         &member_headers,
     );

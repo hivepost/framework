@@ -1705,6 +1705,7 @@ async fn agent_view(
         "tools": tool_catalog_view(&specs),
         "conversations": conversations,
         "scheduledTasks": scheduled_tasks,
+        "notices": super::notices::summary(&state.data_dir, 20),
         "limits": {
             "maxConversations": MAX_CONVERSATIONS,
             "maxMessagesPerConversation": MAX_MESSAGES_PER_CONVERSATION,

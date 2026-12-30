@@ -305,6 +305,17 @@ fn build_view(
 ) -> Value {
     let facts = site_facts(data_dir);
     let fingerprints = key_fingerprints(keys);
+    let notifications: Vec<Value> = super::notify::recent_notifications(data_dir, 50)
+        .into_iter()
+        .filter(|record| {
+            record
+                .get("kind")
+                .and_then(Value::as_str)
+                .map(super::notify::is_update_event_kind)
+                .unwrap_or(false)
+        })
+        .take(10)
+        .collect();
     json!({
         "currentVersion": env!("CARGO_PKG_VERSION"),
         "siteSchema": facts.schema,
@@ -329,6 +340,8 @@ fn build_view(
         "deployment": deployment::deployment_view(data_dir),
         "upgrade": upgrade_view(data_dir),
         "extensionUpdates": super::extension_updates::summary(data_dir),
+        "notifications": notifications,
+        "notices": super::notices::summary(data_dir, 10),
         "lastCheck": state.last_check,
         "lastError": state.last_error,
     })
@@ -3068,6 +3081,32 @@ async fn apply_fail(
         }),
     )
     .await;
+    let failed_at_ms = site_backup::now_unix_ms();
+    let _ = events::publish_event(
+        &state.data_dir,
+        "system.upgrade.failed",
+        json!({
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "channel": tx.channel,
+            "reason": "apply-failed",
+            "code": "upgrade.apply-failed",
+        }),
+        failed_at_ms,
+    );
+    if rolled_back {
+        let _ = events::publish_event(
+            &state.data_dir,
+            "system.upgrade.rollback",
+            json!({
+                "fromVersion": tx.from_version,
+                "toVersion": tx.to_version,
+                "rollbackPointId": rollback_point_id,
+                "reason": "apply-failed",
+            }),
+            failed_at_ms,
+        );
+    }
     let detail = if rolled_back {
         format!("{message}；已自动回滚到升级回滚点 {rollback_point_id}")
     } else {
@@ -3249,6 +3288,18 @@ async fn upgrade_apply(
         }),
     )
     .await;
+    let _ = events::publish_event(
+        &state.data_dir,
+        "system.upgrade.succeeded",
+        json!({
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "version": tx.to_version,
+            "channel": tx.channel,
+            "stage": "applied",
+        }),
+        applied_at_ms,
+    );
     let stored = load_state(&state.data_dir);
     let keys = update_trust_keys();
     let channel = super::console::saved_update_channel(&state.data_dir);

@@ -1730,6 +1730,112 @@
     render();
   }
 
+  function noticeKindLabel(kind) {
+    var labels = {
+      'system.upgrade.available': '可用更新',
+      'system.upgrade.succeeded': '升级成功',
+      'system.upgrade.failed': '升级失败',
+      'system.upgrade.rollback': '升级回滚',
+      'extension.update.succeeded': '扩展更新成功',
+      'extension.update.failed': '扩展更新失败'
+    };
+    return labels[kind] || kind || '系统提醒';
+  }
+
+  async function markNoticeRead(id) {
+    try {
+      await api('POST', '/api/console/notices/' + encodeURIComponent(id) + '/read', {});
+      if (state.route === 'updates') await loadUpdates();
+      else if (state.route === 'agent') await loadAgent();
+      toast('提醒已标记为已读', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '操作失败', 'error');
+    }
+  }
+
+  async function markAllNoticesRead() {
+    try {
+      await api('POST', '/api/console/notices/read-all', {});
+      if (state.route === 'updates') await loadUpdates();
+      else if (state.route === 'agent') await loadAgent();
+      toast('全部提醒已标记为已读', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '操作失败', 'error');
+    }
+  }
+
+  function noticesList(notices) {
+    var list = h('div', { class: 'item-list' });
+    notices.forEach(function (notice) {
+      var read = notice.read === true;
+      var actions = read ? null : h('div', { class: 'item-actions' },
+        h('button', {
+          class: 'btn btn-sm ghost', type: 'button', text: '标记已读',
+          onclick: function () { markNoticeRead(notice.id); }
+        })
+      );
+      list.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('h3', { class: 'item-title', text: notice.title || noticeKindLabel(notice.kind) }),
+            h('span', { class: 'badge ' + (read ? 'muted' : 'accent'), text: read ? '已读' : '未读' }),
+            h('span', { class: 'item-meta', text: noticeKindLabel(notice.kind) + ' · ' + formatTimestamp(notice.atMs) })
+          ),
+          notice.detail ? h('p', { class: 'item-desc', text: notice.detail }) : null
+        ),
+        actions
+      ));
+    });
+    return list;
+  }
+
+  function updatesNotificationsCard(data) {
+    var noteBox = data.notices || { unread: 0, notices: [] };
+    var notices = noteBox.notices || [];
+    var logs = data.notifications || [];
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '更新通知' }),
+        h('span', { class: 'badge ' + (noteBox.unread > 0 ? 'accent' : 'muted'), text: (noteBox.unread || 0) + ' 条未读提醒' })
+      ),
+      h('p', { class: 'card-desc', text: '可用更新、升级成功/失败/回滚与扩展更新会写入站内提醒并接入事件总线（配置 SMTP 与通知接收邮箱后同时发信）；提醒同时显示在「工作台 → Agent」的系统提醒中。' })
+    );
+    if (notices.length) {
+      card.appendChild(h('div', { class: 'item-title-row' },
+        h('h3', { class: 'item-title', text: '站内提醒' }),
+        noteBox.unread > 0 ? h('button', { class: 'btn btn-sm ghost', type: 'button', text: '全部标记已读', onclick: markAllNoticesRead }) : null
+      ));
+      card.appendChild(noticesList(notices));
+    } else {
+      card.appendChild(h('p', { class: 'help', text: '暂无更新站内提醒。' }));
+    }
+    if (logs.length) {
+      card.appendChild(h('h3', { class: 'item-title', text: '最近发信记录' }));
+      var statusLabels = { sent: '已发送', skipped: '已跳过', failed: '发送失败' };
+      var logList = h('div', { class: 'item-list' });
+      logs.forEach(function (item) {
+        var status = item.status || '';
+        var meta = [formatTimestamp(item.atMs), noticeKindLabel(item.kind)];
+        if (item.recipient) meta.push(item.recipient);
+        if (item.reason) meta.push(item.reason);
+        logList.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: item.subject || item.kind || '通知' }),
+              h('span', { class: 'badge ' + (status === 'sent' ? 'ok' : (status === 'failed' ? 'warn' : 'muted')), text: statusLabels[status] || status || '—' })
+            ),
+            h('div', { class: 'item-meta', text: meta.join(' · ') }),
+            item.detail ? h('p', { class: 'item-desc', text: item.detail }) : null
+          )
+        ));
+      });
+      card.appendChild(logList);
+    }
+    return card;
+  }
+
   function extensionUpdatesCard(data) {
     var ext = data.extensionUpdates || {};
     var last = ext.lastCheck || null;
@@ -2219,6 +2325,7 @@
       wrap.appendChild(resultCard);
     }
 
+    wrap.appendChild(updatesNotificationsCard(data));
     wrap.appendChild(rollbackCard(data));
 
     var lastError = data.lastError || null;
@@ -3443,6 +3550,23 @@
     return card;
   }
 
+  function renderAgentNoticesCard() {
+    var data = state.agent || {};
+    var box = data.notices || { unread: 0, notices: [] };
+    var notices = box.notices || [];
+    if (!notices.length) return null;
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '系统提醒' }),
+        h('span', { class: 'badge ' + (box.unread > 0 ? 'accent' : 'muted'), text: (box.unread || 0) + ' 条未读' }),
+        box.unread > 0 ? h('button', { class: 'btn btn-sm ghost', type: 'button', text: '全部标记已读', onclick: markAllNoticesRead }) : null
+      ),
+      h('p', { class: 'card-desc', text: '更新可用、升级结果、回滚与扩展更新等宿主事件会写入站内提醒，方便 Agent 与管理员跟进；配置 SMTP 后同一事件也会发往通知接收邮箱。' }),
+      noticesList(notices.slice(0, 8))
+    );
+    return card;
+  }
+
   function viewAgent() {
     var wrap = h('div', null, pageHead('工作台', 'Agent', '第一方系统应用：模型网关 + 工具调用闭环。模型经宿主能力面调用工具（宿主内置只读工具与已授权的插件动作），每次工具调用都先登记待确认，由控制台人工批准执行后回填结果。'));
     if (state.agentError) wrap.appendChild(h('div', { class: 'notice error', text: state.agentError }));
@@ -3451,6 +3575,8 @@
       wrap.appendChild(loadingCard('正在读取 Agent 状态…'));
       return wrap;
     }
+    var noticesCard = renderAgentNoticesCard();
+    if (noticesCard) wrap.appendChild(noticesCard);
     wrap.appendChild(renderAgentGatewayCard());
     wrap.appendChild(renderAgentPolicyCard());
     wrap.appendChild(renderAgentScheduledCard());
