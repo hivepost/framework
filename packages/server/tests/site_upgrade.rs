@@ -285,7 +285,25 @@ fn packaged_exe_dir_is_site_root_and_baseline_state_is_written() {
         .env_remove("HIVEPOST_APPS_DIR")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let child = command.spawn().expect("spawn packaged hivepost-server");
+    // Linux 下并行测试 fork 可能短暂继承 fs::copy 的写句柄导致 ETXTBSY（Text file busy），
+    // 对可执行文件忙做有界重试，避免偶发竞态。
+    let child = {
+        let mut attempt = 0u32;
+        loop {
+            match command.spawn() {
+                Ok(child) => break child,
+                Err(error)
+                    if attempt < 50
+                        && (error.kind() == std::io::ErrorKind::ExecutableFileBusy
+                            || error.raw_os_error() == Some(26)) =>
+                {
+                    attempt += 1;
+                    thread::sleep(Duration::from_millis(50));
+                }
+                Err(error) => panic!("spawn packaged hivepost-server: {error}"),
+            }
+        }
+    };
     let _guard = ServerGuard { child };
     wait_tcp(port, Duration::from_secs(20), "packaged hivepost-server");
 
@@ -593,7 +611,7 @@ async fn overwrite_upgrade_runs_site_migrations_and_preserves_user_data() {
         .await
         .expect("query schema version")
         .get(0);
-    assert_eq!(version, 12);
+    assert_eq!(version, 13);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -646,12 +664,12 @@ async fn upgrade_applies_pending_database_migrations_automatically() {
     )
     .unwrap();
 
-    // 启动：连接旧库时自动应用待执行迁移（v9 → v12），站点状态同步升级。
+    // 启动：连接旧库时自动应用待执行迁移（v9 → v13），站点状态同步升级。
     let log = tmp.path().join("upgrade-db.log");
     let (guard, _) = spawn_site(&site, port, Some(&log));
     let log_text = wait_log_contains(&log, "完成迁移", Duration::from_secs(15));
     assert!(
-        log_text.contains("schema v12") && log_text.contains("本次应用 3 项迁移"),
+        log_text.contains("schema v13") && log_text.contains("本次应用 4 项迁移"),
         "数据库迁移日志不符合预期：{log_text}"
     );
     assert!(
@@ -670,8 +688,8 @@ async fn upgrade_applies_pending_database_migrations_automatically() {
         .expect("query schema state");
     let max_version: i32 = row.get(0);
     let applied_count: i32 = row.get(1);
-    assert_eq!(max_version, 12, "启动应自动迁移到最新平台 schema");
-    assert_eq!(applied_count, 12);
+    assert_eq!(max_version, 13, "启动应自动迁移到最新平台 schema");
+    assert_eq!(applied_count, 13);
     let email_column = client
         .query_one(
             "SELECT count(*)::int FROM information_schema.columns WHERE table_schema = 'hivepost_platform' AND table_name = 'accounts' AND column_name = 'email'",
