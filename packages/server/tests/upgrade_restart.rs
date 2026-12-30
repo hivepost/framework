@@ -621,15 +621,23 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
     );
 
     // 新进程启动收尾：事务清除、lastRestart 完成标记、current 指向 0.4.0、审计 restarted。
-    let (status, body) = http(
-        port,
-        "GET",
-        "/api/console/updates",
-        None,
-        &[("Cookie", cookie.as_str())],
-    );
-    assert_eq!(status, 200, "{body}");
-    let view = json_body(&body);
+    // 端口先于收尾逻辑可用（高负载 CI 下存在短窗口），对收尾完成做有界等待。
+    let deadline = Instant::now() + Duration::from_secs(10);
+    let view = loop {
+        let (status, body) = http(
+            port,
+            "GET",
+            "/api/console/updates",
+            None,
+            &[("Cookie", cookie.as_str())],
+        );
+        assert_eq!(status, 200, "{body}");
+        let view = json_body(&body);
+        if view["upgrade"]["inProgress"] == false || Instant::now() >= deadline {
+            break view;
+        }
+        thread::sleep(Duration::from_millis(100));
+    };
     assert_eq!(view["upgrade"]["inProgress"], false, "{view}");
     assert_eq!(view["deployment"]["currentRelease"], "0.4.0");
     assert_eq!(view["upgrade"]["lastRestart"]["ok"], true, "{view}");
