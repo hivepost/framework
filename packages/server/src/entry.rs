@@ -574,6 +574,9 @@ pub(crate) async fn build_platform_router(
         app_publisher_registry: boot.app_publisher_registry,
         metrics,
         mcp_token,
+        host_tools: Arc::new(std::sync::Mutex::new(
+            crate::platform::host_tools::HostToolRegistry::load(boot.data_dir),
+        )),
     };
     let routes = platform_web::router(web_state);
     let db_health = boot.db.clone();

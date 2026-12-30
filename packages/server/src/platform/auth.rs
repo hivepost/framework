@@ -625,6 +625,11 @@ impl PlatformAuth {
 
     pub async fn list_accounts(&self, actor: &PlatformSession) -> Result<Value, AuthError> {
         require_instance_admin(actor)?;
+        self.list_accounts_unchecked().await
+    }
+
+    /// 内部用：已由调用方完成实例管理员校验后的账号列表查询（供宿主内置工具复用）。
+    pub(crate) async fn list_accounts_unchecked(&self) -> Result<Value, AuthError> {
         let accounts = self
             .db
             .run(|client| {
@@ -648,6 +653,23 @@ impl PlatformAuth {
         before_id: Option<i64>,
     ) -> Result<Value, AuthError> {
         require_instance_admin(actor)?;
+        self.list_instance_audit_scoped(
+            actor.workspace_id.as_deref(),
+            action_prefix,
+            limit,
+            before_id,
+        )
+        .await
+    }
+
+    /// 内部用：实例 + 指定工作区审计查询（调用方已完成实例管理员校验；供宿主内置工具复用）。
+    pub(crate) async fn list_instance_audit_scoped(
+        &self,
+        workspace_id: Option<&str>,
+        action_prefix: Option<&str>,
+        limit: u32,
+        before_id: Option<i64>,
+    ) -> Result<Value, AuthError> {
         let prefix = match action_prefix.map(str::trim).filter(|raw| !raw.is_empty()) {
             Some(raw) => {
                 if raw.len() > 64
@@ -676,10 +698,10 @@ impl PlatformAuth {
         }
         let limit = limit.clamp(1, 100) as i64;
         let query_limit = limit + 1;
-        let workspace_id = actor
-            .workspace_id
-            .clone()
-            .filter(|value| !value.trim().is_empty());
+        let workspace_id = workspace_id
+            .map(str::trim)
+            .filter(|value| !value.is_empty())
+            .map(str::to_string);
         const AUDIT_SELECT: &str = "SELECT e.id, e.scope, e.actor_type,
                     COALESCE(a.username, e.actor_id, ''), e.action, e.outcome,
                     e.target_type, e.target_id, e.detail,

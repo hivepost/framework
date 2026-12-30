@@ -13,6 +13,7 @@ pub mod config;
 pub mod console;
 pub mod db;
 pub mod events;
+pub mod host_tools;
 pub mod instance;
 pub mod metrics;
 pub mod migrations;

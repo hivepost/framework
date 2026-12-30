@@ -398,6 +398,12 @@ async fn health_view(
     {
         return response;
     }
+    Json(collect_site_health(&state).await).into_response()
+}
+
+/// 站点健康检查（宿主内置工具与控制台共用；调用方负责鉴权）：数据库、数据目录、
+/// SMTP/通知、定时备份、维护模式。只做只读探针与写后即删的磁盘探针，不返回连接串、口令或路径。
+pub(crate) async fn collect_site_health(state: &PlatformWebState) -> Value {
     let now_ms = site_backup::now_unix_ms();
     let settings = load_settings(&state.data_dir);
 
@@ -544,13 +550,12 @@ async fn health_view(
     } else {
         "ok"
     };
-    Json(json!({
+    json!({
         "status": overall,
         "version": env!("CARGO_PKG_VERSION"),
         "checkedAtMs": now_ms,
         "checks": checks,
-    }))
-    .into_response()
+    })
 }
 
 /// 实例级审计日志（仅实例管理员）：支持动作前缀筛选与按 id 倒序分页。

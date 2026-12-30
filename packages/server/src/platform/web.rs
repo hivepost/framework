@@ -207,6 +207,8 @@ pub struct PlatformWebState {
     pub metrics: Arc<super::metrics::Metrics>,
     /// MCP HTTP 端点（`/mcp`）的本地 Bearer 令牌（`HIVEPOST_MCP_TOKEN`）；为空时不启用。
     pub mcp_token: Option<String>,
+    /// 宿主内置只读工具注册表（`pluginId = "host"`，与插件动作共用待确认与审计链路）。
+    pub host_tools: Arc<std::sync::Mutex<super::host_tools::HostToolRegistry>>,
 }
 
 #[derive(Clone, Debug)]

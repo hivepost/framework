@@ -1250,6 +1250,16 @@
     '权限 {permission}': 'Permission {permission}',
     '缺少已授予权限：{list}': 'Missing granted permissions: {list}',
     '调用详情 · {id}': 'Call details · {id}',
+    /* 宿主内置工具 */
+    '宿主内置': 'Built-in host',
+    '站点健康检查': 'Site health check',
+    '读取站点健康摘要与各检查项（数据库、数据目录、SMTP、定时备份、维护模式），不修改数据。': 'Read the site health summary and checks (database, data directory, SMTP, scheduled backup, maintenance mode) without modifying data.',
+    '查询审计日志': 'Query audit log',
+    '按动作前缀分页读取实例与工作区审计事件（只返回审计字段，不含输入输出正文）。': 'Page through instance and workspace audit events by action prefix (audit fields only, never input/output bodies).',
+    '查看备份状态': 'View backup status',
+    '读取最近定时备份状态与已有备份摘要列表（不含口令或密钥）。': 'Read the latest scheduled backup status and the summary list of existing backups (no passwords or keys).',
+    '列出站点账号': 'List site accounts',
+    '读取站点账号列表、实例管理员标记与工作区角色（不含口令、会话或令牌）。': 'Read site accounts with instance-admin flags and workspace roles (no passwords, sessions or tokens).',
   };
 
   var lang = 'zh';
