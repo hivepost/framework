@@ -136,13 +136,13 @@ fn spawn_site_with_deployment(
         .env_remove("HIVEPOST_ADMIN_PATH")
         .env_remove("HIVEPOST_MCP_TOKEN")
         .env_remove("HIVEPOST_UPDATE_FEED_URL")
-        .env_remove("HIVEPOST_DEPLOYMENT")
         .env("HIVEPOST_UPDATE_PUBLIC_KEY", update_key)
+        .env("HIVEPOST_DEPLOYMENT", deployment.unwrap_or("site"))
+        .env_remove("INVOCATION_ID")
+        .env_remove("JOURNAL_STREAM")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    if let Some(form) = deployment {
-        command.env("HIVEPOST_DEPLOYMENT", form);
-    }
+    let _ = &mut command;
     let child = command.spawn().expect("spawn hivepost-server");
     let guard = ServerGuard { child };
     wait_tcp(port, Duration::from_secs(20));
