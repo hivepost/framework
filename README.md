@@ -156,6 +156,31 @@ non-instance-admins.
   `rollback` summary (capability, host key readiness, count, latest point) that the upcoming
   upgrade engine will use for automatic pre-upgrade rollback points.
 
+- Upgrade preparation with automatic rollback point (upgrade system stage 4C-1):
+  `POST /api/console/updates/upgrade/prepare` re-runs the full 4A manifest
+  verification/compatibility gates (signature, channel/platform, downgrade,
+  `minFromVersion`, site schema range/ahead, installed extension compatibility), then
+  atomically claims the upgrade lock/transaction file `data/ops/upgrade-transaction.json`
+  (`create_new`, mode 0600; schema 1 with token, stage, versions, package hash, key
+  fingerprint, previous maintenance state), switches the site into maintenance mode
+  (`站点正在升级，请稍候。`) and automatically creates a rollback point with
+  `trigger: "upgrade"` before anything is downloaded or applied. Existing in-progress
+  transactions return `409 upgrade.in-progress`; blocked extensions return
+  `409 update.incompatible` with the blocker list; up-to-date manifests return
+  `409 upgrade.not-available`; failed rollback point creation or maintenance switching
+  rolls the preparation back completely (transaction removed, maintenance restored).
+  Audits record `system.upgrade.start` (success/failure with stage and metadata) plus
+  `system.upgrade.rollback` (`op: create`, `trigger: upgrade`). `POST
+  /api/console/updates/upgrade/abort` restores the pre-preparation maintenance state
+  (enabled flag and custom message), clears the transaction file and keeps the created
+  upgrade rollback point; audits `system.upgrade.fail` (`reason: aborted`, or
+  `no-active-upgrade` / `upgrade.none` when nothing is prepared). `GET
+  /api/console/updates` embeds `upgrade: { inProgress, transaction }` (token never
+  exposed). Console → System → Updates shows an "Upgrade preparation" card with the
+  target version, rollback point id and a cancel button, and an available update offers
+  "Start upgrade preparation (auto rollback point)". Download, staging, apply, restart
+  switching and health checks arrive in the next 4C stage.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -379,6 +404,10 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **更新检查（升级系统 4A）**：控制台「系统 → 更新」（仅实例管理员）展示当前版本、站点数据 schema、目标平台、更新通道（`stable` / `security`）、更新签名信任根与官方更新源配置状态，以及最近一次检查结果（存 `data/ops/update-state.json`，0600、原子写）。`POST /api/console/updates/check` 先校验签名更新清单 `update-manifest` v1（渠道、版本、`minFromVersion`、`schemaRange`、目标平台、包 SHA-256/大小、更新日志、`publishedAt`，以及对去掉 `signature` 后的清单做 JCS 规范化后的 Ed25519 签名）；清单来源为粘贴的离线清单或从 `HIVEPOST_UPDATE_FEED_URL` 拉取，受信任的官方更新公钥来自 `HIVEPOST_UPDATE_PUBLIC_KEY`（SPKI base64url，逗号分隔可配多把）。错签名/缺签名一律拒绝（`update.signature`）；降级（`update.downgrade`）、最低来源版本不足（`update.source-too-old`）、站点 schema 不在区间（`update.schema-range`）、站点数据超前（`update.state-ahead`）、通道/平台不符、以及已安装扩展不兼容（插件 `hostVersion`、平台应用 `platformVersion`）会阻断或拒绝更新（阻断时状态 `blocked` 并列出阻断项）。每次检查写审计 `system.update.check`（只记元信息，不记更新日志正文与密钥）；新版本首次可用时只公告一次 `system.upgrade.available`。本切片只做发现与校验：下载、暂存、安装与重启切换在后续切片落地。
 
 **回滚点（升级系统 4B）**：控制台「系统 → 更新」同时管理宿主内部回滚点（仅实例管理员 + CSRF），存于 `data/ops/rollback-points/<pointId>/`（0600、原子写、最多保留 5 个，超出淘汰最旧）：每个回滚点 = 数据库逻辑快照（`database.bin`，复用备份引擎的平台表 + 应用数据闭包导出）+ 站点文件快照（`files.bin`：`VERSION`、`config/`、`themes/`、`plugins/`、`apps/`、`data/` 本机状态；排除 `backups/`、`logs/`、`updates/`、`data/ops/rollback-points/` 与宿主密钥）+ 带 MAC 的 `manifest.json`。快照先 gzip 再用 AES-256-GCM 加密，密钥经 HKDF 从宿主本机临时密钥 `data/ops/rollback-key` 派生（32 字节随机 hex、0600、首次使用生成；仅宿主进程持有，API/审计/状态永不回显，也不进入用户备份 zip）；清单用同源 HMAC-SHA256 MAC 防篡改。接口：`GET/POST /api/console/updates/rollback-points`、`GET/DELETE .../{id}`、`POST .../{id}/verify`（解密 + 清单 MAC + 快照摘要 + 结构 + 文件路径校验；篡改返回 `rollback.corrupt`，宿主密钥缺失返回 `rollback.key`）、`POST .../{id}/restore`。恢复先完整校验快照，再自动开启维护模式并在结束后还原恢复前维护状态；文件替换按快照覆盖并移除快照外的新增文件（排除目录保持不动），数据库在单事务内清空现有平台/应用 schema 并按快照重建（失败整事务回滚）；任一阶段失败会回退已替换的站点文件并返回 `rollback.restore`；恢复完成后建议重启服务。所有操作审计 `system.upgrade.rollback`（`detail.op = create|verify|restore|delete`，仅元信息）。更新检查视图内嵌 `rollback` 摘要（能力、宿主密钥就绪、数量与最近回滚点），供后续升级引擎在应用更新前自动创建回滚点。
+
+**升级准备与自动升级回滚点（升级系统 4C-1）**：`POST /api/console/updates/upgrade/prepare` 先重新执行 4A 全量门控（验签、通道/平台、降级、`minFromVersion`、站点 schema 区间/超前、已安装扩展兼容），再原子占位升级锁与事务文件 `data/ops/upgrade-transaction.json`（`create_new`、0600；schema 1：令牌、阶段、版本、包哈希、密钥指纹、准备前维护状态），自动开启维护模式（`站点正在升级，请稍候。`）并在下载/应用任何内容之前自动创建 `trigger: "upgrade"` 回滚点。已有升级事务返回 `409 upgrade.in-progress`；扩展不兼容返回 `409 update.incompatible` 并附 `blockers`；已是最新返回 `409 upgrade.not-available`；创建回滚点或切换维护模式失败会完整撤销准备（删除事务文件、恢复维护状态）。审计 `system.upgrade.start`（成功/失败，含阶段与元信息）与 `system.upgrade.rollback`（`op: create`、`trigger: upgrade`）。`POST /api/console/updates/upgrade/abort` 恢复准备前的维护状态（开关与自定义文案）、清除事务文件并保留已创建的升级回滚点；审计 `system.upgrade.fail`（`reason: aborted`，无进行中事务时返回 `409 upgrade.none`）。`GET /api/console/updates` 内嵌 `upgrade: { inProgress, transaction }`（不回显令牌）。控制台「系统 → 更新」新增「升级准备」卡（目标版本、升级回滚点、取消按钮），可用更新时提供「开始升级准备（自动创建回滚点）」；下载、暂存、应用、重启切换与健康检查留待 4C 下一切片。
+
+**升级准备与自动升级回滚点（升级系统 4C-1）**：`POST /api/console/updates/upgrade/prepare` 先重新执行 4A 全量门控（验签、通道/平台、降级、`minFromVersion`、站点 schema 区间/超前、已安装扩展兼容），再原子占位升级锁与事务文件 `data/ops/upgrade-transaction.json`（`create_new`、0600；schema 1：令牌、阶段、版本、包哈希、密钥指纹、准备前维护状态），自动开启维护模式（`站点正在升级，请稍候。`）并在下载/应用任何内容之前自动创建 `trigger: "upgrade"` 回滚点。已有升级事务返回 `409 upgrade.in-progress`；扩展不兼容返回 `409 update.incompatible` 并附 `blockers`；已是最新返回 `409 upgrade.not-available`；创建回滚点或切换维护模式失败会完整撤销准备（删除事务文件、恢复维护状态）。审计 `system.upgrade.start`（成功/失败，含阶段与元信息）与 `system.upgrade.rollback`（`op: create`、`trigger: upgrade`）。`POST /api/console/updates/upgrade/abort` 恢复准备前的维护状态（开关与自定义文案）、清除事务文件并保留已创建的升级回滚点；审计 `system.upgrade.fail`（`reason: aborted`，无进行中事务时返回 `409 upgrade.none`）。`GET /api/console/updates` 内嵌 `upgrade: { inProgress, transaction }`（不回显令牌）。控制台「系统 → 更新」新增「升级准备」卡（目标版本、升级回滚点、取消按钮），可用更新时提供「开始升级准备（自动创建回滚点）」；下载、暂存、应用、重启切换与健康检查留待 4C 下一切片。
 
 ### CI 与发布
 

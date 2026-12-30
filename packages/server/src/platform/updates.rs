@@ -33,6 +33,8 @@ use hivepost_host::site_upgrade::{load_site_state, SITE_STATE_SCHEMA};
 use hivepost_host::update_manifest::{
     compare_versions, current_platform, verify_update_manifest, UpdateManifest,
 };
+use rand::rngs::OsRng;
+use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::cmp::Ordering;
@@ -54,11 +56,22 @@ const FETCH_TIMEOUT: Duration = Duration::from_secs(10);
 pub const UPDATE_TRUST_KEY_ENV: &str = "HIVEPOST_UPDATE_PUBLIC_KEY";
 pub const UPDATE_FEED_URL_ENV: &str = "HIVEPOST_UPDATE_FEED_URL";
 const AUDIT_ACTION: &str = "system.update.check";
+const AUDIT_UPGRADE_START: &str = "system.upgrade.start";
+const AUDIT_UPGRADE_FAIL: &str = "system.upgrade.fail";
+const UPGRADE_TX_REL: &str = "ops/upgrade-transaction.json";
+const UPGRADE_TX_SCHEMA: u32 = 1;
+const UPGRADE_TX_MAX_BYTES: u64 = 64 * 1024;
+const UPGRADE_MAINTENANCE_NOTICE: &str = "站点正在升级，请稍候。";
 
 pub fn console_routes() -> Router<PlatformWebState> {
     Router::new()
         .route("/api/console/updates", get(updates_get))
         .route("/api/console/updates/check", post(updates_check))
+        .route(
+            "/api/console/updates/upgrade/prepare",
+            post(upgrade_prepare),
+        )
+        .route("/api/console/updates/upgrade/abort", post(upgrade_abort))
 }
 
 /// 控制台设置里的更新偏好（`console/settings.json` 的 `updates` 字段，当前仅通道）。
@@ -262,9 +275,25 @@ fn build_view(
         "installSupported": false,
         "autoUpdate": { "supported": false, "enabled": false },
         "rollback": super::rollback_points::summary(data_dir),
+        "upgrade": upgrade_view(data_dir),
         "lastCheck": state.last_check,
         "lastError": state.last_error,
     })
+}
+
+fn full_view(
+    state: &PlatformWebState,
+    channel: &str,
+    keys: &[String],
+    stored: &UpdateStateFile,
+) -> Value {
+    build_view(
+        &state.data_dir,
+        channel,
+        keys,
+        update_feed_url().is_some(),
+        stored,
+    )
 }
 
 async fn updates_get(
@@ -277,14 +306,7 @@ async fn updates_get(
     let keys = update_trust_keys();
     let channel = super::console::saved_update_channel(&state.data_dir);
     let stored = load_state(&state.data_dir);
-    Json(build_view(
-        &state.data_dir,
-        &channel,
-        &keys,
-        update_feed_url().is_some(),
-        &stored,
-    ))
-    .into_response()
+    Json(full_view(&state, &channel, &keys, &stored)).into_response()
 }
 
 /* -------------------- 更新检查 -------------------- */
@@ -436,14 +458,7 @@ async fn updates_check(
                 }),
             )
             .await;
-            Json(build_view(
-                &state.data_dir,
-                &channel,
-                &keys,
-                update_feed_url().is_some(),
-                &stored,
-            ))
-            .into_response()
+            Json(full_view(&state, &channel, &keys, &stored)).into_response()
         }
         Err(failure) => {
             let mut stored = load_state(&state.data_dir);
@@ -480,30 +495,23 @@ struct ExecutedCheck {
     package_sha256: String,
     key_fingerprint: String,
     blocker_count: usize,
+    manifest: UpdateManifest,
+    blockers: Vec<Value>,
 }
 
 fn fail_code(code: &'static str, status: StatusCode, message: impl Into<String>) -> CheckFailure {
     CheckFailure::new(status, code, message)
 }
 
-async fn run_check(
-    state: &PlatformWebState,
-    channel: &str,
-    source: &'static str,
-    inline_manifest: Option<Value>,
-    keys: &[String],
-    now_ms: u64,
-) -> Result<ExecutedCheck, CheckFailure> {
-    // 1) 取清单：离线清单优先，否则从官方源拉取。
-    let raw_value: Value = match inline_manifest {
-        Some(value) if value.is_object() => value,
-        Some(_) => {
-            return Err(fail_code(
-                "update.manifest",
-                StatusCode::BAD_REQUEST,
-                "离线更新清单必须是 JSON 对象",
-            ))
-        }
+/// 取清单：离线清单优先，否则从官方源拉取并解析为 JSON。
+async fn resolve_manifest_value(inline_manifest: Option<Value>) -> Result<Value, CheckFailure> {
+    match inline_manifest {
+        Some(value) if value.is_object() => Ok(value),
+        Some(_) => Err(fail_code(
+            "update.manifest",
+            StatusCode::BAD_REQUEST,
+            "离线更新清单必须是 JSON 对象",
+        )),
         None => {
             let Some(url) = update_feed_url() else {
                 return Err(fail_code(
@@ -520,11 +528,33 @@ async fn run_check(
                     StatusCode::BAD_REQUEST,
                     "更新源返回的清单不是合法 JSON",
                 )
-            })?
+            })
         }
-    };
+    }
+}
 
-    // 2) 信任根与验签。
+async fn run_check(
+    state: &PlatformWebState,
+    channel: &str,
+    source: &'static str,
+    inline_manifest: Option<Value>,
+    keys: &[String],
+    now_ms: u64,
+) -> Result<ExecutedCheck, CheckFailure> {
+    let raw_value = resolve_manifest_value(inline_manifest).await?;
+    evaluate_update(state, channel, source, raw_value, keys, now_ms).await
+}
+
+/// 校验已取到的更新清单：验签 → 通道/平台 → 降级/最低来源版本 → 站点 schema → 扩展兼容。
+async fn evaluate_update(
+    state: &PlatformWebState,
+    channel: &str,
+    source: &'static str,
+    raw_value: Value,
+    keys: &[String],
+    now_ms: u64,
+) -> Result<ExecutedCheck, CheckFailure> {
+    // 1) 信任根与验签。
     if keys.is_empty() {
         return Err(fail_code(
             "update.trust-root",
@@ -550,7 +580,7 @@ async fn run_check(
                 "当前程序版本号无法解析",
             )
         })?;
-    // 3) 通道与平台门控。
+    // 2) 通道与平台门控。
     if manifest.channel != channel {
         return Err(fail_code(
             "update.channel",
@@ -570,7 +600,7 @@ async fn run_check(
         ));
     }
 
-    // 4) 版本门控：降级拒绝、最低来源版本。
+    // 3) 版本门控：降级拒绝、最低来源版本。
     let ordering = compare_versions(&manifest.version, current).unwrap_or(Ordering::Equal);
     if ordering == Ordering::Less {
         return Err(fail_code(
@@ -600,7 +630,7 @@ async fn run_check(
         }
     }
 
-    // 5) 站点 schema 门控：站点状态超前 fail-closed，来源 schema 必须落在清单区间内。
+    // 4) 站点 schema 门控：站点状态超前 fail-closed，来源 schema 必须落在清单区间内。
     let facts = site_facts(&state.data_dir);
     if facts.state_error {
         return Err(fail_code(
@@ -630,7 +660,7 @@ async fn run_check(
         ));
     }
 
-    // 6) 已安装扩展兼容门控（仅对更高版本执行）。
+    // 5) 已安装扩展兼容门控（仅对更高版本执行）。
     let up_to_date = ordering == Ordering::Equal;
     let blockers = if up_to_date {
         Vec::new()
@@ -665,9 +695,9 @@ async fn run_check(
         "status": status,
         "compatible": compatible,
         "keyFingerprint": verified.key_fingerprint,
-        "manifest": manifest,
+        "manifest": &manifest,
         "checks": checks,
-        "blockers": blockers,
+        "blockers": &blockers,
     });
     let version = manifest.version.clone();
     let package_sha256 = manifest.package.sha256.clone();
@@ -679,6 +709,8 @@ async fn run_check(
         package_sha256,
         key_fingerprint: verified.key_fingerprint,
         blocker_count,
+        manifest,
+        blockers,
     })
 }
 
@@ -746,6 +778,513 @@ fn build_checks(
             },
         }),
     ]
+}
+
+/* -------------------- 升级准备（4C · 升级前自动创建回滚点） -------------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpgradeTransaction {
+    schema: u32,
+    token: String,
+    stage: String,
+    from_version: String,
+    to_version: String,
+    channel: String,
+    sha256: String,
+    key_fingerprint: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    rollback_point_id: Option<String>,
+    maintenance_prev_enabled: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    maintenance_prev_message: Option<String>,
+    started_at_ms: u64,
+    updated_at_ms: u64,
+}
+
+#[derive(Debug, Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct EmptyRequest {}
+
+struct PrepareFailure {
+    failure: CheckFailure,
+    blockers: Option<Vec<Value>>,
+}
+
+impl PrepareFailure {
+    fn plain(failure: CheckFailure) -> Self {
+        Self {
+            failure,
+            blockers: None,
+        }
+    }
+}
+
+fn upgrade_tx_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(UPGRADE_TX_REL)
+}
+
+fn read_upgrade_tx(data_dir: &Path) -> Result<Option<UpgradeTransaction>, String> {
+    let path = upgrade_tx_path(data_dir);
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("读取升级事务文件失败".to_string()),
+    };
+    if meta.len() > UPGRADE_TX_MAX_BYTES {
+        return Err("升级事务文件超过大小上限".to_string());
+    }
+    let raw = fs::read_to_string(&path).map_err(|_| "读取升级事务文件失败".to_string())?;
+    let tx: UpgradeTransaction =
+        serde_json::from_str(&raw).map_err(|_| "升级事务文件损坏".to_string())?;
+    if tx.schema != UPGRADE_TX_SCHEMA {
+        return Err("升级事务文件版本不受支持".to_string());
+    }
+    Ok(Some(tx))
+}
+
+fn write_private_upgrade_tx(data_dir: &Path, tx: &UpgradeTransaction) -> Result<(), String> {
+    let path = upgrade_tx_path(data_dir);
+    let Some(parent) = path.parent() else {
+        return Err("升级事务路径非法".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建升级事务目录失败：{e}"))?;
+    let body = serde_json::to_vec_pretty(tx).map_err(|e| format!("序列化升级事务失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &body).map_err(|e| format!("写入升级事务失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("替换升级事务失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 原子占位创建升级事务文件（同时充当升级锁：同一时间只允许一项升级准备）。
+fn create_upgrade_tx_exclusive(data_dir: &Path, tx: &UpgradeTransaction) -> Result<(), bool> {
+    let path = upgrade_tx_path(data_dir);
+    let Some(parent) = path.parent() else {
+        return Err(false);
+    };
+    if fs::create_dir_all(parent).is_err() {
+        return Err(false);
+    }
+    let Ok(body) = serde_json::to_vec_pretty(tx) else {
+        return Err(false);
+    };
+    let mut options = fs::OpenOptions::new();
+    options.create_new(true).write(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    match options.open(&path) {
+        Ok(mut file) => {
+            if file.write_all(&body).is_err() {
+                let _ = fs::remove_file(&path);
+                Err(false)
+            } else {
+                Ok(())
+            }
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(true),
+        Err(_) => Err(false),
+    }
+}
+
+fn remove_upgrade_tx(data_dir: &Path) {
+    let _ = fs::remove_file(upgrade_tx_path(data_dir));
+}
+
+fn upgrade_view(data_dir: &Path) -> Value {
+    match read_upgrade_tx(data_dir) {
+        Ok(None) => json!({ "inProgress": false, "transaction": null }),
+        Ok(Some(tx)) => json!({
+            "inProgress": true,
+            "transaction": {
+                "stage": tx.stage,
+                "fromVersion": tx.from_version,
+                "toVersion": tx.to_version,
+                "channel": tx.channel,
+                "sha256": tx.sha256,
+                "keyFingerprint": tx.key_fingerprint,
+                "rollbackPointId": tx.rollback_point_id,
+                "startedAtMs": tx.started_at_ms,
+                "updatedAtMs": tx.updated_at_ms,
+            },
+        }),
+        Err(message) => json!({
+            "inProgress": true,
+            "transaction": null,
+            "error": message,
+        }),
+    }
+}
+
+async fn audit_upgrade(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    action: &str,
+    outcome: &str,
+    detail: Value,
+) {
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            action,
+            outcome,
+            Some(request_ctx.request_id.as_str()),
+            Some("site"),
+            Some("upgrade"),
+            detail,
+        )
+        .await;
+}
+
+fn parse_prepare_request(body: &Bytes) -> Result<CheckRequest, Response> {
+    if body.iter().all(|value| value.is_ascii_whitespace()) {
+        return Ok(CheckRequest {
+            channel: None,
+            manifest: None,
+        });
+    }
+    serde_json::from_slice::<CheckRequest>(body).map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "update.request",
+            "请求体不是合法 JSON、缺少必填字段或含未知字段",
+        )
+    })
+}
+
+fn resolve_request_channel(
+    state: &PlatformWebState,
+    requested: Option<&str>,
+) -> Result<String, Response> {
+    let Some(channel) = requested.map(str::trim).filter(|value| !value.is_empty()) else {
+        return Ok(super::console::saved_update_channel(&state.data_dir));
+    };
+    if !hivepost_host::update_manifest::UPDATE_CHANNELS.contains(&channel) {
+        return Err(json_error(
+            StatusCode::BAD_REQUEST,
+            "update.channel",
+            "更新通道只支持 stable / security",
+        ));
+    }
+    super::console::save_update_channel(&state.data_dir, channel)
+        .map_err(|error| json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", error))?;
+    Ok(channel.to_string())
+}
+
+async fn upgrade_prepare(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    let request = match parse_prepare_request(&body) {
+        Ok(request) => request,
+        Err(response) => return response,
+    };
+    let channel = match resolve_request_channel(&state, request.channel.as_deref()) {
+        Ok(channel) => channel,
+        Err(response) => return response,
+    };
+    let now_ms = site_backup::now_unix_ms();
+    let source = if request.manifest.is_some() {
+        "offline"
+    } else {
+        "feed"
+    };
+    let keys = update_trust_keys();
+    match prepare_upgrade_inner(&state, &channel, source, request.manifest, &keys, now_ms).await {
+        Ok((evaluated, tx)) => {
+            let mut stored = load_state(&state.data_dir);
+            stored.last_check = Some(evaluated.check);
+            stored.last_error = None;
+            let _ = save_state(&state.data_dir, &stored);
+            super::rollback_points::audit_rollback(
+                &state,
+                &session,
+                &request_ctx,
+                "success",
+                json!({
+                    "op": "create",
+                    "trigger": "upgrade",
+                    "pointId": tx.rollback_point_id,
+                    "toVersion": tx.to_version,
+                    "sha256": tx.sha256,
+                }),
+            )
+            .await;
+            audit_upgrade(
+                &state,
+                &session,
+                &request_ctx,
+                AUDIT_UPGRADE_START,
+                "success",
+                json!({
+                    "stage": tx.stage,
+                    "fromVersion": tx.from_version,
+                    "toVersion": tx.to_version,
+                    "channel": tx.channel,
+                    "sha256": tx.sha256,
+                    "keyFingerprint": tx.key_fingerprint,
+                    "rollbackPointId": tx.rollback_point_id,
+                    "maintenanceEnabled": true,
+                }),
+            )
+            .await;
+            Json(full_view(&state, &channel, &keys, &stored)).into_response()
+        }
+        Err(prepare_failure) => {
+            let failure = prepare_failure.failure;
+            audit_upgrade(
+                &state,
+                &session,
+                &request_ctx,
+                AUDIT_UPGRADE_START,
+                "failure",
+                json!({
+                    "stage": "preflight",
+                    "code": failure.code,
+                    "channel": channel,
+                    "source": source,
+                    "fromVersion": env!("CARGO_PKG_VERSION"),
+                    "blockerCount": prepare_failure
+                        .blockers
+                        .as_ref()
+                        .map(Vec::len)
+                        .unwrap_or(0),
+                }),
+            )
+            .await;
+            if let Some(blockers) = prepare_failure.blockers {
+                (
+                    failure.status,
+                    Json(json!({
+                        "error": failure.message,
+                        "code": failure.code,
+                        "blockers": blockers,
+                    })),
+                )
+                    .into_response()
+            } else {
+                json_error(failure.status, failure.code, failure.message)
+            }
+        }
+    }
+}
+
+async fn prepare_upgrade_inner(
+    state: &PlatformWebState,
+    channel: &str,
+    source: &'static str,
+    inline_manifest: Option<Value>,
+    keys: &[String],
+    now_ms: u64,
+) -> Result<(ExecutedCheck, UpgradeTransaction), PrepareFailure> {
+    // 升级锁：已有升级事务（准备中或已就绪）时拒绝并发准备。
+    if upgrade_tx_path(&state.data_dir).exists() {
+        return Err(PrepareFailure::plain(fail_code(
+            "upgrade.in-progress",
+            StatusCode::CONFLICT,
+            "已有进行中的升级准备；请先取消或完成当前升级事务",
+        )));
+    }
+    // 重新取清单并完成 4A 全量门控（验签、通道/平台、降级/来源版本、站点 schema、扩展兼容）。
+    let raw_value = resolve_manifest_value(inline_manifest)
+        .await
+        .map_err(PrepareFailure::plain)?;
+    let evaluated = evaluate_update(state, channel, source, raw_value, keys, now_ms)
+        .await
+        .map_err(PrepareFailure::plain)?;
+    match evaluated.status {
+        "available" => {}
+        "up-to-date" => {
+            return Err(PrepareFailure::plain(fail_code(
+                "upgrade.not-available",
+                StatusCode::CONFLICT,
+                "当前已是最新版本，无需升级",
+            )))
+        }
+        _ => {
+            return Err(PrepareFailure {
+                failure: CheckFailure::new(
+                    StatusCode::CONFLICT,
+                    "update.incompatible",
+                    "存在与目标版本不兼容的已安装扩展，升级已被阻断",
+                ),
+                blockers: Some(evaluated.blockers.clone()),
+            })
+        }
+    }
+    // 记录恢复前维护状态；升级准备期间自动开启维护模式。
+    let (prev_enabled, prev_message) = super::console::maintenance_status(&state.data_dir);
+    let mut token_raw = [0u8; 16];
+    OsRng.fill_bytes(&mut token_raw);
+    let mut tx = UpgradeTransaction {
+        schema: UPGRADE_TX_SCHEMA,
+        token: hex::encode(token_raw),
+        stage: "preparing".to_string(),
+        from_version: env!("CARGO_PKG_VERSION").to_string(),
+        to_version: evaluated.manifest.version.clone(),
+        channel: channel.to_string(),
+        sha256: evaluated.manifest.package.sha256.clone(),
+        key_fingerprint: evaluated.key_fingerprint.clone(),
+        rollback_point_id: None,
+        maintenance_prev_enabled: prev_enabled,
+        maintenance_prev_message: prev_message.clone(),
+        started_at_ms: now_ms,
+        updated_at_ms: now_ms,
+    };
+    match create_upgrade_tx_exclusive(&state.data_dir, &tx) {
+        Ok(()) => {}
+        Err(true) => {
+            return Err(PrepareFailure::plain(fail_code(
+                "upgrade.in-progress",
+                StatusCode::CONFLICT,
+                "已有进行中的升级准备；请先取消或完成当前升级事务",
+            )))
+        }
+        Err(false) => {
+            return Err(PrepareFailure::plain(fail_code(
+                "upgrade.io",
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "创建升级事务文件失败",
+            )))
+        }
+    }
+    if super::console::set_maintenance_status(
+        &state.data_dir,
+        true,
+        Some(UPGRADE_MAINTENANCE_NOTICE.to_string()),
+    )
+    .is_err()
+    {
+        remove_upgrade_tx(&state.data_dir);
+        return Err(PrepareFailure::plain(fail_code(
+            "upgrade.io",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "开启维护模式失败，已中止升级准备",
+        )));
+    }
+    // 升级前自动创建回滚点（trigger = upgrade）；失败则完整撤销准备（恢复维护状态与事务文件）。
+    let point = match super::rollback_points::create_point_with_trigger(state, "upgrade").await {
+        Ok(point) => point,
+        Err(error) => {
+            let _ =
+                super::console::set_maintenance_status(&state.data_dir, prev_enabled, prev_message);
+            remove_upgrade_tx(&state.data_dir);
+            return Err(PrepareFailure::plain(CheckFailure::new(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upgrade.rollback-point",
+                format!("创建升级回滚点失败：{}", error.message),
+            )));
+        }
+    };
+    tx.rollback_point_id = Some(point.point_id.clone());
+    tx.stage = "rollback-point-ready".to_string();
+    tx.updated_at_ms = now_ms;
+    if write_private_upgrade_tx(&state.data_dir, &tx).is_err() {
+        let _ = super::console::set_maintenance_status(&state.data_dir, prev_enabled, prev_message);
+        remove_upgrade_tx(&state.data_dir);
+        return Err(PrepareFailure::plain(fail_code(
+            "upgrade.io",
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "写入升级事务文件失败，已中止升级准备",
+        )));
+    }
+    Ok((evaluated, tx))
+}
+
+async fn upgrade_abort(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if !body.iter().all(|value| value.is_ascii_whitespace())
+        && serde_json::from_slice::<EmptyRequest>(&body).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update.request",
+            "取消升级准备不接受未知字段（请求体为 {} 或空）",
+        );
+    }
+    let tx = match read_upgrade_tx(&state.data_dir) {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            audit_upgrade(
+                &state,
+                &session,
+                &request_ctx,
+                AUDIT_UPGRADE_FAIL,
+                "failure",
+                json!({ "reason": "no-active-upgrade", "code": "upgrade.none" }),
+            )
+            .await;
+            return json_error(
+                StatusCode::CONFLICT,
+                "upgrade.none",
+                "当前没有进行中的升级准备",
+            );
+        }
+        Err(message) => {
+            return json_error(StatusCode::CONFLICT, "upgrade.transaction", message);
+        }
+    };
+    if super::console::set_maintenance_status(
+        &state.data_dir,
+        tx.maintenance_prev_enabled,
+        tx.maintenance_prev_message.clone(),
+    )
+    .is_err()
+    {
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upgrade.io",
+            "恢复维护状态失败",
+        );
+    }
+    remove_upgrade_tx(&state.data_dir);
+    audit_upgrade(
+        &state,
+        &session,
+        &request_ctx,
+        AUDIT_UPGRADE_FAIL,
+        "success",
+        json!({
+            "reason": "aborted",
+            "stage": tx.stage,
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "rollbackPointId": tx.rollback_point_id,
+            "maintenanceRestored": true,
+        }),
+    )
+    .await;
+    let stored = load_state(&state.data_dir);
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    Json(full_view(&state, &channel, &keys, &stored)).into_response()
 }
 
 /* -------------------- 已安装扩展扫描 -------------------- */

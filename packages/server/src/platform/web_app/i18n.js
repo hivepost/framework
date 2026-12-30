@@ -1483,6 +1483,24 @@
     '已从回滚点恢复，建议重启服务': 'Restored from rollback point; restarting the server is recommended',
     '创建回滚点将导出当前数据库与站点文件快照并加密保存到本机，可能耗时数秒。继续？': 'Creating a rollback point exports and encrypts the current database and site files to local storage, which may take a few seconds. Continue?',
     '删除回滚点后无法再用它恢复，继续删除？': 'A deleted rollback point can no longer be used for restore. Delete it?',
+    /* 系统 · 更新 · 升级准备 */
+    '升级准备': 'Upgrade preparation',
+    '回滚点已就绪': 'Rollback point ready',
+    '准备中…': 'Preparing…',
+    '正在准备…': 'Preparing…',
+    '目标版本': 'Target version',
+    '升级回滚点': 'Upgrade rollback point',
+    '开始时间': 'Started at',
+    '开始升级准备（自动创建回滚点）': 'Start upgrade preparation (auto rollback point)',
+    '将重新校验清单、进入维护模式并自动创建升级回滚点；下载/应用/重启在后续版本开放，可随时取消升级准备。': 'Re-verifies the manifest, enters maintenance mode and automatically creates an upgrade rollback point; download/apply/restart arrive in a later version, and preparation can be cancelled at any time.',
+    '升级准备已重新校验更新清单（下载、应用与重启切换在后续版本开放）；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。': 'Upgrade preparation re-verified the update manifest (download, apply and restart switching arrive in a later version); the site stays in maintenance mode and an upgrade rollback point has been created automatically. You can cancel preparation at any time to restore the previous maintenance state.',
+    '取消升级准备': 'Cancel upgrade preparation',
+    '取消升级准备不会删除已创建的升级回滚点': 'Cancelling preparation keeps the created upgrade rollback point',
+    '已创建升级回滚点并进入升级准备': 'Upgrade rollback point created; upgrade preparation started',
+    '已取消升级准备并恢复维护状态': 'Upgrade preparation cancelled; maintenance state restored',
+    '离线清单需重新粘贴并校验后才能开始升级准备': 'Paste and verify the offline manifest again before starting upgrade preparation',
+    '开始升级准备会重新校验更新清单，自动开启维护模式并创建升级回滚点。下载、应用与重启切换在后续版本开放；可随时取消升级准备并恢复维护状态。继续？': 'Starting upgrade preparation re-verifies the update manifest, enables maintenance mode and creates an upgrade rollback point. Download, apply and restart switching arrive in a later version; you can cancel preparation at any time to restore the maintenance state. Continue?',
+    '取消升级准备会恢复准备前的维护状态并清除升级事务（已创建的升级回滚点保留）。继续？': 'Cancelling preparation restores the previous maintenance state and clears the upgrade transaction (the created upgrade rollback point is kept). Continue?',
   };
 
   var lang = 'zh';

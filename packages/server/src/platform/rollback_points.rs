@@ -86,10 +86,10 @@ pub fn console_routes() -> Router<PlatformWebState> {
 
 /* -------------------- 错误与通用工具 -------------------- */
 
-struct RollbackError {
-    status: StatusCode,
-    code: &'static str,
-    message: String,
+pub(crate) struct RollbackError {
+    pub(crate) status: StatusCode,
+    pub(crate) code: &'static str,
+    pub(crate) message: String,
 }
 
 impl RollbackError {
@@ -408,10 +408,10 @@ struct PointBlobStorage {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
-struct PointManifest {
+pub(crate) struct PointManifest {
     format: String,
     format_version: u32,
-    point_id: String,
+    pub(crate) point_id: String,
     trigger: String,
     created_at_ms: u64,
     from_version: String,
@@ -685,6 +685,8 @@ fn is_excluded_rel(rel: &str) -> bool {
         || rel.starts_with("data/ops/rollback-points/")
         || rel == "data/ops/rollback-key"
         || rel == "data/ops/rollback-key.tmp"
+        || rel == "data/ops/upgrade-transaction.json"
+        || rel == "data/ops/upgrade-transaction.json.tmp"
 }
 
 fn walk_site_files(
@@ -959,7 +961,7 @@ fn apply_files(site: &Path, entries: &[FileEntry]) -> Result<usize, String> {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EmptyBody {}
 
-async fn audit_rollback(
+pub(crate) async fn audit_rollback(
     state: &PlatformWebState,
     session: &PlatformSession,
     request_ctx: &RequestContext,
@@ -1016,7 +1018,7 @@ async fn create_point(
         );
     }
     let started = Instant::now();
-    let result = create_point_inner(&state).await;
+    let result = create_point_with_trigger(&state, "manual").await;
     match result {
         Ok(manifest) => {
             audit_rollback(
@@ -1062,7 +1064,18 @@ async fn create_point(
     }
 }
 
-async fn create_point_inner(state: &PlatformWebState) -> Result<PointManifest, RollbackError> {
+/// 创建回滚点（`trigger`：`manual` 手动 / `upgrade` 升级前自动创建）。
+pub(crate) async fn create_point_with_trigger(
+    state: &PlatformWebState,
+    trigger: &str,
+) -> Result<PointManifest, RollbackError> {
+    if !matches!(trigger, "manual" | "upgrade") {
+        return Err(RollbackError::new(
+            StatusCode::BAD_REQUEST,
+            "rollback.request",
+            "回滚点触发来源只支持 manual / upgrade",
+        ));
+    }
     let _guard = BusyGuard::acquire()?;
     let site = site_root(&state.data_dir)?;
     let database_url = console::backup_database_url(&state.data_dir).ok_or_else(|| {
@@ -1115,7 +1128,7 @@ async fn create_point_inner(state: &PlatformWebState) -> Result<PointManifest, R
         format: POINT_FORMAT.to_string(),
         format_version: POINT_FORMAT_VERSION,
         point_id: point_id.clone(),
-        trigger: "manual".to_string(),
+        trigger: trigger.to_string(),
         created_at_ms,
         from_version: env!("CARGO_PKG_VERSION").to_string(),
         site_schema,

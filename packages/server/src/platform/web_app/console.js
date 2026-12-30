@@ -88,6 +88,8 @@
     updatesManifestText: '',
     rollbackBusy: false,
     rollbackNote: '',
+    upgradesBusy: false,
+    updatesLastManifestRaw: null,
     events: null,
     eventsError: '',
     audit: null,
@@ -405,6 +407,7 @@
         state.updatesError = '';
         state.updatesResultError = '';
         state.rollbackNote = '';
+        state.updatesLastManifestRaw = null;
         await loadUpdates();
       }
       else if (route === 'tasks') {
@@ -1290,6 +1293,7 @@
       if (channelSelect && channelSelect.value) body.channel = channelSelect.value;
       if (manifest) body.manifest = manifest;
       state.updates = await api('POST', '/api/console/updates/check', body);
+      state.updatesLastManifestRaw = manifest || null;
       if (manifest) state.updatesManifestText = '';
     } catch (err) {
       var message = err && err.message ? err.message : String(err);
@@ -1407,6 +1411,80 @@
     }
   }
 
+  async function prepareUpgrade() {
+    if (state.upgradesBusy) return;
+    if (!window.confirm('开始升级准备会重新校验更新清单，自动开启维护模式并创建升级回滚点。下载、应用与重启切换在后续版本开放；可随时取消升级准备并恢复维护状态。继续？')) return;
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      var body = {};
+      var last = state.updates && state.updates.lastCheck;
+      if (last && last.source === 'offline') {
+        if (!state.updatesLastManifestRaw) throw new Error('离线清单需重新粘贴并校验后才能开始升级准备');
+        body.manifest = state.updatesLastManifestRaw;
+      }
+      state.updates = await api('POST', '/api/console/updates/upgrade/prepare', body);
+      toast('已创建升级回滚点并进入升级准备');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.upgradesBusy = false;
+    render();
+  }
+
+  async function abortUpgrade() {
+    if (state.upgradesBusy) return;
+    if (!window.confirm('取消升级准备会恢复准备前的维护状态并清除升级事务（已创建的升级回滚点保留）。继续？')) return;
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      state.updates = await api('POST', '/api/console/updates/upgrade/abort', {});
+      toast('已取消升级准备并恢复维护状态');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.upgradesBusy = false;
+    render();
+  }
+
+  function upgradeCard(data) {
+    var up = data.upgrade || {};
+    if (!up.inProgress) return null;
+    var tx = up.transaction || {};
+    var stageText = tx.stage === 'rollback-point-ready' ? '回滚点已就绪' : '准备中…';
+    var abortBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '取消升级准备',
+      onclick: abortUpgrade
+    });
+    abortBtn.disabled = !!state.upgradesBusy;
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '升级准备' }),
+        h('span', { class: 'badge accent', text: stageText })
+      ),
+      h('p', { class: 'card-desc', text: '升级准备已重新校验更新清单（下载、应用与重启切换在后续版本开放）；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。' })
+    );
+    if (up.error) {
+      card.appendChild(h('div', { class: 'notice error', text: up.error }));
+    } else if (tx.toVersion) {
+      card.appendChild(h('dl', { class: 'rows' },
+        kvRow('目标版本', 'v' + tx.toVersion, '当前 v' + (tx.fromVersion || '—')),
+        kvRow('升级回滚点', tx.rollbackPointId || '—', tx.channel || ''),
+        kvRow('开始时间', formatTimestamp(tx.startedAtMs))
+      ));
+    }
+    card.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '取消升级准备不会删除已创建的升级回滚点' }),
+      h('span', { class: 'spacer' }),
+      abortBtn
+    ));
+    return card;
+  }
+
   function rollbackCard(data) {
     var rb = data.rollback || {};
     var points = rb.points || [];
@@ -1514,6 +1592,9 @@
       )
     ));
 
+    var upgradeSection = upgradeCard(data);
+    if (upgradeSection) wrap.appendChild(upgradeSection);
+
     var offlineArea = h('textarea', {
       class: 'input textarea mono', id: 'updates-manifest', rows: '5',
       placeholder: '在此粘贴离线更新清单 JSON（含 signature 字段）',
@@ -1567,6 +1648,16 @@
       );
       if (last.status === 'available') {
         resultCard.appendChild(h('div', { class: 'notice', text: '该版本可更新且已通过签名与兼容性校验。下载、暂存、安装与回滚将在后续升级引擎中开放。' }));
+        var prepareBtn = h('button', {
+          class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在准备…' : '开始升级准备（自动创建回滚点）',
+          onclick: prepareUpgrade
+        });
+        prepareBtn.disabled = !!state.upgradesBusy || !!(data.upgrade && data.upgrade.inProgress);
+        resultCard.appendChild(h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '将重新校验清单、进入维护模式并自动创建升级回滚点；下载/应用/重启在后续版本开放，可随时取消升级准备。' }),
+          h('span', { class: 'spacer' }),
+          prepareBtn
+        ));
       } else if (last.status === 'blocked') {
         resultCard.appendChild(h('div', { class: 'notice warn', text: '存在与目标版本不兼容的已安装扩展，升级已被阻断；请先处理下方阻断项。' }));
       }
