@@ -17,6 +17,13 @@
   var submitBtn = document.getElementById("submit");
   var busy = false;
   var EMAIL_RE = /^[^\s@]+@[^\s@.]+(\.[^\s@.]+)+$/;
+  var langToggle = document.getElementById("lang-toggle");
+  if (langToggle) {
+    if (window.HivePostI18n) langToggle.textContent = window.HivePostI18n.label();
+    langToggle.addEventListener("click", function () {
+      if (window.HivePostI18n) window.HivePostI18n.toggle();
+    });
+  }
 
   function setStatus(el, text, kind) {
     el.textContent = text || "";

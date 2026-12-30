@@ -26,6 +26,7 @@ const APP_CSP: &str = "default-src 'self'; script-src 'self' 'wasm-unsafe-eval';
 pub const PLATFORM_APP_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self'; connect-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'";
 const APP_JS: &str = include_str!("web_app/app.js");
 const APP_CSS: &str = include_str!("web_app/app.css");
+pub const I18N_JS: &str = include_str!("web_app/i18n.js");
 const LOGIN_JS: &str = include_str!("web_app/login.js");
 const LOGIN_CSS: &str = include_str!("web_app/login.css");
 const CONSOLE_JS: &str = include_str!("web_app/console.js");
@@ -44,6 +45,7 @@ const CONSOLE_HTML: &str = r#"<!doctype html>
 <div id="console-palette" class="palette" hidden></div>
 <div id="console-toast" class="toast" role="status" aria-live="polite" hidden></div>
 <script src="__CONSOLE_JS__" defer></script>
+<script src="__I18N_JS__" defer></script>
 </body>
 </html>
 "#;
@@ -57,6 +59,7 @@ pub struct WebAppAssets {
     app_css_path: String,
     login_js_path: String,
     login_css_path: String,
+    i18n_js_path: String,
     console_js_path: String,
     console_css_path: String,
     wasm: Option<Vec<u8>>,
@@ -93,6 +96,7 @@ impl WebAppAssets {
             app_css_path: content_addressed("app", "css", APP_CSS.as_bytes()),
             login_js_path: content_addressed("login", "js", LOGIN_JS.as_bytes()),
             login_css_path: content_addressed("login", "css", LOGIN_CSS.as_bytes()),
+            i18n_js_path: content_addressed("i18n", "js", I18N_JS.as_bytes()),
             console_js_path: content_addressed("console", "js", CONSOLE_JS.as_bytes()),
             console_css_path: content_addressed("console", "css", CONSOLE_CSS.as_bytes()),
             wasm,
@@ -114,6 +118,7 @@ impl WebAppAssets {
             .replace("__APP_JS__", &Self::asset_url(&self.app_js_path))
             .replace("__APP_CSS__", &Self::asset_url(&self.app_css_path))
             .replace("__APP_WASM__", &wasm_attr)
+            .replace("__I18N_JS__", &Self::asset_url(&self.i18n_js_path))
             .replace("__BRAND__", &escape_html(site_name))
     }
 
@@ -133,6 +138,7 @@ impl WebAppAssets {
         LOGIN_HTML
             .replace("__LOGIN_CSS__", &Self::asset_url(&self.login_css_path))
             .replace("__LOGIN_JS__", &Self::asset_url(&self.login_js_path))
+            .replace("__I18N_JS__", &Self::asset_url(&self.i18n_js_path))
             .replace("__ALLOWED_NEXT__", &escape_html(allowed_next_json))
             .replace("__MAINTENANCE_NOTICE__", &notice)
             .replace("__BRAND__", &escape_html(site_name))
@@ -142,6 +148,7 @@ impl WebAppAssets {
         CONSOLE_HTML
             .replace("__CONSOLE_CSS__", &Self::asset_url(&self.console_css_path))
             .replace("__CONSOLE_JS__", &Self::asset_url(&self.console_js_path))
+            .replace("__I18N_JS__", &Self::asset_url(&self.i18n_js_path))
             .replace("__USERNAME__", &escape_html(username))
             .replace("__WORKSPACE__", &escape_html(workspace))
             .replace("__BRAND__", &escape_html(site_name))
@@ -161,6 +168,9 @@ impl WebAppAssets {
         }
         if path == self.login_css_path {
             return Some((css, LOGIN_CSS.as_bytes()));
+        }
+        if path == self.i18n_js_path {
+            return Some((js, I18N_JS.as_bytes()));
         }
         if path == self.console_js_path {
             return Some((js, CONSOLE_JS.as_bytes()));
@@ -1909,9 +1919,11 @@ const LOGIN_HTML: &str = r#"<!doctype html>
     <input id="totp-code" name="totp-code" type="text" maxlength="32" inputmode="text" autocomplete="one-time-code" spellcheck="false" required>
     <button id="totp-submit" type="submit">验证并登录</button>
   </form>
+  <button id="lang-toggle" class="link-btn" type="button">EN</button>
   <p class="note">会话 12 小时有效；登录后的写操作会校验 CSRF 令牌。首次部署在完成管理员初始化前不会创建任何默认账号。管理员密码至少 12 个字符且不得为常见弱密码或包含用户名；两步验证（TOTP）为可选安全设置，可在控制台「设置 → 账号与安全」绑定。个人/团队档会创建默认普通工作区；可选择是否安装 Agent 工作台插件（不自动授予权限）。</p>
 </main>
 <script src="__LOGIN_JS__" defer></script>
+<script src="__I18N_JS__" defer></script>
 </body>
 </html>
 "#;
@@ -1932,6 +1944,7 @@ const APP_HTML: &str = r#"<!doctype html>
 <noscript>需要启用 JavaScript 才能使用 Web 工作台。</noscript>
 </main>
 <script src="__APP_JS__" defer></script>
+<script src="__I18N_JS__" defer></script>
 </body>
 </html>
 "#;
@@ -2047,6 +2060,15 @@ mod tests {
         }
         assert!(assets.asset("../app.js").is_none());
         assert!(assets.asset("unknown.js").is_none());
+        let (i18n_kind, i18n_bytes) = assets.asset(&assets.i18n_js_path).expect("i18n 资产可访问");
+        assert_eq!(i18n_kind, "text/javascript; charset=utf-8");
+        let i18n_text = std::str::from_utf8(i18n_bytes).unwrap();
+        assert!(i18n_text.contains("Forgot password?"));
+        assert!(page.contains("/assets/i18n."));
+        let login_page = assets.render_login_page("[\"/\"]", "站点", None);
+        assert!(login_page.contains("/assets/i18n."));
+        let console_page = assets.render_console_page("owner", "工作区", "站点");
+        assert!(console_page.contains("/assets/i18n."));
         let empty = WebAppAssets::new(None);
         assert!(empty.wasm_path.is_none());
         assert!(!empty

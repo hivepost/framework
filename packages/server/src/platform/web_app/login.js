@@ -36,6 +36,13 @@
   var resetConfirmSubmit = document.getElementById("reset-confirm-submit");
   var resetConfirmBack = document.getElementById("reset-confirm-back");
   var resetToken = new URLSearchParams(location.search).get("reset") || "";
+  var langToggle = document.getElementById("lang-toggle");
+  if (langToggle) {
+    if (window.HivePostI18n) langToggle.textContent = window.HivePostI18n.label();
+    langToggle.addEventListener("click", function () {
+      if (window.HivePostI18n) window.HivePostI18n.toggle();
+    });
+  }
   var challengeId = null;
   var ALLOWED_NEXT = [];
   try {

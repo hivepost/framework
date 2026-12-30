@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2z 界面中英双语层（控制台 / 登录 / 安装 / 工作区外壳）
+- 做了什么：新增 `web_app/i18n.js`（中→英精确词典 + DOM 文本/placeholder/title/aria-label 遍历 + MutationObserver 处理动态渲染；语言存 `localStorage.hivepost.lang`，切换后重载；未收录文案回退中文）；`web.rs` 嵌入并按内容寻址分发 `/assets/i18n.*.js`，登录/控制台/工作区页面注入双语脚本，控制台顶栏、登录页、安装向导与工作区状态栏新增中/英切换按钮；安装页新增 `/i18n.js` 路由与样式；词典覆盖登录/忘记密码重置/安装向导/控制台导航与主要页面（总览/设置分类/邮件/任务/健康/审计/扩展/维护/关于）及工作区基础外壳词条；README 中英同步。
+- 验证：`node --check i18n.js/login.js/install.js/console.js/app.js`、`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`xtask verify-template`、模块边界门禁、`git diff --check` 通过；`web_app_assets_are_content_addressed_and_whitelisted` 断言 i18n 资产可访问且三类页面注入脚本。
+- 提交：hivepost（main）。
+- 下一步：补齐词典未覆盖的长说明/动态提示与工作区更多细节文案；继续扩展契约 v2。
+
 ## 2026-12-30 · 1D-2y 通知补全：账号邀请 / 忘记口令重置 / 升级事件通知
 - 做了什么：平台迁移 v11 新增 `account_action_tokens`（仅存 SHA-256 令牌哈希，约定 30 分钟重置 / 7 天邀请，单次使用；临时认证表不进备份清单）；`auth.rs` 的 `create_account` 支持可选邮箱（校验+唯一）并新增 `issue_account_action_token` / `complete_account_action_token`（重发/再次申请作废旧令牌，确认后撤销既有会话、作废其余令牌并写 `account.password.reset` 审计）；`notify.rs` 增 `notify_recipient` 与邀请/重置/升级通知邮件（收件人为账号邮箱或通知接收邮箱）；`events.rs` 订阅 `system.upgrade.*` 事件发升级通知；`web.rs` 新增公开接口 `POST /api/auth/password-reset/request`（统一提示防枚举 + 恢复限速器限速）与 `POST /api/auth/password-reset/confirm`，创建账号带邮箱时发送邀请；登录页新增「忘记密码？」申请表单与 `/login?reset=<令牌>` 设置新口令表单；控制台 `users.manage` 与内置 user-admin 插件创建设置邮箱字段并触发邀请；README 中英同步。
 - 验证：集成测试 `account_invite_password_reset_and_upgrade_notifications`（创建带邮箱账号→邀请邮件与审计→弱口令拒绝→令牌设置新口令并校验旧口令失效/令牌单次/明文不落库→按邮箱/用户名申请重置、未知标识同提示不发信、重发作废旧令牌→升级事件发信且通知日志记录）；schema 版本断言同步到 v11；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check login.js/console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。

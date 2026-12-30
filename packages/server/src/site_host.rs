@@ -51,6 +51,7 @@ use crate::platform::web::setup_allowed_policy;
 const INSTALL_HTML: &str = include_str!("platform/web_app/install.html");
 const INSTALL_CSS: &str = include_str!("platform/web_app/install.css");
 const INSTALL_JS: &str = include_str!("platform/web_app/install.js");
+const INSTALL_I18N_JS: &str = include_str!("platform/web_app/i18n.js");
 
 const INSTALL_CSP: &str = "default-src 'none'; style-src 'self'; script-src 'self'; connect-src 'self'; img-src 'self' data:; form-action 'self'; base-uri 'none'; frame-ancestors 'none'";
 const INSTALL_BODY_LIMIT_BYTES: usize = 64 * 1024;
@@ -375,6 +376,7 @@ fn install_routes() -> Router<InstallState> {
         .route("/", get(install_index))
         .route("/install.css", get(install_css))
         .route("/install.js", get(install_js))
+        .route("/i18n.js", get(install_i18n_js))
         .route(
             "/api/install/test-db",
             post(install_test_db).layer(axum::extract::DefaultBodyLimit::max(
@@ -420,6 +422,20 @@ async fn install_css() -> Response {
             (header::CACHE_CONTROL, "no-store"),
         ],
         INSTALL_CSS,
+    )
+        .into_response()
+}
+
+async fn install_i18n_js() -> Response {
+    (
+        [
+            (
+                header::CONTENT_TYPE,
+                "application/javascript; charset=utf-8",
+            ),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        INSTALL_I18N_JS,
     )
         .into_response()
 }

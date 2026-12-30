@@ -707,6 +707,17 @@
         location.replace("/login?next=%2F");
       },
     });
+    elements.langButton = h("button", {
+      type: "button",
+      id: "lang-button",
+      text: window.HivePostI18n ? window.HivePostI18n.label() : "EN",
+      title: "切换界面语言（中 / EN）",
+      "aria-label": "切换界面语言",
+      onclick: function () {
+        if (window.HivePostI18n) window.HivePostI18n.toggle();
+      },
+    });
+    elements.statusBar.appendChild(elements.langButton);
     elements.statusBar.appendChild(elements.lockButton);
     elements.statusBar.appendChild(elements.logoutButton);
     elements.devicePanel = h("section", { id: "device-panel", className: "panel" });

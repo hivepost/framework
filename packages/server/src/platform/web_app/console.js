@@ -400,6 +400,11 @@
       h('button', { class: 'search-trigger', type: 'button', 'aria-label': '搜索与命令', onclick: openPalette },
         svgIcon('search'), h('span', { class: 'search-label', text: '搜索与命令' }), h('kbd', { text: 'Ctrl K' })),
       h('button', {
+        class: 'top-btn', type: 'button', title: '切换界面语言（中 / EN）', 'aria-label': '切换界面语言',
+        text: (window.HivePostI18n ? window.HivePostI18n.label() : 'EN'),
+        onclick: function () { if (window.HivePostI18n) window.HivePostI18n.toggle(); }
+      }),
+      h('button', {
         class: 'top-btn', type: 'button', title: currentScheme() === 'dark' ? '切换为浅色' : '切换为深色',
         'aria-label': '切换亮/暗', onclick: toggleScheme
       }, svgIcon(currentScheme() === 'dark' ? 'sun' : 'moon')),
