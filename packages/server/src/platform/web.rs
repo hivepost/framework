@@ -263,6 +263,7 @@ pub fn router(state: PlatformWebState) -> Router {
             post(delete_account),
         )
         .merge(super::workspace::routes())
+        .merge(super::privacy::routes())
         .merge(super::console::routes())
         .merge(super::content::console_routes())
         .merge(super::media::console_routes())

@@ -624,6 +624,33 @@ non-instance-admins.
   Upgrade events (`system.upgrade.available/succeeded/failed/rollback`) on the event bus are
   dispatched to the notification subscriber (email to the notification address).
 
+### Privacy export
+
+- Self-service export: any signed-in account can call `GET /api/account/privacy/export`
+  (or use Workspace → Account & security → "Export my data (ZIP)" / Console → Settings →
+  Account & security → "Export my data (privacy export)") to download
+  `hivepost-privacy-export-<username>-<ms>.zip` (`application/zip`, `Cache-Control: no-store`,
+  `X-Content-Type-Options: nosniff`, `Content-Disposition: attachment`). Instance admins can
+  export a specified account with `GET /api/console/privacy/export?username=<username>`
+  (case-insensitive; missing/invalid username returns `400 privacy.subject`, unknown account
+  `404 privacy.account-not-found`).
+- Archive contents (stored JSON files, 32 MiB limit → `413 privacy.too-large`): `manifest.json`
+  (format `hivepost-privacy-export` v1, `subject`, `requestedBy.mode` = `self` /
+  `instance-admin`, `generatedAtMs`, file sizes + SHA-256, counts, included/excluded
+  declarations), `account.json` (profile, email, status, instance roles, 2FA enabled/updated
+  timestamps, account-root registration metadata, device and session metadata without tokens or
+  keys), `workspaces.json` (memberships and roles), `content.json` (entries authored by the
+  subject with body/fields/terms), `media.json` (metadata for media created by the subject;
+  binary objects are not included), and `activity.json` (latest 5000 instance-scope audit events
+  performed by the subject, with sensitive detail keys stripped and strings bounded).
+- Redaction: password hashes and password material, account action tokens, login throttle and
+  challenge tables, TOTP secrets and recovery codes, session token hashes and CSRF tokens,
+  device keys and credentials, account-root keys, workspace E2EE ciphertext and keys,
+  workspace-scope audit events and other accounts' personal data are never included. Queries
+  are scoped to the subject (`account` RLS for self export, `instance` for admin export), and
+  every export is audited as `account.privacy.export` (mode, subject, bytes, counts — never the
+  archive body).
+
 ### Backup and restore
 
 - Console → Settings → Backup: create an encrypted full-site backup, download any backup as a zip,
@@ -828,6 +855,12 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - 「发送测试邮件」调用 `POST /api/console/smtp/test`（仅实例管理员 + CSRF），用已保存配置发出纯文本测试邮件（主题带当前站点名），用于先验证连通性、加密与认证。
 - 定时备份失败通知：填写通知接收邮箱后，系统定时备份失败时会通过已保存的 SMTP 配置自动发信（主题带站点名，正文含错误码与处理建议），无论成功、跳过或失败都会向 `data/ops/notifications.jsonl` 追加脱敏记录（0600、限制历史长度，不含口令）；控制台「最近通知」展示最近 10 条。通知结果不影响定时备份本身的错误码与备份状态。
 - 账号邮件：创建账号（平台管理接口或用户管理插件）可附带可选邮箱，宿主签发一次性限时邀请/设置口令令牌并向该邮箱发送 `/login?reset=<令牌>` 链接；登录页「忘记密码？」调用 `POST /api/auth/password-reset/request`（统一提示防枚举、按标识与来源 IP 限速、仅发往账号绑定邮箱），重置表单通过 `POST /api/auth/password-reset/confirm` 消费令牌（库中仅存 SHA-256 哈希于 `account_action_tokens`，单次使用，重置 30 分钟 / 邀请 7 天有效；成功会撤销既有会话并作废其余令牌）。事件总线上的升级事件（`system.upgrade.available/succeeded/failed/rollback`）由订阅者向通知接收邮箱发送邮件。
+
+### 隐私导出（自助数据导出）
+
+- 自助导出：任意已登录账号可调用 `GET /api/account/privacy/export`（或在工作区「设置 → 账号与安全 → 导出我的数据（ZIP）」、控制台「设置 → 账号与安全 → 导出我的数据（隐私导出）」）下载 `hivepost-privacy-export-<用户名>-<毫秒>.zip`（`application/zip`、`Cache-Control: no-store`、`X-Content-Type-Options: nosniff`、`Content-Disposition: attachment`）。实例管理员可通过 `GET /api/console/privacy/export?username=<用户名>` 代指定账号导出（用户名大小写不敏感；缺参/非法返回 `400 privacy.subject`，账号不存在返回 `404 privacy.account-not-found`）。
+- 归档内容（stored JSON 多文件，未压缩总上限 32 MiB，超限返回 `413 privacy.too-large`）：`manifest.json`（格式 `hivepost-privacy-export` v1、目标账号 `subject`、请求者 `requestedBy.mode` = `self` / `instance-admin`、生成时间、文件字节数与 SHA-256 清单、计数、included/excluded 声明）、`account.json`（账号资料、邮箱、状态、实例角色、2FA 启用/更新时间、账号根注册元信息、不含令牌/密钥的设备与会话元数据）、`workspaces.json`（工作区成员关系与角色）、`content.json`（本人创建的内容条目，含正文/字段/分类标签）、`media.json`（本人上传的媒体元数据，不含二进制对象）、`activity.json`（本人执行的最近 5000 条实例级账号操作审计，敏感详情键剔除、长字符串截断）。
+- 脱敏边界：不包含口令哈希与口令材料、账号动作令牌、登录限速/挑战表、TOTP 密钥与恢复码、会话令牌哈希与 CSRF 令牌、设备密钥与凭据、账号根密钥、工作区端到端密文与密钥信封、工作区级审计事件以及其他账号的个人数据。查询按目标账号作用域执行（本人走 `account` RLS，管理员走 `instance`），每次导出写审计 `account.privacy.export`（只记 mode/目标账号/字节数/计数，不含归档正文）。
 
 ### 备份与恢复
 

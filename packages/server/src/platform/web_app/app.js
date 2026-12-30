@@ -134,6 +134,10 @@
       "auth.totp-state": "TOTP 状态冲突（已启用/未启用或需走运维重置）",
       "workspace.export": "工作区导出/导入包格式、口令或大小非法（单文件上限 256 MiB）",
       "workspace.export-incomplete": "当前设备缺少部分保留 epoch 的工作区密钥，无法完成完整导出",
+      "privacy.account-not-found": "账号不存在",
+      "privacy.too-large": "隐私导出数据超过 32 MiB 上限",
+      "privacy.db": "隐私导出数据库操作失败",
+      "privacy.export": "隐私导出归档生成失败",
       "plugin.delisted": "插件已下架，禁止安装/启用",
       "plugin.advisory.blocked": "插件存在严重安全公告，已阻止操作",
       "platform.unavailable": "服务暂时不可用，请稍后重试",
@@ -5531,6 +5535,43 @@
     );
   }
 
+  async function exportPrivacyDataFlow(button) {
+    setError("");
+    setStatus("正在生成隐私导出归档…");
+    if (button) button.disabled = true;
+    try {
+      var response = await fetch("/api/account/privacy/export", {
+        method: "GET",
+        credentials: "same-origin",
+        headers: { Accept: "application/zip" },
+      });
+      if (!response.ok) {
+        var data = null;
+        try {
+          data = await response.json();
+        } catch (_) {
+          data = null;
+        }
+        throw new AppError(
+          (data && data.code) || "privacy.export",
+          (data && data.error) || "隐私导出失败（HTTP " + response.status + "）",
+          response.status
+        );
+      }
+      var disposition = response.headers.get("Content-Disposition") || "";
+      var match = /filename="([^"]+)"/.exec(disposition);
+      var filename = match ? match[1] : "hivepost-privacy-export.zip";
+      var buffer = await response.arrayBuffer();
+      downloadBytes(filename, new Uint8Array(buffer), "application/zip", true);
+      setStatus(
+        "已生成隐私导出归档（" + buffer.byteLength + " 字节）并写入审计记录。",
+        "ok"
+      );
+    } finally {
+      if (button) button.disabled = false;
+    }
+  }
+
   function renderSecurityPanel() {
     if (!elements.securityPanel) return;
     clearNode(elements.securityPanel);
@@ -5900,6 +5941,31 @@
       );
       elements.securityPanel.appendChild(disableForm);
     }
+
+    elements.securityPanel.appendChild(h("h3", { text: "隐私与数据导出" }));
+    elements.securityPanel.appendChild(
+      h("p", {
+        className: "hint",
+        text:
+          "导出当前账号的可下载归档（ZIP，内含 JSON）：账号资料、工作区成员关系、本人创建的内容与媒体元数据、本人账号操作记录。归档不包含口令哈希、会话令牌、TOTP 密钥/恢复码、设备密钥/凭据、工作区端到端密文或其他账号的个人数据；导出操作会写入审计。",
+      })
+    );
+    var privacyButton = h("button", {
+      id: "privacy-export-button",
+      type: "button",
+      text: "导出我的数据（ZIP）",
+      onclick: async function () {
+        try {
+          await exportPrivacyDataFlow(privacyButton);
+        } catch (error) {
+          setError(humanize(error));
+          setStatus("");
+        }
+      },
+    });
+    elements.securityPanel.appendChild(
+      h("div", { className: "actions" }, privacyButton)
+    );
   }
 
   // ---------------- 启动 ----------------

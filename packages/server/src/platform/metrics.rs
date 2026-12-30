@@ -279,6 +279,8 @@ pub fn route_template(path: &str) -> &'static str {
         "/api/auth/totp/disable" => return "/api/auth/totp/disable",
         "/api/account/root" => return "/api/account/root",
         "/api/account/devices" => return "/api/account/devices",
+        "/api/account/privacy/export" => return "/api/account/privacy/export",
+        "/api/console/privacy/export" => return "/api/console/privacy/export",
         "/api/invitations" => return "/api/invitations",
         "/api/workspaces" => return "/api/workspaces",
         _ => {}

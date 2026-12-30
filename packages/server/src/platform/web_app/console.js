@@ -6570,6 +6570,10 @@
       text: totpEnabled ? '重新绑定两步验证' : '绑定两步验证',
       onclick: function () { openTotpDialog(totpEnabled); }
     }));
+    buttons.push(h('a', {
+      class: 'btn btn-sm', href: '/api/account/privacy/export', download: '',
+      text: '导出我的数据（隐私导出）'
+    }));
     buttons.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '退出登录', onclick: logout }));
     return h('section', { class: 'card' },
       h('h2', { class: 'card-title', text: '账号与安全' }),

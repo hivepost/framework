@@ -212,3 +212,8 @@ required-features = ["platform"]
 name = "media"
 path = "tests/media.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "privacy"
+path = "tests/privacy.rs"
+required-features = ["platform"]
