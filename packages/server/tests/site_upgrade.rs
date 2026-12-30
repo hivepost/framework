@@ -298,7 +298,7 @@ fn packaged_exe_dir_is_site_root_and_baseline_state_is_written() {
                             || error.raw_os_error() == Some(26)) =>
                 {
                     attempt += 1;
-                    thread::sleep(Duration::from_millis(50));
+                    std::thread::sleep(Duration::from_millis(50));
                 }
                 Err(error) => panic!("spawn packaged hivepost-server: {error}"),
             }
