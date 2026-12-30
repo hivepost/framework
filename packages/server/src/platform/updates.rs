@@ -16,6 +16,7 @@
 
 use super::apps::manifest::platform_version_allows;
 use super::auth::PlatformSession;
+use super::deployment::{self, DeploymentForm};
 use super::events;
 use super::logging::RequestContext;
 use super::site_backup;
@@ -114,6 +115,7 @@ pub fn console_routes() -> Router<PlatformWebState> {
         .route("/api/console/updates/upgrade/abort", post(upgrade_abort))
         .route("/api/console/updates/upgrade/unpack", post(upgrade_unpack))
         .route("/api/console/updates/upgrade/apply", post(upgrade_apply))
+        .route("/api/console/updates/upgrade/switch", post(upgrade_switch))
         .route("/api/console/updates/upgrade/stage", post(upgrade_stage))
         .route(
             "/api/console/updates/upgrade/stage/upload",
@@ -324,6 +326,7 @@ fn build_view(
         "installSupported": false,
         "autoUpdate": { "supported": false, "enabled": false },
         "rollback": super::rollback_points::summary(data_dir),
+        "deployment": deployment::deployment_view(data_dir),
         "upgrade": upgrade_view(data_dir),
         "lastCheck": state.last_check,
         "lastError": state.last_error,
@@ -854,6 +857,10 @@ struct UpgradeTransaction {
     unpacked: Option<UnpackedPackage>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     applied_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    release: Option<ReleaseInfo>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    switched_at_ms: Option<u64>,
     maintenance_prev_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintenance_prev_message: Option<String>,
@@ -880,6 +887,15 @@ struct UnpackedPackage {
     entries: u64,
     bytes: u64,
     unpacked_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ReleaseInfo {
+    dir: String,
+    files: u64,
+    bytes: u64,
+    installed_at_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1000,6 +1016,8 @@ fn upgrade_view(data_dir: &Path) -> Value {
                 "staged": tx.staged,
                 "unpacked": tx.unpacked,
                 "appliedAtMs": tx.applied_at_ms,
+                "release": tx.release,
+                "switchedAtMs": tx.switched_at_ms,
                 "startedAtMs": tx.started_at_ms,
                 "updatedAtMs": tx.updated_at_ms,
             },
@@ -1189,7 +1207,10 @@ async fn prepare_upgrade_inner(
     // 上一轮已 applied（应用并健康检查通过）的事务在此收尾清理，允许开始新的升级准备。
     if upgrade_tx_path(&state.data_dir).exists() {
         match read_upgrade_tx(&state.data_dir) {
-            Ok(Some(existing)) if existing.stage == "applied" => {
+            Ok(Some(existing))
+                if existing.stage == "applied"
+                    || switched_to_current(&state.data_dir, &existing) =>
+            {
                 remove_upgrade_tx(&state.data_dir);
             }
             _ => {
@@ -1247,6 +1268,8 @@ async fn prepare_upgrade_inner(
         staged: None,
         unpacked: None,
         applied_at_ms: None,
+        release: None,
+        switched_at_ms: None,
         maintenance_prev_enabled: prev_enabled,
         maintenance_prev_message: prev_message.clone(),
         started_at_ms: now_ms,
@@ -1369,11 +1392,11 @@ async fn upgrade_abort(
             "恢复维护状态失败",
         );
     }
-    if tx.stage == "applied" {
+    if tx.stage == "applied" || tx.stage == "switched" {
         return json_error(
             StatusCode::CONFLICT,
             "upgrade.state",
-            "升级包已应用到站点，如需回退请使用升级回滚点恢复",
+            "升级包已应用到站点或已切换发布，如需回退请使用升级回滚点恢复",
         );
     }
     let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
@@ -2302,15 +2325,7 @@ async fn stage_upgrade_package(
         )
         .await;
     }
-    if tx.to_version.is_empty()
-        || tx.to_version.len() > 32
-        || tx.to_version.starts_with('.')
-        || tx.to_version.ends_with('.')
-        || !tx
-            .to_version
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
+    if !deployment::valid_version_label(&tx.to_version) {
         return stage_fail(
             state,
             session,
@@ -2572,15 +2587,7 @@ async fn upgrade_unpack(
         )
         .await;
     }
-    if tx.to_version.is_empty()
-        || tx.to_version.len() > 32
-        || tx.to_version.starts_with('.')
-        || tx.to_version.ends_with('.')
-        || !tx
-            .to_version
-            .bytes()
-            .all(|byte| byte.is_ascii_digit() || byte == b'.')
-    {
+    if !deployment::valid_version_label(&tx.to_version) {
         return unpack_fail(
             &state,
             &session,
@@ -2829,6 +2836,7 @@ fn write_upgrade_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
         .unwrap_or("file");
     let tmp = target.with_file_name(format!(".hp-upgrade-{}.tmp", name));
     fs::write(&tmp, bytes).map_err(|e| format!("写入升级文件失败：{e}"))?;
+    deployment::set_executable_if_program(&tmp);
     if fs::rename(&tmp, target).is_ok() {
         return Ok(());
     }
@@ -2898,6 +2906,75 @@ async fn post_apply_health(state: &PlatformWebState) -> Result<(), String> {
     Ok(())
 }
 
+/// 当前升级事务是否已切换发布且 `current` 已指向目标版本（重启后收尾/下次准备可直接清理）。
+fn switched_to_current(data_dir: &Path, tx: &UpgradeTransaction) -> bool {
+    if tx.stage != "switched" {
+        return false;
+    }
+    site_backup::site_root_from_data_dir(data_dir)
+        .and_then(|root| deployment::read_current_version(&root))
+        .as_deref()
+        == Some(tx.to_version.as_str())
+}
+
+async fn manual_deploy_fail(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    tx: Option<&UpgradeTransaction>,
+    op: &str,
+    form: DeploymentForm,
+) -> Response {
+    let version = tx.map(|value| value.to_version.as_str());
+    let guidance = deployment::manual_guidance(form, version)
+        .unwrap_or_else(|| "当前部署形态不支持原地升级".to_string());
+    audit_upgrade(
+        state,
+        session,
+        request_ctx,
+        AUDIT_UPGRADE_FAIL,
+        "failure",
+        json!({
+            "reason": "manual-deploy",
+            "op": op,
+            "deployment": form.as_str(),
+            "toVersion": version,
+            "rollbackPointId": tx.and_then(|value| value.rollback_point_id.clone()),
+        }),
+    )
+    .await;
+    json_error(StatusCode::CONFLICT, "upgrade.manual-deploy", guidance)
+}
+
+async fn switch_fail(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    tx: &UpgradeTransaction,
+    status: StatusCode,
+    code: &'static str,
+    message: impl Into<String>,
+) -> Response {
+    let message = message.into();
+    audit_upgrade(
+        state,
+        session,
+        request_ctx,
+        AUDIT_UPGRADE_FAIL,
+        "failure",
+        json!({
+            "reason": "switch-failed",
+            "stage": "switch",
+            "op": "switch",
+            "code": code,
+            "toVersion": tx.to_version,
+            "rollbackPointId": tx.rollback_point_id,
+        }),
+    )
+    .await;
+    json_error(status, code, message)
+}
+
 async fn apply_fail(
     state: &PlatformWebState,
     session: &PlatformSession,
@@ -2922,6 +2999,15 @@ async fn apply_fail(
     );
     let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
     let removed_unpacked = remove_unpacked_package(&state.data_dir, &tx.to_version);
+    let removed_release = site_backup::site_root_from_data_dir(&state.data_dir)
+        .map(|root| {
+            if deployment::read_current_version(&root).as_deref() == Some(tx.to_version.as_str()) {
+                false
+            } else {
+                deployment::remove_release(&root, &tx.to_version)
+            }
+        })
+        .unwrap_or(false);
     remove_upgrade_tx(&state.data_dir);
     let rolled_back = rollback_result.is_ok();
     if rolled_back {
@@ -2953,6 +3039,7 @@ async fn apply_fail(
             "rolledBack": rolled_back,
             "stagedRemoved": removed_staged,
             "unpackedRemoved": removed_unpacked,
+            "releaseRemoved": removed_release,
         }),
     )
     .await;
@@ -3015,6 +3102,10 @@ async fn upgrade_apply(
             "升级应用仅支持站点目录模式",
         );
     };
+    let form = deployment::detect_deployment_form();
+    if form != DeploymentForm::Site {
+        return manual_deploy_fail(&state, &session, &request_ctx, Some(&tx), "apply", form).await;
+    }
     let unpacked_dir = root.join("updates/unpacked").join(&tx.to_version);
     if !unpacked_dir.is_dir() {
         return json_error(
@@ -3078,12 +3169,30 @@ async fn upgrade_apply(
     if let Err(message) = post_apply_health(&state).await {
         return apply_fail(&state, &session, &request_ctx, &tx, &message).await;
     }
+    // 安装发布目录 releases/<version>/（完整更新包载荷，跳过受保护路径）。
+    let release_install = match deployment::install_release(
+        &root,
+        &tx.to_version,
+        &unpacked_dir,
+        &is_protected_site_path,
+    ) {
+        Ok(value) => value,
+        Err(message) => {
+            return apply_fail(&state, &session, &request_ctx, &tx, &message).await;
+        }
+    };
     // 成功：进入 applied（待重启生效），还原维护模式，清理升级产物并审计成功。
     let applied_at_ms = site_backup::now_unix_ms();
     let mut next = tx.clone();
     next.stage = "applied".to_string();
     next.updated_at_ms = applied_at_ms;
     next.applied_at_ms = Some(applied_at_ms);
+    next.release = Some(ReleaseInfo {
+        dir: format!("releases/{}", tx.to_version),
+        files: release_install.files,
+        bytes: release_install.bytes,
+        installed_at_ms: applied_at_ms,
+    });
     if write_private_upgrade_tx(&state.data_dir, &next).is_err() {
         return apply_fail(&state, &session, &request_ctx, &tx, "写入升级事务文件失败").await;
     }
@@ -3109,7 +3218,150 @@ async fn upgrade_apply(
             "rollbackPointId": tx.rollback_point_id,
             "filesApplied": files_applied,
             "filesSkipped": files_skipped,
+            "release": format!("releases/{}", tx.to_version),
+            "releaseFiles": release_install.files,
             "restartPending": true,
+        }),
+    )
+    .await;
+    let stored = load_state(&state.data_dir);
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    Json(full_view(&state, &channel, &keys, &stored)).into_response()
+}
+
+/// 4D · 切换发布：把 `current` 原子指向 `releases/<to_version>/`（要求事务处于 `applied`）。
+/// 容器 / systemd 形态不原地修改文件，只返回重建/重新部署提示。
+async fn upgrade_switch(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if !body.iter().all(|value| value.is_ascii_whitespace())
+        && serde_json::from_slice::<EmptyRequest>(&body).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update.request",
+            "切换发布不接受未知字段（请求体为 {} 或空）",
+        );
+    }
+    let _guard = match UpgradeOpGuard::acquire() {
+        Ok(guard) => guard,
+        Err(failure) => return json_error(failure.status, failure.code, failure.message),
+    };
+    let tx = match read_upgrade_tx(&state.data_dir) {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "upgrade.none",
+                "当前没有进行中的升级准备",
+            )
+        }
+        Err(message) => return json_error(StatusCode::CONFLICT, "upgrade.transaction", message),
+    };
+    if tx.stage != "applied" {
+        return json_error(
+            StatusCode::CONFLICT,
+            "upgrade.state",
+            format!("当前升级事务处于 {}，尚不能切换发布", tx.stage),
+        );
+    }
+    let form = deployment::detect_deployment_form();
+    if form != DeploymentForm::Site {
+        return manual_deploy_fail(&state, &session, &request_ctx, Some(&tx), "switch", form).await;
+    }
+    let Some(root) = site_backup::site_root_from_data_dir(&state.data_dir) else {
+        return switch_fail(
+            &state,
+            &session,
+            &request_ctx,
+            &tx,
+            StatusCode::CONFLICT,
+            "upgrade.config",
+            "发布切换仅支持站点目录模式",
+        )
+        .await;
+    };
+    let target_release = deployment::release_dir(&root, &tx.to_version);
+    if !deployment::release_has_server(&target_release) {
+        return switch_fail(
+            &state,
+            &session,
+            &request_ctx,
+            &tx,
+            StatusCode::CONFLICT,
+            "upgrade.state",
+            "发布目录缺失或不完整，请重新应用更新包",
+        )
+        .await;
+    }
+    let previous = deployment::read_current_version(&root);
+    if let Err(message) = deployment::switch_current(&root, &tx.to_version) {
+        return switch_fail(
+            &state,
+            &session,
+            &request_ctx,
+            &tx,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upgrade.io",
+            message,
+        )
+        .await;
+    }
+    let switched_at_ms = site_backup::now_unix_ms();
+    let mut next = tx.clone();
+    next.stage = "switched".to_string();
+    next.updated_at_ms = switched_at_ms;
+    next.switched_at_ms = Some(switched_at_ms);
+    if let Err(message) = write_private_upgrade_tx(&state.data_dir, &next) {
+        // 写事务失败：把 current 恢复到切换前状态。
+        match previous {
+            Some(version) => {
+                if deployment::switch_current(&root, &version).is_err() {
+                    deployment::remove_current_link(&root);
+                }
+            }
+            None => {
+                deployment::remove_current_link(&root);
+            }
+        }
+        return switch_fail(
+            &state,
+            &session,
+            &request_ctx,
+            &tx,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upgrade.io",
+            format!("写入升级事务文件失败：{message}"),
+        )
+        .await;
+    }
+    let pruned_releases = deployment::prune_releases(&root, deployment::MAX_RELEASES);
+    let _ = deployment::cleanup_release_artifacts(&root);
+    audit_upgrade(
+        &state,
+        &session,
+        &request_ctx,
+        "system.upgrade.success",
+        "success",
+        json!({
+            "stage": "switched",
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "sha256": tx.sha256,
+            "keyFingerprint": tx.key_fingerprint,
+            "rollbackPointId": tx.rollback_point_id,
+            "release": format!("releases/{}", tx.to_version),
+            "deployment": form.as_str(),
+            "restartMode": deployment::restart_mode(),
+            "restartPending": true,
+            "prunedReleases": pruned_releases,
         }),
     )
     .await;

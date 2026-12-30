@@ -675,7 +675,10 @@ fn path_from_rel(rel: &str) -> Result<PathBuf, String> {
 
 fn is_excluded_rel(rel: &str) -> bool {
     let first = rel.split('/').next().unwrap_or("");
-    if matches!(first, "backups" | "logs" | "updates") {
+    if matches!(
+        first,
+        "backups" | "logs" | "updates" | "releases" | "current"
+    ) {
         return true;
     }
     if first.starts_with(".rollback-") {
@@ -951,6 +954,7 @@ fn apply_files(site: &Path, entries: &[FileEntry]) -> Result<usize, String> {
         }
         fs::write(&path, &entry.data)
             .map_err(|e| format!("写入文件失败（{}）：{e}", entry.path))?;
+        super::deployment::set_executable_if_program(&path);
     }
     Ok(removed)
 }
@@ -1438,6 +1442,7 @@ async fn restore_point_inner(
         Ok(removed) => removed,
         Err(message) => {
             let _ = apply_files(&site, &pre_entries);
+            super::deployment::repair_current_link(&site);
             restore_maintenance();
             return Err(RollbackError::new(
                 StatusCode::INTERNAL_SERVER_ERROR,
@@ -1446,12 +1451,15 @@ async fn restore_point_inner(
             ));
         }
     };
+    // 发布目录不在快照内：恢复站点文件后按恢复出的 VERSION 重新对齐 current 指针。
+    super::deployment::repair_current_link(&site);
     // 5) 恢复数据库（单事务；失败整事务回滚并回退已替换的文件）。
     let summary =
         match backup::restore_platform_snapshot(&database_url, &opened.database_bytes).await {
             Ok(summary) => summary,
             Err(error) => {
                 let _ = apply_files(&site, &pre_entries);
+                super::deployment::repair_current_link(&site);
                 restore_maintenance();
                 let code = if error.code == "rollback.corrupt" {
                     "rollback.corrupt"

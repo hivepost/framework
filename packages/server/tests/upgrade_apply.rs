@@ -112,8 +112,17 @@ fn wait_tcp(port: u16, timeout: Duration) {
 }
 
 fn spawn_site(site: &Path, update_key: &str) -> (ServerGuard, u16) {
+    spawn_site_with_deployment(site, update_key, None)
+}
+
+fn spawn_site_with_deployment(
+    site: &Path,
+    update_key: &str,
+    deployment: Option<&str>,
+) -> (ServerGuard, u16) {
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_hivepost-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hivepost-server"));
+    command
         .arg("--site-dir")
         .arg(site)
         .arg("--host")
@@ -127,11 +136,14 @@ fn spawn_site(site: &Path, update_key: &str) -> (ServerGuard, u16) {
         .env_remove("HIVEPOST_ADMIN_PATH")
         .env_remove("HIVEPOST_MCP_TOKEN")
         .env_remove("HIVEPOST_UPDATE_FEED_URL")
+        .env_remove("HIVEPOST_DEPLOYMENT")
         .env("HIVEPOST_UPDATE_PUBLIC_KEY", update_key)
         .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .expect("spawn hivepost-server");
+        .stderr(Stdio::null());
+    if let Some(form) = deployment {
+        command.env("HIVEPOST_DEPLOYMENT", form);
+    }
+    let child = command.spawn().expect("spawn hivepost-server");
     let guard = ServerGuard { child };
     wait_tcp(port, Duration::from_secs(20));
     (guard, port)
@@ -450,6 +462,35 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         !site.join("updates/unpacked/0.4.0").exists(),
         "应用后清理解包目录"
     );
+    // 4D-1：应用同时安装发布目录 releases/0.4.0/，current 尚未切换。
+    assert!(site.join("releases/0.4.0/hivepost-server.exe").is_file());
+    assert!(site
+        .join("releases/0.4.0/plugins/demo/plugin.json")
+        .is_file());
+    assert!(!site.join("current").exists(), "切换前 current 不应存在");
+    assert_eq!(
+        parsed["upgrade"]["transaction"]["release"]["dir"],
+        "releases/0.4.0"
+    );
+    assert!(
+        parsed["upgrade"]["transaction"]["release"]["files"]
+            .as_u64()
+            .unwrap()
+            >= 6
+    );
+    let (status, body) = http(
+        port,
+        "GET",
+        "/api/console/updates",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    assert_eq!(view["deployment"]["form"], "site");
+    assert_eq!(view["deployment"]["inPlaceUpgrade"], true);
+    assert_eq!(view["deployment"]["currentRelease"], Value::Null);
+    assert_eq!(view["deployment"]["releases"], json!(["0.4.0"]));
     let (status, body) = http(
         port,
         "GET",
@@ -465,6 +506,36 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     let (status, parsed, body) =
         post_json(port, "/api/console/updates/upgrade/abort", "{}", &headers);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(parsed["code"], "upgrade.state");
+    // 4D-1：切换发布 current → releases/0.4.0（原子切换，事务进入 switched）。
+    let (status, parsed, body) =
+        post_json(port, "/api/console/updates/upgrade/switch", "{}", &headers);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(parsed["upgrade"]["transaction"]["stage"], "switched");
+    assert!(
+        parsed["upgrade"]["transaction"]["switchedAtMs"]
+            .as_u64()
+            .unwrap()
+            > 0
+    );
+    assert_eq!(parsed["deployment"]["currentRelease"], "0.4.0");
+    assert_eq!(parsed["deployment"]["releases"], json!(["0.4.0"]));
+    assert!(
+        site.join("current/VERSION").is_file(),
+        "current 应指向 releases/0.4.0"
+    );
+    assert!(fs::read_to_string(site.join("current/VERSION"))
+        .unwrap()
+        .contains("0.4.0"));
+    // switched 阶段禁止取消。
+    let (status, parsed, body) =
+        post_json(port, "/api/console/updates/upgrade/abort", "{}", &headers);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(parsed["code"], "upgrade.state");
+    // 重复切换（已 switched）409 upgrade.state。
+    let (status, parsed, body) =
+        post_json(port, "/api/console/updates/upgrade/switch", "{}", &headers);
     assert_eq!(status, 409, "{body}");
     assert_eq!(parsed["code"], "upgrade.state");
     let _ = point_id;
@@ -547,6 +618,19 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     assert!(!broken_plugin.exists(), "回滚应清除快照外的新增文件");
     assert!(
+        !site.join("releases/0.4.1").exists(),
+        "回滚应移除失败版本的发布目录"
+    );
+    assert!(
+        site.join("releases/0.4.0/VERSION").is_file(),
+        "既有发布目录不受回滚影响"
+    );
+    assert_eq!(
+        fs::read_to_string(site.join("current/VERSION")).unwrap(),
+        "hivepost-server 0.4.0 test-target\n",
+        "回滚后 current 仍指向 0.4.0 发布"
+    );
+    assert!(
         !site.join("data/ops/upgrade-transaction.json").exists(),
         "回滚后清除升级事务"
     );
@@ -582,7 +666,9 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"stage\":\"applied\""), "{body}");
+    assert!(body.contains("\"stage\":\"switched\""), "{body}");
     assert!(body.contains("\"restartPending\":true"), "{body}");
+    assert!(body.contains("\"release\":\"releases/0.4.0\""), "{body}");
     let (status, body) = http(
         port,
         "GET",
@@ -665,4 +751,158 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     assert_eq!(status, 403, "{body}");
     assert_eq!(parsed["code"], "auth.csrf");
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn deployment_forms_block_in_place_upgrade_and_report_guidance() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("跳过 deployment_forms_block_in_place_upgrade_and_report_guidance：未配置 PostgreSQL 测试环境");
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    let signer = PublisherSigner::generate();
+    let pkg_server = spawn_pkg_server();
+    let pkg_url = format!("http://127.0.0.1:{}/package.zip", pkg_server.port);
+    let (guard, port) =
+        spawn_site_with_deployment(&site, signer.public_key_spki(), Some("container"));
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "容器部署测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "{body}");
+    let (cookie, csrf, _) = login_raw(port, ADMIN_USERNAME, ADMIN_PASSWORD);
+    let headers = [
+        ("Cookie", cookie.as_str()),
+        ("X-Hivepost-CSRF", csrf.as_str()),
+    ];
+
+    // 视图：容器形态不原地升级，给出重建提示。
+    let (status, body) = http(
+        port,
+        "GET",
+        "/api/console/updates",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    assert_eq!(view["deployment"]["form"], "container");
+    assert_eq!(view["deployment"]["inPlaceUpgrade"], false);
+    assert_eq!(view["deployment"]["restartMode"], "manual");
+    assert!(view["deployment"]["guidance"]
+        .as_str()
+        .unwrap()
+        .contains("容器"));
+
+    // 准备/暂存/解包允许（只写 updates/ 暂存区），应用必须拒绝且不原地改文件。
+    let pkg = release_package("0.4.0", "readme-container", plugin_manifest("demo"));
+    pkg_server.set(pkg.clone());
+    let manifest = signed_manifest(&signer, "0.4.0", &pkg, &pkg_url);
+    let payload = json!({ "manifest": manifest }).to_string();
+    let (status, _, body) = post_json(
+        port,
+        "/api/console/updates/upgrade/prepare",
+        &payload,
+        &headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = post_json(port, "/api/console/updates/upgrade/stage", "{}", &headers);
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = post_json(port, "/api/console/updates/upgrade/unpack", "{}", &headers);
+    assert_eq!(status, 200, "{body}");
+    let (status, parsed, body) =
+        post_json(port, "/api/console/updates/upgrade/apply", "{}", &headers);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(parsed["code"], "upgrade.manual-deploy");
+    assert!(parsed["error"].as_str().unwrap().contains("容器"));
+    assert!(
+        !site.join("VERSION").exists(),
+        "容器形态不得原地写入站点文件"
+    );
+    assert!(!site.join("releases").exists(), "容器形态不得安装发布目录");
+    assert!(site.join("config/hivepost.json").is_file());
+    let (status, body) = http(
+        port,
+        "GET",
+        "/api/console/updates",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["upgrade"]["transaction"]["stage"],
+        "package-unpacked",
+        "拒绝后事务保持可取消"
+    );
+    let (status, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=system.upgrade.fail",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("\"reason\":\"manual-deploy\""), "{body}");
+    assert!(body.contains("\"deployment\":\"container\""), "{body}");
+    let (status, _, body) = post_json(port, "/api/console/updates/upgrade/abort", "{}", &headers);
+    assert_eq!(status, 200, "{body}");
+    // 成员 403 与缺 CSRF 403 覆盖 switch 路由。
+    let (status, parsed, body) = post_json(
+        port,
+        "/api/console/updates/upgrade/switch",
+        "{}",
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(parsed["code"], "auth.csrf");
+    drop(guard);
+
+    // systemd 形态：视图给出 systemctl 重新部署提示且应用同样拒绝。
+    let db2 = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => return,
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let site2: PathBuf = tmp.path().join("site-systemd");
+    fs::create_dir_all(&site2).unwrap();
+    let (_guard2, port2) =
+        spawn_site_with_deployment(&site2, signer.public_key_spki(), Some("systemd"));
+    let install2 = json!({
+        "databaseUrl": db2.app_url(),
+        "siteName": "systemd 部署测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, body) = http(port2, "POST", "/api/install/run", Some(&install2), &[]);
+    assert_eq!(status, 200, "{body}");
+    let (cookie2, _, _) = login_raw(port2, ADMIN_USERNAME, ADMIN_PASSWORD);
+    let (status, body) = http(
+        port2,
+        "GET",
+        "/api/console/updates",
+        None,
+        &[("Cookie", cookie2.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let view2 = json_body(&body);
+    assert_eq!(view2["deployment"]["form"], "systemd");
+    assert_eq!(view2["deployment"]["inPlaceUpgrade"], false);
+    assert!(view2["deployment"]["guidance"]
+        .as_str()
+        .unwrap()
+        .contains("systemctl"));
 }

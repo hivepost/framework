@@ -223,7 +223,33 @@ non-instance-admins.
   (`op: restore`, `auto: true`), and returns `upgrade.apply-failed`. An `applied`
   transaction rejects abort (`409 upgrade.state`) and is finalized automatically when the
   next upgrade preparation starts. Console → System → Updates adds "Unpack and verify",
-  "Apply to site" and an applied/restart-pending notice. Restart switching arrives in 4D.
+  "Apply to site" and an applied/restart-pending notice. Release switching and restart
+  arrive in 4D.
+
+- Release directory and switch protocol (upgrade system stage 4D-1):
+  `packages/server/src/platform/deployment.rs` detects the deployment form
+  (`site` / `systemd` / `container`; `HIVEPOST_DEPLOYMENT` overrides auto-detection,
+  container markers and systemd `INVOCATION_ID` / `JOURNAL_STREAM` are detected
+  automatically), installs verified packages into release directories
+  `releases/<version>/` (atomic temp-dir swap, protected user paths skipped, Unix
+  executable bits restored for `hivepost-server*`), and switches `current`
+  (relative symlink on Unix via atomic rename, directory junction on Windows).
+  `POST /api/console/updates/upgrade/apply` also installs `releases/<to_version>/`
+  before the transaction moves to `applied` (recorded as
+  `upgrade.transaction.release` and removed again on automatic rollback). `POST
+  /api/console/updates/upgrade/switch` requires an `applied` transaction, atomically
+  points `current` at `releases/<to_version>/`, advances the transaction to
+  `switched`, prunes releases beyond five (never the current one) and audits
+  `system.upgrade.success` (`stage: switched`). Container and systemd deployments
+  are never modified in place: `apply` and `switch` return `409
+  upgrade.manual-deploy` with rebuild/redeploy guidance (rebuild the image, or
+  deploy to `releases/<version>/` and run `systemctl restart`), and `GET
+  /api/console/updates` exposes `deployment: { form, inPlaceUpgrade, restartMode,
+  currentRelease, releases, guidance }`. Rollback-point file snapshots exclude
+  `releases/` and `current`; restoring a point re-aligns `current` with the
+  restored `VERSION`. Console → System → Updates adds a deployment card and a
+  "Switch to new release" action. Unix self-restart and the Windows updater helper
+  arrive in 4D-2.
 
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
@@ -453,7 +479,9 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 **更新包 staging（升级系统 4C-2）**：`POST /api/console/updates/upgrade/stage` 从升级事务记录的 `package.url` 下载更新包，`POST /api/console/updates/upgrade/stage/upload` 上传离线更新包（`Content-Type: application/zip`，该路由与备份导入是仅有的两个 zip 例外）；两者要求事务处于 `rollback-point-ready`，严格校验包大小（`409 upgrade.package-size`）、SHA-256（`409 upgrade.package-hash`，必须与验签清单一致）与 ZIP 结构（`409 upgrade.package`：拒绝路径穿越/绝对路径/重复条目/不支持的压缩方式/ZIP64/压缩炸弹/缺少 `VERSION` 或 `hivepost-server` 程序、禁止携带 `config/hivepost.json` 与 `data/`、`backups/`、`logs/` 内容），通过后原子写入 `updates/staging/<版本>/package.zip` 并把事务推进到 `package-staged`（记录来源 `feed`/`offline`、字节数、摘要、条目数、解压总大小、暂存时间）；失败不改变事务阶段，可重试；已有暂存返回 `409 upgrade.state`；无清单地址时 `409 upgrade.source`；源错误 `502 upgrade.fetch`。取消升级准备会同时清理 `updates/staging/<版本>` 并保留升级回滚点。审计 `system.upgrade.start` 记录 `stage: package-staged` 成功与 `stage: staging` 失败（仅元信息）。控制台「升级准备」卡新增「下载并暂存更新包」「离线更新包」上传与暂存结果展示；解包替换、重启切换与健康检查留待 4C-3。
 
-**解包校验、应用与失败自动回滚（升级系统 4C-3）**：`POST /api/console/updates/upgrade/unpack` 对暂存包重验 SHA-256 后解出 stored/deflate 条目（校验解压大小与 CRC-32），原子解包到 `updates/unpacked/<版本>/` 并校验资产（`VERSION` 含目标版本、内置插件清单可解析、示例配置与主题 JSON 合法、不得含 `updates/` 等受保护路径）；`POST /api/console/updates/upgrade/apply` 把解包文件覆盖到站点（`config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/` 跳过；程序文件带改名回退以支持运行中替换），随后执行健康检查（站点配置/状态可读、已装插件清单与主题 JSON 合法、宿主健康检查无 error）；成功则事务进入 `applied`（待重启）、还原维护状态、清理暂存与解包目录并审计 `system.upgrade.success`；失败则自动回滚到升级回滚点、清除事务、审计 `system.upgrade.fail`（`reason: apply-failed`）与 `system.upgrade.rollback`（`op: restore`、`auto: true`）并返回 `upgrade.apply-failed`；`applied` 事务禁止取消（409 `upgrade.state`），下次开始升级准备时自动收尾。控制台新增「解包并校验」「应用到站点」与已应用待重启提示；重启切换留待 4D。
+**解包校验、应用与失败自动回滚（升级系统 4C-3）**：`POST /api/console/updates/upgrade/unpack` 对暂存包重验 SHA-256 后解出 stored/deflate 条目（校验解压大小与 CRC-32），原子解包到 `updates/unpacked/<版本>/` 并校验资产（`VERSION` 含目标版本、内置插件清单可解析、示例配置与主题 JSON 合法、不得含 `updates/` 等受保护路径）；`POST /api/console/updates/upgrade/apply` 把解包文件覆盖到站点（`config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/` 跳过；程序文件带改名回退以支持运行中替换），随后执行健康检查（站点配置/状态可读、已装插件清单与主题 JSON 合法、宿主健康检查无 error）；成功则事务进入 `applied`（待重启）、还原维护状态、清理暂存与解包目录并审计 `system.upgrade.success`；失败则自动回滚到升级回滚点、清除事务、审计 `system.upgrade.fail`（`reason: apply-failed`）与 `system.upgrade.rollback`（`op: restore`、`auto: true`）并返回 `upgrade.apply-failed`；`applied` 事务禁止取消（409 `upgrade.state`），下次开始升级准备时自动收尾。控制台新增「解包并校验」「应用到站点」与已应用待重启提示；发布切换与重启留待 4D。
+
+**发布目录与切换协议（升级系统 4D-1）**：新增 `packages/server/src/platform/deployment.rs` 识别部署形态（站点目录 / systemd / 容器；`HIVEPOST_DEPLOYMENT=site|systemd|container` 可显式覆盖，自动识别容器标记与 systemd `INVOCATION_ID`/`JOURNAL_STREAM`），把校验通过的更新包安装到不可变发布目录 `releases/<版本>/`（先写临时目录再替换、跳过受保护用户路径、Unix 上恢复 `hivepost-server*` 可执行位），并维护 `current` 指针（Unix 为相对符号链接、原子 rename 切换；Windows 为目录联接）。`POST /api/console/updates/upgrade/apply` 在应用站点文件并通过健康检查后安装 `releases/<目标版本>/`（写入事务 `release` 字段，自动回滚时清理）。`POST /api/console/updates/upgrade/switch` 要求事务处于 `applied`，把 `current` 切换至 `releases/<目标版本>/`、事务进入 `switched`、清理超过 5 个的旧发布（永不删除 current 指向的发布）并审计 `system.upgrade.success`（`stage: switched`）。容器与 systemd 形态不原地修改文件：`apply`/`switch` 返回 `409 upgrade.manual-deploy` 并给出重建镜像或部署后 `systemctl restart` 的提示；`GET /api/console/updates` 新增 `deployment: { form, inPlaceUpgrade, restartMode, currentRelease, releases, guidance }`。回滚点文件快照排除 `releases/` 与 `current`，恢复后按恢复出的 `VERSION` 重新对齐 `current`。控制台「系统 → 更新」新增「部署形态」卡与「切换到新发布」按钮；Unix 自重启与 Windows updater helper 留待 4D-2。
 
 ### CI 与发布
 

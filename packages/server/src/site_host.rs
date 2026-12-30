@@ -198,7 +198,7 @@ async fn run_installed(
             }
         };
     let addr = format!("{host}:{port}");
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
+    let listener = match crate::platform::deployment::bind_listener_with_retry(&addr).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("监听 {addr} 失败：{e}");
@@ -317,7 +317,7 @@ async fn run_uninstalled(layout: SiteLayout, host: String, port: u16, boot: Site
             installed,
         });
     let addr = format!("{host}:{port}");
-    let listener = match tokio::net::TcpListener::bind(&addr).await {
+    let listener = match crate::platform::deployment::bind_listener_with_retry(&addr).await {
         Ok(l) => l,
         Err(e) => {
             eprintln!("监听 {addr} 失败：{e}");

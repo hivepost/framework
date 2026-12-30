@@ -1413,7 +1413,7 @@
 
   async function prepareUpgrade() {
     if (state.upgradesBusy) return;
-    if (!window.confirm('开始升级准备会重新校验更新清单，自动开启维护模式并创建升级回滚点。下载、应用与重启切换在后续版本开放；可随时取消升级准备并恢复维护状态。继续？')) return;
+    if (!window.confirm('开始升级准备会重新校验更新清单，自动开启维护模式并创建升级回滚点；可随时取消升级准备并恢复维护状态。继续？')) return;
     state.upgradesBusy = true;
     state.updatesResultError = '';
     render();
@@ -1531,11 +1531,53 @@
     render();
   }
 
+  async function switchUpgradeRelease() {
+    if (state.upgradesBusy) return;
+    if (!window.confirm('切换发布会把站点 current 指针原子指向 releases/ 下的新版本，容器与 systemd 形态不会原地改文件。切换后重启服务生效；升级回滚点仍保留可用于恢复。继续？')) return;
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      state.updates = await api('POST', '/api/console/updates/upgrade/switch', {});
+      toast('已切换到新发布');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.upgradesBusy = false;
+    render();
+  }
+
+  function deploymentCard(data) {
+    var dep = data.deployment || {};
+    var formText = { site: '站点目录', systemd: 'systemd 服务', container: '容器镜像' }[dep.form] || dep.form || '—';
+    var rows = h('dl', { class: 'rows' },
+      kvRow('部署形态', formText, dep.inPlaceUpgrade ? '支持原地替换、发布切换与重启协议' : '不原地改文件'),
+      kvRow('当前发布', dep.currentRelease ? 'releases/' + dep.currentRelease : '尚未切换发布', (dep.releases || []).length ? '已安装 ' + (dep.releases || []).length + ' 个发布' : ''),
+      kvRow('重启方式', { self: 'Unix 自重启', helper: 'Windows updater helper', manual: '人工重建/重启' }[dep.restartMode] || dep.restartMode || '—', '')
+    );
+    if ((dep.releases || []).length) {
+      rows.appendChild(h('div', { class: 'row' },
+        h('dt', { text: '发布目录' }),
+        h('dd', null, h('code', { class: 'mono', text: (dep.releases || []).map(function (v) { return 'releases/' + v; }).join('  ') }))
+      ));
+    }
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '部署形态' }),
+        h('span', { class: 'badge ' + (dep.inPlaceUpgrade ? 'ok' : 'warn'), text: dep.inPlaceUpgrade ? '可原地升级' : '需要重新部署' })
+      ),
+      rows
+    );
+    if (dep.guidance) card.appendChild(h('div', { class: 'notice warn', text: dep.guidance }));
+    return card;
+  }
+
   function upgradeCard(data) {
     var up = data.upgrade || {};
     if (!up.inProgress) return null;
     var tx = up.transaction || {};
-    var stageText = { 'rollback-point-ready': '回滚点已就绪', 'package-staged': '更新包已暂存', 'package-unpacked': '已解包校验', 'applied': '已应用（待重启）' }[tx.stage] || '准备中…';
+    var stageText = { 'rollback-point-ready': '回滚点已就绪', 'package-staged': '更新包已暂存', 'package-unpacked': '已解包校验', 'applied': '已应用（待切换）', 'switched': '已切换发布（待重启）' }[tx.stage] || '准备中…';
     var abortBtn = h('button', {
       class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '取消升级准备',
       onclick: abortUpgrade
@@ -1546,7 +1588,7 @@
         h('h2', { class: 'card-title', text: '升级准备' }),
         h('span', { class: 'badge accent', text: stageText })
       ),
-      h('p', { class: 'card-desc', text: '升级准备已重新校验更新清单（下载、应用与重启切换在后续版本开放）；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。' })
+      h('p', { class: 'card-desc', text: '升级准备已重新校验更新清单；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。' })
     );
     if (up.error) {
       card.appendChild(h('div', { class: 'notice error', text: up.error }));
@@ -1564,7 +1606,7 @@
         kvRow('校验摘要', staged.sha256 || '—', String(staged.entries || 0) + ' 个条目'),
         kvRow('暂存时间', formatTimestamp(staged.stagedAtMs))
       ));
-      card.appendChild(h('div', { class: 'notice', text: '更新包已暂存并校验通过；解包替换、重启切换与健康检查在后续切片开放。' }));
+      card.appendChild(h('div', { class: 'notice', text: '更新包已暂存并校验通过；解包、应用、切换发布与重启在后续步骤完成。' }));
     } else if (tx.stage === 'rollback-point-ready') {
       var stageBtn = h('button', {
         class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '下载并暂存更新包',
@@ -1600,20 +1642,47 @@
           kvRow('解包时间', formatTimestamp(tx.unpacked.unpackedAtMs))
         ));
       }
-      var applyBtn = h('button', {
-        class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '应用到站点',
-        onclick: applyUpgradePackage
-      });
-      applyBtn.disabled = !!state.upgradesBusy;
-      card.appendChild(h('div', { class: 'card-foot' },
-        h('span', { class: 'saved-note', text: '应用会覆盖程序与内置资产并做健康检查，失败自动回滚到升级回滚点' }),
-        h('span', { class: 'spacer' }),
-        applyBtn
-      ));
+      var dep = data.deployment || {};
+      if (dep.inPlaceUpgrade === false) {
+        card.appendChild(h('div', { class: 'notice warn', text: dep.guidance || '当前部署形态不支持原地应用更新，请重新部署新版本。' }));
+      } else {
+        var applyBtn = h('button', {
+          class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '应用到站点',
+          onclick: applyUpgradePackage
+        });
+        applyBtn.disabled = !!state.upgradesBusy;
+        card.appendChild(h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '应用会覆盖程序与内置资产、安装发布目录并做健康检查，失败自动回滚到升级回滚点' }),
+          h('span', { class: 'spacer' }),
+          applyBtn
+        ));
+      }
     } else if (tx.stage === 'applied') {
-      card.appendChild(h('div', { class: 'notice', text: '升级包已应用到站点文件并通过健康检查；重启切换在后续切片（4D）开放，可先手动重启服务使新程序生效；升级回滚点仍保留可用于恢复。' }));
+      if (tx.release) {
+        card.appendChild(h('dl', { class: 'rows' },
+          kvRow('发布目录', tx.release.dir || '—', (tx.release.files || 0) + ' 个文件 · ' + formatBytes(tx.release.bytes || 0)),
+          kvRow('安装时间', formatTimestamp(tx.release.installedAtMs))
+        ));
+      }
+      var depApplied = data.deployment || {};
+      if (depApplied.inPlaceUpgrade === false) {
+        card.appendChild(h('div', { class: 'notice warn', text: depApplied.guidance || '当前部署形态不支持原地切换发布，请重新部署新版本。' }));
+      } else {
+        var switchBtn = h('button', {
+          class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '切换到新发布',
+          onclick: switchUpgradeRelease
+        });
+        switchBtn.disabled = !!state.upgradesBusy;
+        card.appendChild(h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '切换会把 current 指向 releases/' + (tx.toVersion || '') + '，重启后新程序生效' }),
+          h('span', { class: 'spacer' }),
+          switchBtn
+        ));
+      }
+    } else if (tx.stage === 'switched') {
+      card.appendChild(h('div', { class: 'notice', text: '已将 current 切换到 releases/' + (tx.toVersion || '?') + '（' + formatTimestamp(tx.switchedAtMs) + '）；重启服务后新程序生效；升级回滚点仍保留可用于恢复。' }));
     }
-    if (tx.stage !== 'applied') {
+    if (tx.stage !== 'applied' && tx.stage !== 'switched') {
       card.appendChild(h('div', { class: 'card-foot' },
         h('span', { class: 'saved-note', text: '取消升级准备不会删除已创建的升级回滚点' }),
         h('span', { class: 'spacer' }),
@@ -1680,7 +1749,7 @@
   }
 
   function viewUpdates() {
-    var wrap = h('div', null, pageHead('系统', '更新', '检查可用更新、校验更新清单签名与兼容性；当前版本只做发现与校验，下载、安装、回滚与重启切换在后续版本开放。'));
+    var wrap = h('div', null, pageHead('系统', '更新', '检查可用更新、校验更新清单签名与兼容性，准备回滚点、暂存解包、应用并切换发布；容器与 systemd 部署只提示重新部署，不原地改文件。'));
     if (state.updatesError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesError }));
     if (state.updatesResultError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesResultError }));
     var data = state.updates;
@@ -1730,6 +1799,7 @@
       )
     ));
 
+    wrap.appendChild(deploymentCard(data));
     var upgradeSection = upgradeCard(data);
     if (upgradeSection) wrap.appendChild(upgradeSection);
 
@@ -1785,14 +1855,14 @@
         resultDl
       );
       if (last.status === 'available') {
-        resultCard.appendChild(h('div', { class: 'notice', text: '该版本可更新且已通过签名与兼容性校验。下载、暂存、安装与回滚将在后续升级引擎中开放。' }));
+        resultCard.appendChild(h('div', { class: 'notice', text: '该版本可更新且已通过签名与兼容性校验；可继续暂存、解包、应用并切换发布。' }));
         var prepareBtn = h('button', {
           class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在准备…' : '开始升级准备（自动创建回滚点）',
           onclick: prepareUpgrade
         });
         prepareBtn.disabled = !!state.upgradesBusy || !!(data.upgrade && data.upgrade.inProgress);
         resultCard.appendChild(h('div', { class: 'card-foot' },
-          h('span', { class: 'saved-note', text: '将重新校验清单、进入维护模式并自动创建升级回滚点；下载/应用/重启在后续版本开放，可随时取消升级准备。' }),
+          h('span', { class: 'saved-note', text: '将重新校验清单、进入维护模式并自动创建升级回滚点；可随时取消升级准备。' }),
           h('span', { class: 'spacer' }),
           prepareBtn
         ));
