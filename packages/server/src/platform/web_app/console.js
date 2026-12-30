@@ -62,7 +62,9 @@
     themes: null,
     apps: null,
     kernel: null,
-    facts: null,
+    content: null,
+    contentError: '',
+    contentFilters: { type: '', status: '', q: '' },
     settings: null,
     settingsCat: 'site',
     profile: null,
@@ -255,7 +257,6 @@
   async function loadThemes() { state.themes = await api('GET', '/api/themes'); }
   async function loadApps() { state.apps = await api('GET', '/api/apps'); }
   async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
-  async function loadFacts() { state.facts = await api('GET', '/api/facts?pageSize=50'); }
   async function loadSettings() { state.settings = await api('GET', '/api/console/settings'); }
   async function loadSmtp() { state.smtp = await api('GET', '/api/console/smtp'); }
   async function loadProfile() {
@@ -380,7 +381,7 @@
           try { await loadProfile(); } catch (_) {}
         }
       }
-      else if (route === 'content') { await loadFacts(); }
+      else if (route === 'content') { state.contentError = ''; await loadContent(); }
       else if (route === 'settings') {
         await Promise.all([loadSettings(), state.overview ? null : loadOverview()]);
         var settingsAccount = state.overview && state.overview.account;
@@ -972,48 +973,627 @@
     }
   });
 
-  /* -------------------- 视图：内容 -------------------- */
+  /* -------------------- 视图：内容（类型化内容管理） -------------------- */
 
-  function shortJson(value) {
-    var text = '';
-    try { text = JSON.stringify(value); } catch (_) { text = String(value); }
-    if (text === undefined) text = '';
-    return text.length > 160 ? text.slice(0, 160) + '…' : text;
+  function contentStatusLabel(status) {
+    if (status === 'published') return '已发布';
+    if (status === 'archived') return '已归档';
+    return '草稿';
+  }
+
+  function contentStatusClass(status) {
+    if (status === 'published') return 'ok';
+    if (status === 'archived') return 'warn';
+    return 'muted';
+  }
+
+  function contentTypeByKey(types, key) {
+    var list = types || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].key === key) return list[i];
+    }
+    return null;
+  }
+
+  function slugifyContent(text) {
+    var slug = String(text || '').toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-+|-+$/g, '');
+    if (!slug) slug = 'untitled-' + Date.now().toString(36);
+    slug = slug.slice(0, 80).replace(/-+$/g, '');
+    return slug || ('untitled-' + Date.now().toString(36));
+  }
+
+  async function loadContent() {
+    var params = new URLSearchParams();
+    var f = state.contentFilters;
+    if (f.type) params.set('type', f.type);
+    if (f.status) params.set('status', f.status);
+    if (f.q) params.set('q', f.q);
+    var qs = params.toString();
+    state.content = await api('GET', '/api/console/content' + (qs ? '?' + qs : ''));
+  }
+
+  async function reloadContent() {
+    state.contentError = '';
+    try { await loadContent(); } catch (err) { state.contentError = (err && err.message) || String(err); }
+    render();
+  }
+
+  async function setContentStatus(item, status) {
+    try {
+      await api('POST', '/api/console/content/entries/' + encodeURIComponent(item.id) + '/status', { status: status });
+      toast(status === 'published' ? '内容已发布' : '内容已改为草稿', 'success');
+      await reloadContent();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function deleteContentEntry(item) {
+    var confirmed = await showConfirmDialog({
+      title: '删除内容',
+      desc: '删除后不可恢复；若已发布，公开页面会立即返回 404。',
+      rows: [['标题', item.title], ['路径', '/' + item.typeKey + '/' + item.slug]],
+      confirmText: '删除内容',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/content/entries/' + encodeURIComponent(item.id));
+      toast('内容已删除', 'success');
+      await reloadContent();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function deleteContentType(type) {
+    var confirmed = await showConfirmDialog({
+      title: '删除内容类型',
+      desc: '仅未被任何内容使用的自定义类型可删除；字段契约会一并移除。',
+      rows: [['类型', type.label + '（' + type.key + '）']],
+      confirmText: '删除类型',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/content/types/' + encodeURIComponent(type.key));
+      toast('内容类型已删除', 'success');
+      await reloadContent();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function deleteContentTerm(term) {
+    var confirmed = await showConfirmDialog({
+      title: '删除分类/标签',
+      desc: '删除后会从所有内容的分类/标签中移除，但不会删除内容本身。',
+      rows: [['名称', term.name], ['标识', term.slug]],
+      confirmText: '删除分类/标签',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/content/terms/' + encodeURIComponent(term.id));
+      toast('分类/标签已删除', 'success');
+      await reloadContent();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
   }
 
   function viewContent() {
-    var wrap = h('div', null, pageHead('管理', '内容', '工作区的事实记录（只读预览）。业务内容视图由插件向控制台注册。'));
-    if (!state.facts) {
-      wrap.appendChild(loadingCard('正在读取内容…'));
+    var wrap = h('div', null, pageHead('管理', '内容', '类型化内容：文章与页面。草稿仅控制台可见，发布后出现在公开站点。'));
+    if (state.contentError) wrap.appendChild(h('div', { class: 'notice error', text: state.contentError }));
+    var data = state.content;
+    if (!data) {
+      wrap.appendChild(loadingCard(state.routeError || '正在读取内容…'));
       return wrap;
     }
-    var items = state.facts.items || state.facts.facts || [];
-    var total = state.facts.total != null ? state.facts.total : items.length;
-    var card = h('section', { class: 'card' },
-      h('h2', { class: 'card-title', text: '事实记录' }),
-      h('p', { class: 'card-desc', text: items.length ? '最近 ' + items.length + ' 条（共 ' + total + ' 条）' : '工作区还没有记录。' })
+    var types = data.types || [];
+    var terms = data.terms || [];
+    var items = (data.entries && data.entries.items) || [];
+    var f = state.contentFilters;
+
+    var typeFilter = h('select', { class: 'select', 'aria-label': '按类型筛选' },
+      h('option', { value: '', selected: f.type ? null : true, text: '全部类型' }),
+      types.map(function (t) {
+        return h('option', { value: t.key, selected: f.type === t.key ? true : null, text: t.label + '（' + t.key + '）' });
+      })
+    );
+    typeFilter.addEventListener('change', function () { state.contentFilters.type = typeFilter.value; reloadContent(); });
+    var statusFilter = h('select', { class: 'select', 'aria-label': '按状态筛选' },
+      h('option', { value: '', selected: f.status ? null : true, text: '全部状态' }),
+      h('option', { value: 'draft', selected: f.status === 'draft' ? true : null, text: '草稿' }),
+      h('option', { value: 'published', selected: f.status === 'published' ? true : null, text: '已发布' }),
+      h('option', { value: 'archived', selected: f.status === 'archived' ? true : null, text: '已归档' })
+    );
+    statusFilter.addEventListener('change', function () { state.contentFilters.status = statusFilter.value; reloadContent(); });
+    var searchInput = h('input', { class: 'input', type: 'search', placeholder: '搜索标题或 slug', maxlength: 120, value: f.q || '' });
+    function applySearch() { state.contentFilters.q = searchInput.value.trim(); reloadContent(); }
+    searchInput.addEventListener('keydown', function (event) { if (event.key === 'Enter') { event.preventDefault(); applySearch(); } });
+    var toolbar = h('section', { class: 'card content-toolbar' },
+      h('div', { class: 'content-filters' },
+        typeFilter, statusFilter, searchInput,
+        h('button', { class: 'btn btn-sm', type: 'button', text: '搜索', onclick: applySearch })),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn primary btn-sm', type: 'button', text: '新建内容', onclick: function () { openContentEditor(null); } })
+    );
+    wrap.appendChild(toolbar);
+
+    var listCard = h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '内容列表' }),
+          h('p', { class: 'card-desc', text: items.length ? ('共 ' + items.length + ' 条内容') : (f.type || f.status || f.q ? '没有符合筛选条件的内容' : '还没有内容，点击「新建内容」开始。') }))
+      )
     );
     if (!items.length) {
-      card.appendChild(h('div', { class: 'empty', text: '暂无内容' }));
-      wrap.appendChild(card);
-      return wrap;
+      listCard.appendChild(h('div', { class: 'empty', text: f.type || f.status || f.q ? '没有符合筛选条件的内容' : '暂无内容' }));
+    } else {
+      var tbody = h('tbody');
+      items.forEach(function (item) {
+        var chips = h('span', { class: 'content-chips' });
+        (item.terms || []).forEach(function (term) {
+          chips.appendChild(h('span', { class: 'badge muted', text: (term.taxonomy === 'category' ? '分类：' : '标签：') + term.name }));
+        });
+        if (!(item.terms || []).length) chips.appendChild(h('span', { class: 'item-meta', text: '—' }));
+        var actions = [h('button', { class: 'btn btn-sm', type: 'button', text: '编辑', onclick: function () { openContentEditor(item.id); } })];
+        if (item.status === 'published') {
+          actions.push(h('a', { class: 'btn ghost btn-sm', href: item.publicPath || '#', target: '_blank', rel: 'noopener', text: '查看' }));
+          actions.push(h('button', { class: 'btn ghost btn-sm', type: 'button', text: '撤回', onclick: function () { setContentStatus(item, 'draft'); } }));
+        } else if (item.status === 'draft') {
+          actions.push(h('button', { class: 'btn ghost btn-sm', type: 'button', text: '发布', onclick: function () { setContentStatus(item, 'published'); } }));
+        } else {
+          actions.push(h('button', { class: 'btn ghost btn-sm', type: 'button', text: '恢复草稿', onclick: function () { setContentStatus(item, 'draft'); } }));
+        }
+        actions.push(h('button', { class: 'btn ghost btn-sm danger', type: 'button', text: '删除', onclick: function () { deleteContentEntry(item); } }));
+        tbody.appendChild(h('tr', null,
+          h('td', null,
+            h('div', { class: 'content-title', text: item.title }),
+            h('div', { class: 'item-meta mono', text: '/' + item.typeKey + '/' + item.slug })),
+          h('td', null, h('span', { class: 'badge', text: item.typeLabel || item.typeKey })),
+          h('td', null, h('span', { class: 'badge ' + contentStatusClass(item.status), text: contentStatusLabel(item.status) })),
+          h('td', null, chips),
+          h('td', { class: 'content-time', text: formatTimestamp(item.updatedAtMs) }),
+          h('td', null, h('div', { class: 'content-actions' }, actions))
+        ));
+      });
+      listCard.appendChild(h('div', { class: 'table-wrap' },
+        h('table', { class: 'facts content-table' },
+          h('thead', null, h('tr', null,
+            h('th', { text: '标题' }), h('th', { text: '类型' }), h('th', { text: '状态' }),
+            h('th', { text: '分类与标签' }), h('th', { text: '更新时间' }), h('th', { text: '操作' }))),
+          tbody)));
     }
-    var tbody = h('tbody');
-    items.forEach(function (f) {
-      tbody.appendChild(h('tr', null,
-        h('td', { class: 'mono', text: String(f.seq != null ? f.seq : '') }),
-        h('td', null, h('span', { class: 'badge', text: f.type || f.kind || '—' })),
-        h('td', { text: f.actor || '—' }),
-        h('td', { class: 'mono', text: shortJson(f.payload) })
+    wrap.appendChild(listCard);
+
+    var typeList = h('div', { class: 'item-list' });
+    types.forEach(function (t) {
+      var rowActions = [h('button', { class: 'btn ghost btn-sm', type: 'button', text: '编辑字段', onclick: function () { openContentTypeDialog(t); } })];
+      if (!t.builtin) {
+        rowActions.push(h('button', { class: 'btn ghost btn-sm danger', type: 'button', text: '删除', onclick: function () { deleteContentType(t); } }));
+      }
+      typeList.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('h3', { class: 'item-title', text: t.label + '（' + t.key + '）' }),
+            h('span', { class: 'badge ' + (t.builtin ? 'accent' : 'muted'), text: t.builtin ? '内置' : '自定义' }),
+            h('span', { class: 'item-meta', text: (t.fields || []).length + ' 个字段' })
+          ),
+          h('p', { class: 'item-desc', text: t.description || '（无说明）' })
+        ),
+        h('div', { class: 'item-actions' }, rowActions)
       ));
     });
-    var table = h('table', { class: 'facts' },
-      h('thead', null, h('tr', null, h('th', { text: '#' }), h('th', { text: '类型' }), h('th', { text: '操作者' }), h('th', { text: '内容' }))),
-      tbody
+    var typesCard = h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '内容类型' }),
+          h('p', { class: 'card-desc', text: '每种类型定义独立字段契约；条目字段按契约校验后以 JSONB 存储。' })),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '新建类型', onclick: function () { openContentTypeDialog(null); } })
+      ),
+      typeList
     );
-    card.appendChild(h('div', { class: 'table-wrap' }, table));
-    wrap.appendChild(card);
+
+    var termList = h('div', { class: 'item-list' });
+    terms.forEach(function (term) {
+      termList.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('h3', { class: 'item-title', text: term.name }),
+            h('span', { class: 'badge muted', text: term.taxonomy === 'category' ? '分类' : '标签' }),
+            h('span', { class: 'item-meta mono', text: term.slug })
+          ),
+          h('p', { class: 'item-desc', text: term.description || '（无说明）' }),
+          term.entryCount ? h('span', { class: 'item-meta', text: '已用于 ' + term.entryCount + ' 条内容' }) : null
+        ),
+        h('div', { class: 'item-actions' },
+          h('button', { class: 'btn ghost btn-sm danger', type: 'button', text: '删除', onclick: function () { deleteContentTerm(term); } }))
+      ));
+    });
+    if (!terms.length) termList.appendChild(h('div', { class: 'empty', text: '还没有分类或标签' }));
+    var termTax = h('select', { class: 'select', 'aria-label': '分类法' },
+      h('option', { value: 'category', text: '分类' }),
+      h('option', { value: 'tag', text: '标签' }));
+    var termSlug = h('input', { class: 'input', placeholder: 'slug（小写字母/数字/连字符）', maxlength: 80 });
+    var termName = h('input', { class: 'input', placeholder: '名称', maxlength: 60 });
+    var termForm = h('div', { class: 'content-term-form' },
+      termTax, termSlug, termName,
+      h('button', {
+        class: 'btn btn-sm', type: 'button', text: '添加分类/标签',
+        onclick: function () {
+          var payload = { taxonomy: termTax.value, slug: termSlug.value.trim(), name: termName.value.trim(), description: '' };
+          if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(payload.slug) || payload.slug.length > 80) {
+            toast('slug 只能包含小写字母、数字与单连字符（1–80 字符）', 'error');
+            return;
+          }
+          if (!payload.name) { toast('请输入名称', 'error'); return; }
+          api('POST', '/api/console/content/terms', payload).then(function () {
+            toast('已保存分类/标签', 'success');
+            return reloadContent();
+          }).catch(function (err) { toast((err && err.message) || String(err), 'error'); });
+        }
+      })
+    );
+    var termsCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '分类与标签' }),
+      h('p', { class: 'card-desc', text: '分类（category）与标签（tag）用于组织内容并在公开条目页展示。' }),
+      termList,
+      termForm
+    );
+    wrap.appendChild(h('div', { class: 'grid two-col content-manage-grid' }, typesCard, termsCard));
     return wrap;
+  }
+
+  function openContentEditor(entryId) {
+    var data = state.content;
+    if (!data) return;
+    var types = data.types || [];
+    var terms = data.terms || [];
+    if (!types.length) { toast('请先新建内容类型', 'error'); return; }
+    var loading = !!entryId;
+    function mount(entry) {
+      var draft = entry ? {
+        typeKey: entry.typeKey,
+        title: entry.title || '',
+        slug: entry.slug || '',
+        excerpt: entry.excerpt || '',
+        body: entry.body || '',
+        fields: entry.fields || {},
+        termIds: entry.termIds || [],
+        status: entry.status || 'draft'
+      } : {
+        typeKey: (state.contentFilters.type && contentTypeByKey(types, state.contentFilters.type)) ? state.contentFilters.type : types[0].key,
+        title: '', slug: '', excerpt: '', body: '', fields: {}, termIds: [], status: 'draft'
+      };
+      var slugTouched = !!entry;
+      var backdrop = h('div', { class: 'modal-backdrop', role: 'presentation' });
+      var dialog = h('div', { class: 'modal modal-content-editor', role: 'dialog', 'aria-modal': 'true', 'aria-label': entry ? '编辑内容' : '新建内容' });
+      backdrop.appendChild(dialog);
+      function close() {
+        document.removeEventListener('keydown', onKey);
+        if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+      }
+      function onKey(event) { if (event.key === 'Escape') { event.preventDefault(); close(); } }
+      document.addEventListener('keydown', onKey);
+      backdrop.addEventListener('mousedown', function (event) { if (event.target === backdrop) close(); });
+
+      var typeSel = h('select', { class: 'select', id: 'content-type' }, types.map(function (t) {
+        return h('option', { value: t.key, selected: draft.typeKey === t.key ? true : null, text: t.label + '（' + t.key + '）' });
+      }));
+      typeSel.value = draft.typeKey;
+      var statusSel = h('select', { class: 'select', id: 'content-status' },
+        h('option', { value: 'draft', text: '草稿' }),
+        h('option', { value: 'published', text: '已发布' }),
+        h('option', { value: 'archived', text: '已归档' }));
+      statusSel.value = draft.status;
+      var titleInput = h('input', { class: 'input', id: 'content-title', maxlength: 120, value: draft.title, placeholder: '最多 120 字符' });
+      var slugInput = h('input', { class: 'input', id: 'content-slug', maxlength: 80, value: draft.slug, placeholder: '例如 hello-world' });
+      slugInput.addEventListener('input', function () { slugTouched = true; });
+      titleInput.addEventListener('input', function () {
+        if (!slugTouched) slugInput.value = titleInput.value.trim() ? slugifyContent(titleInput.value) : '';
+      });
+      var excerptInput = h('textarea', { class: 'input textarea content-excerpt-input', id: 'content-excerpt', maxlength: 300, placeholder: '显示在列表卡片与页面描述中（最多 300 字符）' });
+      excerptInput.value = draft.excerpt;
+      var bodyInput = h('textarea', { class: 'input textarea content-body-input', id: 'content-body', placeholder: '输入正文；支持 ## 标题、> 引用、- 列表、1. 有序列表、``` 代码块' });
+      bodyInput.value = draft.body;
+      var fieldsBox = h('div', { class: 'content-fields-box' });
+      var fieldInputs = [];
+
+      function syncFieldValues() {
+        for (var i = 0; i < fieldInputs.length; i++) {
+          var def = fieldInputs[i].def;
+          var el = fieldInputs[i].el;
+          if (def.kind === 'boolean') draft.fields[def.key] = !!el.checked;
+          else draft.fields[def.key] = el.value;
+        }
+      }
+
+      function renderDynamicFields() {
+        clear(fieldsBox);
+        fieldInputs = [];
+        var typeDef = contentTypeByKey(types, draft.typeKey);
+        var defs = (typeDef && typeDef.fields) || [];
+        if (!defs.length) {
+          fieldsBox.appendChild(h('p', { class: 'help', text: '该内容类型没有自定义字段。' }));
+          return;
+        }
+        defs.forEach(function (def) {
+          var inputId = 'content-field-' + def.key;
+          var value = draft.fields[def.key];
+          var input;
+          if (def.kind === 'textarea') {
+            input = h('textarea', { class: 'input textarea content-field-textarea', id: inputId, maxlength: def.maxChars || 2000 });
+            input.value = value == null ? '' : String(value);
+          } else if (def.kind === 'boolean') {
+            input = h('input', { type: 'checkbox', id: inputId });
+            input.checked = !!value;
+          } else if (def.kind === 'select') {
+            input = h('select', { class: 'select', id: inputId }, (def.options || []).map(function (opt) {
+              return h('option', { value: opt, text: opt });
+            }));
+            if (value != null) input.value = String(value);
+            else if ((def.options || []).length) input.value = def.options[0];
+          } else {
+            var inputType = def.kind === 'number' ? 'number' : (def.kind === 'url' ? 'url' : 'text');
+            input = h('input', { class: 'input', type: inputType, id: inputId, placeholder: def.kind === 'url' ? 'https://…' : '' });
+            if (def.kind === 'number') input.setAttribute('step', 'any');
+            else if (def.maxChars) input.setAttribute('maxlength', String(def.maxChars));
+            input.value = value == null ? '' : String(value);
+          }
+          fieldInputs.push({ def: def, el: input });
+          if (def.kind === 'boolean') {
+            fieldsBox.appendChild(h('div', { class: 'field content-check-field' },
+              h('label', { class: 'field-inline', for: inputId }, input, document.createTextNode((def.label || def.key) + (def.required ? ' *' : ''))),
+              h('span', { class: 'help', text: '字段键：' + def.key + ' · 类型：boolean' })));
+          } else {
+            fieldsBox.appendChild(h('div', { class: 'field' },
+              h('label', { for: inputId }, (def.label || def.key) + (def.required ? ' *' : '')),
+              input,
+              h('span', { class: 'help', text: '字段键：' + def.key + ' · 类型：' + def.kind })));
+          }
+        });
+      }
+
+      typeSel.addEventListener('change', function () {
+        syncFieldValues();
+        draft.typeKey = typeSel.value;
+        renderDynamicFields();
+      });
+
+      var termBox = h('div', { class: 'content-term-checks' });
+      if (!terms.length) {
+        termBox.appendChild(h('span', { class: 'help', text: '还没有分类或标签，可在内容页下方创建。' }));
+      } else {
+        terms.forEach(function (term) {
+          var cb = h('input', { type: 'checkbox' });
+          cb.checked = draft.termIds.indexOf(term.id) !== -1;
+          cb.setAttribute('data-term-id', term.id);
+          termBox.appendChild(h('label', { class: 'field-inline content-term-check' }, cb,
+            document.createTextNode((term.taxonomy === 'category' ? '分类：' : '标签：') + term.name)));
+        });
+      }
+
+      var errorLine = h('p', { class: 'modal-error', role: 'alert' });
+      var saveBtn = h('button', { class: 'btn primary', type: 'button', text: entry ? '保存修改' : '保存内容' });
+
+      dialog.appendChild(h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'modal-title', text: entry ? '编辑内容' : '新建内容' }),
+          h('p', { class: 'modal-desc', text: '标题、正文与字段在保存时严格校验；发布后可在公开站点访问。' })),
+        h('button', { class: 'btn ghost btn-sm', type: 'button', text: '关闭', onclick: close })));
+      dialog.appendChild(h('div', { class: 'field-grid' },
+        h('div', { class: 'field' }, h('label', { for: 'content-type' }, '内容类型'), typeSel),
+        h('div', { class: 'field' }, h('label', { for: 'content-status' }, '状态'), statusSel)));
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'content-title' }, '标题'),
+        titleInput));
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'content-slug' }, 'Slug（公开路径 /c/{type}/{slug}）'),
+        h('div', { class: 'content-slug-row' }, slugInput,
+          h('button', {
+            class: 'btn btn-sm', type: 'button', text: '根据标题生成',
+            onclick: function () { slugInput.value = slugifyContent(titleInput.value); slugTouched = true; }
+          }))));
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'content-excerpt' }, '摘要'),
+        excerptInput));
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'content-body' }, '正文'),
+        bodyInput,
+        h('span', { class: 'help', text: '正文支持：## 小标题、### 三级标题、> 引用、- 列表、1. 有序列表、``` 代码块；空行分段。全部按纯文本转义渲染。' })));
+      dialog.appendChild(h('div', { class: 'content-editor-section' },
+        h('h3', { class: 'content-editor-subtitle', text: '自定义字段' }), fieldsBox));
+      dialog.appendChild(h('div', { class: 'content-editor-section' },
+        h('h3', { class: 'content-editor-subtitle', text: '分类与标签' }), termBox));
+      dialog.appendChild(errorLine);
+      dialog.appendChild(h('div', { class: 'card-foot modal-foot' },
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn ghost', type: 'button', text: '取消', onclick: close }),
+        saveBtn));
+
+      saveBtn.addEventListener('click', function () {
+        var payload = {
+          typeKey: typeSel.value,
+          title: titleInput.value.trim(),
+          slug: slugInput.value.trim(),
+          excerpt: excerptInput.value.trim(),
+          body: bodyInput.value,
+          fields: {},
+          termIds: [],
+          status: statusSel.value
+        };
+        if (!payload.title) { errorLine.textContent = '请输入标题'; return; }
+        if (!/^[a-z0-9]+(-[a-z0-9]+)*$/.test(payload.slug) || payload.slug.length > 80) {
+          errorLine.textContent = 'slug 只能包含小写字母、数字与单连字符（1–80 字符）';
+          return;
+        }
+        for (var i = 0; i < fieldInputs.length; i++) {
+          var def = fieldInputs[i].def;
+          var el = fieldInputs[i].el;
+          if (def.kind === 'boolean') { payload.fields[def.key] = !!el.checked; continue; }
+          var raw = String(el.value == null ? '' : el.value).trim();
+          if (!raw) {
+            if (def.required) { errorLine.textContent = '请填写必填字段：' + (def.label || def.key); return; }
+            continue;
+          }
+          if (def.kind === 'number') {
+            var num = Number(raw);
+            if (!isFinite(num)) { errorLine.textContent = '字段「' + (def.label || def.key) + '」必须是数字'; return; }
+            payload.fields[def.key] = num;
+          } else {
+            payload.fields[def.key] = raw;
+          }
+        }
+        var checked = termBox.querySelectorAll('input[data-term-id]:checked');
+        for (var j = 0; j < checked.length; j++) payload.termIds.push(checked[j].getAttribute('data-term-id'));
+        errorLine.textContent = '';
+        saveBtn.disabled = true;
+        saveBtn.textContent = '正在保存…';
+        var request = entry
+          ? api('POST', '/api/console/content/entries/' + encodeURIComponent(entry.id), payload)
+          : api('POST', '/api/console/content/entries', payload);
+        request.then(function () {
+          close();
+          toast(entry ? '内容已保存' : '内容已创建', 'success');
+          return reloadContent();
+        }).catch(function (err) {
+          saveBtn.disabled = false;
+          saveBtn.textContent = entry ? '保存修改' : '保存内容';
+          errorLine.textContent = (err && err.message) || String(err);
+        });
+      });
+
+      document.body.appendChild(backdrop);
+      renderDynamicFields();
+      titleInput.focus();
+    }
+    if (loading) {
+      api('GET', '/api/console/content/entries/' + encodeURIComponent(entryId)).then(function (res) {
+        mount(res.entry);
+      }).catch(function (err) { toast((err && err.message) || String(err), 'error'); });
+    } else {
+      mount(null);
+    }
+  }
+
+  function openContentTypeDialog(existing) {
+    var backdrop = h('div', { class: 'modal-backdrop', role: 'presentation' });
+    var dialog = h('div', { class: 'modal modal-content-editor', role: 'dialog', 'aria-modal': 'true', 'aria-label': existing ? '编辑内容类型' : '新建内容类型' });
+    backdrop.appendChild(dialog);
+    function close() {
+      document.removeEventListener('keydown', onKey);
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    }
+    function onKey(event) { if (event.key === 'Escape') { event.preventDefault(); close(); } }
+    document.addEventListener('keydown', onKey);
+    backdrop.addEventListener('mousedown', function (event) { if (event.target === backdrop) close(); });
+
+    var keyInput = h('input', { class: 'input', id: 'content-type-key', maxlength: 32, value: existing ? existing.key : '', placeholder: '小写字母开头，如 note' });
+    if (existing) keyInput.disabled = true;
+    var labelInput = h('input', { class: 'input', id: 'content-type-label', maxlength: 60, value: existing ? existing.label : '' });
+    var descInput = h('textarea', { class: 'input textarea content-excerpt-input', id: 'content-type-desc', maxlength: 300 });
+    descInput.value = existing ? (existing.description || '') : '';
+    var rowsBox = h('div', { class: 'content-field-rows' });
+
+    function addFieldRow(def) {
+      def = def || { key: '', label: '', kind: 'text', required: false, maxChars: null, options: [] };
+      var keyEl = h('input', { class: 'input cf-key', placeholder: '字段 key', maxlength: 32 });
+      keyEl.value = def.key || '';
+      var labelEl = h('input', { class: 'input cf-label', placeholder: '显示名称', maxlength: 60 });
+      labelEl.value = def.label || '';
+      var kindEl = h('select', { class: 'select cf-kind' }, ['text', 'textarea', 'number', 'boolean', 'url', 'select'].map(function (kind) {
+        return h('option', { value: kind, text: kind });
+      }));
+      kindEl.value = def.kind || 'text';
+      var maxEl = h('input', { class: 'input cf-max', type: 'number', min: 1, placeholder: 'maxChars' });
+      if (def.maxChars != null) maxEl.value = String(def.maxChars);
+      var optionsEl = h('input', { class: 'input cf-options', placeholder: '下拉选项，以逗号分隔（仅 select）' });
+      if ((def.options || []).length) optionsEl.value = def.options.join(', ');
+      var reqWrap = h('label', { class: 'field-inline content-required-check' }, h('input', { type: 'checkbox', class: 'cf-required' }), document.createTextNode('必填'));
+      reqWrap.querySelector('.cf-required').checked = !!def.required;
+      var row = h('div', { class: 'content-field-row' },
+        h('div', { class: 'content-field-row-main' }, keyEl, labelEl, kindEl, maxEl, reqWrap),
+        h('div', { class: 'content-field-row-sub' }, optionsEl,
+          h('button', {
+            class: 'btn ghost btn-sm danger', type: 'button', text: '移除',
+            onclick: function () { if (row.parentNode) row.parentNode.removeChild(row); }
+          }))
+      );
+      rowsBox.appendChild(row);
+    }
+    var initialFields = (existing && existing.fields) || [];
+    if (!initialFields.length) addFieldRow();
+    else initialFields.forEach(addFieldRow);
+
+    var errorLine = h('p', { class: 'modal-error', role: 'alert' });
+    var saveBtn = h('button', { class: 'btn primary', type: 'button', text: existing ? '保存类型' : '创建类型' });
+    saveBtn.addEventListener('click', function () {
+      var key = keyInput.value.trim();
+      if (!/^[a-z][a-z0-9-]{1,31}$/.test(key)) {
+        errorLine.textContent = '类型 key 需为 2–32 位小写字母开头，仅小写字母、数字、连字符';
+        return;
+      }
+      var label = labelInput.value.trim();
+      if (!label) { errorLine.textContent = '请输入类型名称'; return; }
+      var fields = [];
+      var rows = rowsBox.querySelectorAll('.content-field-row');
+      for (var i = 0; i < rows.length; i++) {
+        var row = rows[i];
+        var fKey = row.querySelector('.cf-key').value.trim();
+        if (!fKey) { errorLine.textContent = '字段 key 不能为空'; return; }
+        var kind = row.querySelector('.cf-kind').value;
+        var field = {
+          key: fKey,
+          label: row.querySelector('.cf-label').value.trim() || fKey,
+          kind: kind,
+          required: row.querySelector('.cf-required').checked
+        };
+        if (kind === 'text' || kind === 'textarea' || kind === 'url') {
+          var maxRaw = row.querySelector('.cf-max').value.trim();
+          if (maxRaw) field.maxChars = Number(maxRaw);
+        }
+        if (kind === 'select') {
+          field.options = row.querySelector('.cf-options').value.split(/[,，\n]/).map(function (item) { return item.trim(); }).filter(function (item) { return !!item; });
+        }
+        fields.push(field);
+      }
+      errorLine.textContent = '';
+      saveBtn.disabled = true;
+      saveBtn.textContent = '正在保存…';
+      api('POST', '/api/console/content/types', { key: key, label: label, description: descInput.value.trim(), fields: fields }).then(function () {
+        close();
+        toast('内容类型已保存', 'success');
+        return reloadContent();
+      }).catch(function (err) {
+        saveBtn.disabled = false;
+        saveBtn.textContent = existing ? '保存类型' : '创建类型';
+        errorLine.textContent = (err && err.message) || String(err);
+      });
+    });
+
+    dialog.appendChild(h('div', { class: 'card-head' },
+      h('div', null,
+        h('h2', { class: 'modal-title', text: existing ? '编辑内容类型' : '新建内容类型' }),
+        h('p', { class: 'modal-desc', text: '字段契约：text / textarea / number / boolean / url / select；条目字段按契约校验。' })),
+      h('button', { class: 'btn ghost btn-sm', type: 'button', text: '关闭', onclick: close })));
+    dialog.appendChild(h('div', { class: 'field-grid' },
+      h('div', { class: 'field' }, h('label', { for: 'content-type-key' }, '类型 key'), keyInput),
+      h('div', { class: 'field' }, h('label', { for: 'content-type-label' }, '类型名称'), labelInput)));
+    dialog.appendChild(h('div', { class: 'field' }, h('label', { for: 'content-type-desc' }, '说明'), descInput));
+    dialog.appendChild(h('div', { class: 'content-editor-section' },
+      h('div', { class: 'card-head' },
+        h('h3', { class: 'content-editor-subtitle', text: '字段定义' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '添加字段', onclick: function () { addFieldRow(); } })),
+      rowsBox));
+    dialog.appendChild(errorLine);
+    dialog.appendChild(h('div', { class: 'card-foot modal-foot' },
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn ghost', type: 'button', text: '取消', onclick: close }),
+      saveBtn));
+    document.body.appendChild(backdrop);
+    (existing ? labelInput : keyInput).focus();
   }
 
   /* -------------------- 视图：任务 -------------------- */

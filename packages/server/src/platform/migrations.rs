@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 11;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 12;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -900,6 +900,68 @@ CREATE INDEX account_action_tokens_expires_idx
     ON hivepost_platform.account_action_tokens (expires_at);
 "#;
 
+/// 迁移 12：类型化内容模型（内容类型/内容条目/分类法/条目-分类关系）。
+/// 采用强类型列 + JSONB 字段（`fields` 按内容类型的字段契约校验，`body` 为严格受控的结构化块），
+/// 不建 EAV/options 键值垃圾场；内容对外公开可读，属于实例级平台表（不进工作区 RLS）。
+const MIGRATION_0012_SQL: &str = r#"
+CREATE TABLE hivepost_platform.content_types (
+    key TEXT PRIMARY KEY CHECK (key ~ '^[a-z][a-z0-9-]{1,31}$'),
+    label TEXT NOT NULL CHECK (length(btrim(label)) BETWEEN 1 AND 60),
+    description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 300),
+    fields JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(fields) = 'array'),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+
+INSERT INTO hivepost_platform.content_types (key, label, description, fields) VALUES
+    ('post', '文章', '站点的文章内容', '[{"key":"subtitle","label":"副标题","kind":"text","required":false,"maxChars":120}]'::jsonb),
+    ('page', '页面', '独立静态页面', '[]'::jsonb);
+
+CREATE TABLE hivepost_platform.content_terms (
+    id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
+    taxonomy TEXT NOT NULL CHECK (taxonomy IN ('category', 'tag')),
+    slug TEXT NOT NULL CHECK (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND length(slug) <= 80),
+    name TEXT NOT NULL CHECK (length(btrim(name)) BETWEEN 1 AND 60),
+    description TEXT NOT NULL DEFAULT '' CHECK (length(description) <= 300),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE UNIQUE INDEX content_terms_taxonomy_slug_unique
+    ON hivepost_platform.content_terms (taxonomy, lower(slug));
+
+CREATE TABLE hivepost_platform.content_entries (
+    id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
+    type_key TEXT NOT NULL REFERENCES hivepost_platform.content_types(key) ON UPDATE CASCADE ON DELETE RESTRICT,
+    slug TEXT NOT NULL CHECK (slug ~ '^[a-z0-9]+(-[a-z0-9]+)*$' AND length(slug) <= 80),
+    title TEXT NOT NULL CHECK (length(btrim(title)) BETWEEN 1 AND 120),
+    excerpt TEXT NOT NULL DEFAULT '' CHECK (length(excerpt) <= 300),
+    body JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(body) = 'array'),
+    fields JSONB NOT NULL DEFAULT '{}'::jsonb CHECK (jsonb_typeof(fields) = 'object'),
+    status TEXT NOT NULL DEFAULT 'draft' CHECK (status IN ('draft', 'published', 'archived')),
+    author_id TEXT REFERENCES hivepost_platform.accounts(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    published_at TIMESTAMPTZ,
+    CHECK (status <> 'published' OR published_at IS NOT NULL)
+);
+CREATE UNIQUE INDEX content_entries_type_slug_unique
+    ON hivepost_platform.content_entries (type_key, lower(slug));
+CREATE INDEX content_entries_public_idx
+    ON hivepost_platform.content_entries (type_key, status, published_at DESC);
+CREATE INDEX content_entries_updated_idx
+    ON hivepost_platform.content_entries (updated_at DESC);
+CREATE INDEX content_entries_author_idx
+    ON hivepost_platform.content_entries (author_id);
+
+CREATE TABLE hivepost_platform.content_entry_terms (
+    entry_id TEXT NOT NULL REFERENCES hivepost_platform.content_entries(id) ON DELETE CASCADE,
+    term_id TEXT NOT NULL REFERENCES hivepost_platform.content_terms(id) ON DELETE CASCADE,
+    PRIMARY KEY (entry_id, term_id)
+);
+CREATE INDEX content_entry_terms_term_idx
+    ON hivepost_platform.content_entry_terms (term_id);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -955,6 +1017,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 11,
         name: "platform_account_action_tokens",
         sql: MIGRATION_0011_SQL,
+    },
+    Migration {
+        version: 12,
+        name: "platform_content_model",
+        sql: MIGRATION_0012_SQL,
     },
 ];
 

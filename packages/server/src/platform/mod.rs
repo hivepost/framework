@@ -13,6 +13,7 @@ pub mod backup_status;
 pub mod capability_api;
 pub mod config;
 pub mod console;
+pub mod content;
 pub mod db;
 pub mod deployment;
 pub mod event_api;

@@ -190,6 +190,18 @@ body.hp-public {
   overflow-wrap: anywhere;
 }
 
+.hp-card-link {
+  color: var(--hp-ink);
+  text-decoration: none;
+}
+
+.hp-card-link:hover,
+.hp-card-link:focus-visible {
+  color: var(--hp-accent);
+  text-decoration: underline;
+  text-underline-offset: 3px;
+}
+
 .hp-note {
   padding: 14px 16px;
   border-left: 3px solid var(--hp-accent);
@@ -197,6 +209,83 @@ body.hp-public {
   background: var(--hp-note-bg);
   white-space: pre-line;
   overflow-wrap: anywhere;
+}
+
+.hp-quote {
+  margin: 0;
+  padding: 4px 0 4px 16px;
+  border-left: 3px solid var(--hp-border);
+  color: var(--hp-muted);
+}
+
+.hp-quote p {
+  margin: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.hp-code {
+  margin: 0;
+  padding: 14px 16px;
+  overflow-x: auto;
+  border: 1px solid var(--hp-border);
+  border-radius: 10px;
+  background: var(--hp-note-bg);
+  font-family: ui-monospace, "SFMono-Regular", "Cascadia Code", Consolas, monospace;
+  font-size: 13px;
+  line-height: 1.55;
+}
+
+.hp-code code {
+  white-space: pre;
+}
+
+.hp-definitions {
+  margin: 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding-top: 12px;
+  border-top: 1px solid var(--hp-border);
+}
+
+.hp-definition {
+  display: flex;
+  gap: 12px;
+  align-items: baseline;
+}
+
+.hp-definition dt {
+  flex: none;
+  min-width: 84px;
+  color: var(--hp-muted);
+  font-size: 13px;
+}
+
+.hp-definition dd {
+  margin: 0;
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+
+.hp-links {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px 16px;
+  padding-top: 6px;
+}
+
+.hp-link {
+  color: var(--hp-accent);
+  font-size: 14px;
+  font-weight: 600;
+  text-decoration: none;
+}
+
+.hp-link:hover,
+.hp-link:focus-visible {
+  text-decoration: underline;
+  text-underline-offset: 3px;
 }
 
 @media (max-width: 560px) {

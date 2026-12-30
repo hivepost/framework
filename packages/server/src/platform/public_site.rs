@@ -11,7 +11,7 @@
 
 use super::console;
 use super::web::{maintenance_response, PlatformWebState};
-use axum::extract::{Path as AxumPath, State};
+use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
@@ -20,7 +20,7 @@ use hivepost_host::public_page::{
     render_public_page, PublicBlock, PublicLayout, PublicPageDocument, PublicRenderContext,
     PUBLIC_PAGE_CSP,
 };
-use serde_json::{Map, Value};
+use serde_json::{json, Map, Value};
 use std::path::Path;
 
 const TITLE_NOT_FOUND: &str = "页面不存在";
@@ -32,6 +32,261 @@ pub fn routes() -> Router<PlatformWebState> {
     Router::new()
         .route("/p", get(public_page_missing))
         .route("/p/{*path}", get(public_page))
+        .route("/c", get(public_page_missing))
+        .route("/c/{type_key}/", get(public_page_missing))
+        .route("/c/{type_key}", get(content_list))
+        .route("/c/{type_key}/{slug}", get(content_detail))
+}
+
+#[derive(serde::Deserialize, Default)]
+struct ContentPageQuery {
+    #[serde(default)]
+    page: Option<String>,
+}
+
+fn truncate_chars(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn content_maintenance_or_none(state: &PlatformWebState) -> Option<Response> {
+    let (maintenance, message) = console::maintenance_status(&state.data_dir);
+    if !maintenance {
+        return None;
+    }
+    let site_name = console::effective_site_name(&state.data_dir);
+    Some(maintenance_response(
+        "/c/page",
+        &site_name,
+        message.as_deref(),
+    ))
+}
+
+fn render_document_response(
+    state: &PlatformWebState,
+    status: StatusCode,
+    document: &Value,
+) -> Response {
+    match PublicPageDocument::parse(document) {
+        Ok(page) => render_page_response(state, status, &page),
+        Err(_) => error_page_response(
+            state,
+            StatusCode::INTERNAL_SERVER_ERROR,
+            TITLE_UNAVAILABLE,
+            MESSAGE_UNAVAILABLE,
+        ),
+    }
+}
+
+async fn content_list(
+    State(state): State<PlatformWebState>,
+    AxumPath(type_key): AxumPath<String>,
+    Query(query): Query<ContentPageQuery>,
+) -> Response {
+    if let Some(response) = content_maintenance_or_none(&state) {
+        return response;
+    }
+    let page = query
+        .page
+        .as_deref()
+        .and_then(|value| value.trim().parse::<i64>().ok())
+        .unwrap_or(1)
+        .clamp(1, 100_000);
+    let list = match super::content::public_list(&state, &type_key, page).await {
+        Ok(Some(list)) => list,
+        Ok(None) => {
+            return error_page_response(
+                &state,
+                StatusCode::NOT_FOUND,
+                TITLE_NOT_FOUND,
+                MESSAGE_NOT_FOUND,
+            )
+        }
+        Err(_) => {
+            return error_page_response(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                TITLE_UNAVAILABLE,
+                MESSAGE_UNAVAILABLE,
+            )
+        }
+    };
+    let mut blocks: Vec<Value> = Vec::new();
+    if list.entries.is_empty() {
+        blocks.push(json!({ "type": "note", "text": "暂无已发布内容。" }));
+    } else {
+        let cards: Vec<Value> = list
+            .entries
+            .iter()
+            .map(|entry| {
+                let mut meta = entry.published_date.clone();
+                if let Some(category) = entry.categories.first() {
+                    meta.push_str(" · ");
+                    meta.push_str(category);
+                }
+                let mut card = Map::new();
+                card.insert(
+                    "title".into(),
+                    Value::String(truncate_chars(&entry.title, 80)),
+                );
+                card.insert("meta".into(), Value::String(truncate_chars(&meta, 60)));
+                if !entry.excerpt.trim().is_empty() {
+                    card.insert(
+                        "text".into(),
+                        Value::String(truncate_chars(&entry.excerpt, 400)),
+                    );
+                }
+                card.insert(
+                    "href".into(),
+                    Value::String(format!("/c/{}/{}", list.type_key, entry.slug)),
+                );
+                Value::Object(card)
+            })
+            .collect();
+        blocks.push(json!({ "type": "cards", "items": cards }));
+    }
+    let total_pages = ((list.total + list.page_size - 1) / list.page_size).max(1);
+    if list.total > list.page_size {
+        blocks.push(json!({
+            "type": "paragraph",
+            "text": format!("第 {} / {} 页，共 {} 条", list.page, total_pages, list.total)
+        }));
+        let mut links: Vec<Value> = Vec::new();
+        if list.page > 1 {
+            let target = (list.page - 1).max(1);
+            links.push(json!({
+                "label": "上一页",
+                "href": format!("/c/{}?page={}", list.type_key, target)
+            }));
+        }
+        if list.page < total_pages {
+            links.push(json!({
+                "label": "下一页",
+                "href": format!("/c/{}?page={}", list.type_key, list.page + 1)
+            }));
+        }
+        if !links.is_empty() {
+            blocks.push(json!({ "type": "links", "items": links }));
+        }
+    }
+    let description = if list.type_description.trim().is_empty() {
+        format!("共 {} 条已发布内容", list.total)
+    } else {
+        list.type_description.clone()
+    };
+    let document = json!({
+        "title": list.type_label,
+        "description": truncate_chars(&description, 300),
+        "blocks": blocks,
+    });
+    render_document_response(&state, StatusCode::OK, &document)
+}
+
+fn display_field_value(def: &super::content::ContentFieldDef, value: &Value) -> Option<String> {
+    match value {
+        Value::String(text) => {
+            let text = text.trim();
+            if text.is_empty() {
+                None
+            } else {
+                Some(truncate_chars(text, 300))
+            }
+        }
+        Value::Bool(flag) => Some(if *flag { "是" } else { "否" }.to_string()),
+        Value::Number(number) => Some(number.to_string()),
+        _ => {
+            let _ = def;
+            None
+        }
+    }
+}
+
+async fn content_detail(
+    State(state): State<PlatformWebState>,
+    AxumPath((type_key, slug)): AxumPath<(String, String)>,
+) -> Response {
+    if let Some(response) = content_maintenance_or_none(&state) {
+        return response;
+    }
+    let detail = match super::content::public_detail(&state, &type_key, &slug).await {
+        Ok(Some(detail)) => detail,
+        Ok(None) => {
+            return error_page_response(
+                &state,
+                StatusCode::NOT_FOUND,
+                TITLE_NOT_FOUND,
+                MESSAGE_NOT_FOUND,
+            )
+        }
+        Err(_) => {
+            return error_page_response(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                TITLE_UNAVAILABLE,
+                MESSAGE_UNAVAILABLE,
+            )
+        }
+    };
+    let mut blocks: Vec<Value> = Vec::new();
+    for block in &detail.body_blocks {
+        blocks.push(block.clone());
+    }
+    let mut definitions: Vec<Value> = Vec::new();
+    definitions.push(json!({
+        "term": "发布日期",
+        "detail": truncate_chars(&detail.published_date, 300),
+    }));
+    if !detail.categories.is_empty() {
+        definitions.push(json!({
+            "term": "分类",
+            "detail": truncate_chars(&detail.categories.join("、"), 300),
+        }));
+    }
+    if !detail.tags.is_empty() {
+        definitions.push(json!({
+            "term": "标签",
+            "detail": truncate_chars(&detail.tags.join("、"), 300),
+        }));
+    }
+    for def in &detail.field_defs {
+        let Some(value) = detail.fields.get(&def.key) else {
+            continue;
+        };
+        let Some(display) = display_field_value(def, value) else {
+            continue;
+        };
+        definitions.push(json!({
+            "term": truncate_chars(&def.label, 60),
+            "detail": display,
+        }));
+    }
+    if !definitions.is_empty() && definitions.len() <= 24 {
+        blocks.push(json!({ "type": "definitions", "items": definitions }));
+    }
+    let back_label = truncate_chars(&format!("← 返回{}", detail.type_label), 60);
+    blocks.push(json!({
+        "type": "links",
+        "items": [{ "label": back_label, "href": format!("/c/{}", detail.type_key) }]
+    }));
+    let description = if detail.excerpt.trim().is_empty() {
+        Value::Null
+    } else {
+        Value::String(truncate_chars(&detail.excerpt, 300))
+    };
+    let mut document = Map::new();
+    document.insert(
+        "title".into(),
+        Value::String(truncate_chars(&detail.title, 120)),
+    );
+    if !description.is_null() {
+        document.insert("description".into(), description);
+    }
+    document.insert("blocks".into(), Value::Array(blocks));
+    render_document_response(&state, StatusCode::OK, &Value::Object(document))
 }
 
 struct ActiveThemeRender {

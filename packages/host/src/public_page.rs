@@ -29,11 +29,36 @@ pub struct PublicPageDocument {
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum PublicBlock {
-    Heading { level: u8, text: String },
-    Paragraph { text: String },
-    List { items: Vec<String> },
-    Cards { items: Vec<PublicCard> },
-    Note { text: String },
+    Heading {
+        level: u8,
+        text: String,
+    },
+    Paragraph {
+        text: String,
+    },
+    List {
+        ordered: bool,
+        items: Vec<String>,
+    },
+    Cards {
+        items: Vec<PublicCard>,
+    },
+    Note {
+        text: String,
+    },
+    Quote {
+        text: String,
+    },
+    Code {
+        text: String,
+        language: Option<String>,
+    },
+    Definitions {
+        items: Vec<PublicDefinition>,
+    },
+    Links {
+        items: Vec<PublicLink>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -41,6 +66,19 @@ pub struct PublicCard {
     pub title: String,
     pub text: Option<String>,
     pub meta: Option<String>,
+    pub href: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicDefinition {
+    pub term: String,
+    pub detail: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicLink {
+    pub label: String,
+    pub href: String,
 }
 
 fn reject_unknown_keys(
@@ -159,6 +197,45 @@ impl PublicPageDocument {
     }
 }
 
+/// 站内链接只允许同源绝对路径（以单个 `/` 开头），拒绝协议、`//`、反斜杠、空白与控制字符。
+pub fn validate_public_href(raw: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    let count = trimmed.chars().count();
+    if count == 0 || count > 300 {
+        return Err("链接地址长度需在 1–300 字符之间".into());
+    }
+    if trimmed
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return Err("链接地址不能包含空白、控制字符或反斜杠".into());
+    }
+    if !trimmed.starts_with('/') || trimmed.starts_with("//") {
+        return Err("链接地址必须是以单个 / 开头的站内绝对路径".into());
+    }
+    Ok(trimmed.to_string())
+}
+
+fn href_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    label: &str,
+    required: bool,
+) -> Result<Option<String>, String> {
+    match obj.get(key) {
+        None if required => Err(format!("{label} 缺少 {key}")),
+        None => Ok(None),
+        Some(value) => {
+            let raw = value
+                .as_str()
+                .ok_or_else(|| format!("{label}.{key} 必须是字符串"))?;
+            validate_public_href(raw)
+                .map(Some)
+                .map_err(|message| format!("{label}.{key}：{message}"))
+        }
+    }
+}
+
 fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
     let label = format!("blocks[{index}]");
     let Some(obj) = value.as_object() else {
@@ -191,7 +268,13 @@ fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
             Ok(PublicBlock::Paragraph { text })
         }
         "list" => {
-            reject_unknown_keys(obj, &["type", "items"], &label)?;
+            reject_unknown_keys(obj, &["type", "items", "ordered"], &label)?;
+            let ordered = match obj.get("ordered") {
+                None => false,
+                Some(value) => value
+                    .as_bool()
+                    .ok_or_else(|| format!("{label}.ordered 必须是布尔值"))?,
+            };
             let Some(items) = obj.get("items").and_then(Value::as_array) else {
                 return Err(format!("{label}.items 必须是数组"));
             };
@@ -211,7 +294,10 @@ fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
                     false,
                 )?);
             }
-            Ok(PublicBlock::List { items: out })
+            Ok(PublicBlock::List {
+                ordered,
+                items: out,
+            })
         }
         "cards" => {
             reject_unknown_keys(obj, &["type", "items"], &label)?;
@@ -227,11 +313,17 @@ fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
                 let Some(card) = item.as_object() else {
                     return Err(format!("{card_label} 必须是对象"));
                 };
-                reject_unknown_keys(card, &["title", "text", "meta"], &card_label)?;
+                reject_unknown_keys(card, &["title", "text", "meta", "href"], &card_label)?;
                 let title = string_field(card, "title", &card_label, 1, 80, false)?;
                 let text = optional_string_field(card, "text", &card_label, 400, true)?;
                 let meta = optional_string_field(card, "meta", &card_label, 60, false)?;
-                out.push(PublicCard { title, text, meta });
+                let href = href_field(card, "href", &card_label, false)?;
+                out.push(PublicCard {
+                    title,
+                    text,
+                    meta,
+                    href,
+                });
             }
             Ok(PublicBlock::Cards { items: out })
         }
@@ -239,6 +331,82 @@ fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
             reject_unknown_keys(obj, &["type", "text"], &label)?;
             let text = string_field(obj, "text", &label, 1, 500, true)?;
             Ok(PublicBlock::Note { text })
+        }
+        "quote" => {
+            reject_unknown_keys(obj, &["type", "text"], &label)?;
+            let text = string_field(obj, "text", &label, 1, 1_000, true)?;
+            Ok(PublicBlock::Quote { text })
+        }
+        "code" => {
+            reject_unknown_keys(obj, &["type", "text", "language"], &label)?;
+            let text = string_field(obj, "text", &label, 1, 8_000, true)?;
+            let language = match obj.get("language") {
+                None => None,
+                Some(value) => {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("{label}.language 必须是字符串"))?;
+                    let trimmed = raw.trim();
+                    let valid = !trimmed.is_empty()
+                        && trimmed.chars().count() <= 20
+                        && trimmed.chars().all(|ch| {
+                            ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '#' | '_' | '.')
+                        });
+                    if !valid {
+                        return Err(format!(
+                            "{label}.language 只能是 1–20 位字母、数字或 + - # _ ."
+                        ));
+                    }
+                    Some(trimmed.to_string())
+                }
+            };
+            Ok(PublicBlock::Code { text, language })
+        }
+        "definitions" => {
+            reject_unknown_keys(obj, &["type", "items"], &label)?;
+            let Some(items) = obj.get("items").and_then(Value::as_array) else {
+                return Err(format!("{label}.items 必须是数组"));
+            };
+            if items.is_empty() || items.len() > 24 {
+                return Err(format!("{label}.items 数量需在 1–24 之间"));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (item_index, item) in items.iter().enumerate() {
+                let item_label = format!("{label}.items[{item_index}]");
+                let Some(entry) = item.as_object() else {
+                    return Err(format!("{item_label} 必须是对象"));
+                };
+                reject_unknown_keys(entry, &["term", "detail"], &item_label)?;
+                let term = string_field(entry, "term", &item_label, 1, 60, false)?;
+                let detail = string_field(entry, "detail", &item_label, 1, 300, false)?;
+                out.push(PublicDefinition { term, detail });
+            }
+            Ok(PublicBlock::Definitions { items: out })
+        }
+        "links" => {
+            reject_unknown_keys(obj, &["type", "items"], &label)?;
+            let Some(items) = obj.get("items").and_then(Value::as_array) else {
+                return Err(format!("{label}.items 必须是数组"));
+            };
+            if items.is_empty() || items.len() > 16 {
+                return Err(format!("{label}.items 数量需在 1–16 之间"));
+            }
+            let mut out = Vec::with_capacity(items.len());
+            for (item_index, item) in items.iter().enumerate() {
+                let item_label = format!("{label}.items[{item_index}]");
+                let Some(entry) = item.as_object() else {
+                    return Err(format!("{item_label} 必须是对象"));
+                };
+                reject_unknown_keys(entry, &["label", "href"], &item_label)?;
+                let label_text = string_field(entry, "label", &item_label, 1, 60, false)?;
+                let href = href_field(entry, "href", &item_label, true)?
+                    .ok_or_else(|| format!("{item_label} 缺少 href"))?;
+                out.push(PublicLink {
+                    label: label_text,
+                    href,
+                });
+            }
+            Ok(PublicBlock::Links { items: out })
         }
         other => Err(format!("{label}.type 不受支持：{other}")),
     }
@@ -597,12 +765,13 @@ fn render_page_document(page: &PublicPageDocument) -> String {
                     escape_html(text)
                 ));
             }
-            PublicBlock::List { items } => {
-                out.push_str("<ul class=\"hp-list\">");
+            PublicBlock::List { ordered, items } => {
+                let tag = if *ordered { "ol" } else { "ul" };
+                out.push_str(&format!("<{tag} class=\"hp-list\">"));
                 for item in items {
                     out.push_str(&format!("<li>{}</li>", escape_html(item)));
                 }
-                out.push_str("</ul>");
+                out.push_str(&format!("</{tag}>"));
             }
             PublicBlock::Cards { items } => {
                 out.push_str("<div class=\"hp-cards\">");
@@ -614,10 +783,17 @@ fn render_page_document(page: &PublicPageDocument) -> String {
                             escape_html(meta)
                         ));
                     }
-                    out.push_str(&format!(
-                        "<h3 class=\"hp-card-title\">{}</h3>",
-                        escape_html(&card.title)
-                    ));
+                    match &card.href {
+                        Some(href) => out.push_str(&format!(
+                            "<h3 class=\"hp-card-title\"><a class=\"hp-card-link\" href=\"{}\">{}</a></h3>",
+                            escape_html(href),
+                            escape_html(&card.title)
+                        )),
+                        None => out.push_str(&format!(
+                            "<h3 class=\"hp-card-title\">{}</h3>",
+                            escape_html(&card.title)
+                        )),
+                    }
                     if let Some(text) = &card.text {
                         out.push_str(&format!(
                             "<p class=\"hp-card-text\">{}</p>",
@@ -633,6 +809,41 @@ fn render_page_document(page: &PublicPageDocument) -> String {
                     "<aside class=\"hp-note\">{}</aside>",
                     escape_html(text)
                 ));
+            }
+            PublicBlock::Quote { text } => {
+                out.push_str(&format!(
+                    "<blockquote class=\"hp-quote\"><p>{}</p></blockquote>",
+                    escape_html(text)
+                ));
+            }
+            PublicBlock::Code { text, language } => {
+                out.push_str("<pre class=\"hp-code\"><code");
+                if let Some(language) = language {
+                    out.push_str(&format!(" data-lang=\"{}\"", escape_html(language)));
+                }
+                out.push_str(&format!(">{}</code></pre>", escape_html(text)));
+            }
+            PublicBlock::Definitions { items } => {
+                out.push_str("<dl class=\"hp-definitions\">");
+                for item in items {
+                    out.push_str(&format!(
+                        "<div class=\"hp-definition\"><dt>{}</dt><dd>{}</dd></div>",
+                        escape_html(&item.term),
+                        escape_html(&item.detail)
+                    ));
+                }
+                out.push_str("</dl>");
+            }
+            PublicBlock::Links { items } => {
+                out.push_str("<nav class=\"hp-links\" aria-label=\"页面导航\">");
+                for item in items {
+                    out.push_str(&format!(
+                        "<a class=\"hp-link\" href=\"{}\">{}</a>",
+                        escape_html(&item.href),
+                        escape_html(&item.label)
+                    ));
+                }
+                out.push_str("</nav>");
             }
         }
     }
@@ -713,6 +924,7 @@ mod tests {
         assert_eq!(
             page.blocks[2],
             PublicBlock::List {
+                ordered: false,
                 items: vec!["条目一".into(), "条目二 <i>".into()]
             }
         );
@@ -722,7 +934,8 @@ mod tests {
                 items: vec![PublicCard {
                     title: "卡片标题".into(),
                     text: Some("卡片正文".into()),
-                    meta: Some("标签".into())
+                    meta: Some("标签".into()),
+                    href: None
                 }]
             }
         );
@@ -892,6 +1105,85 @@ mod tests {
         );
         assert!(!html.contains("<b>横幅"), "{html}");
         assert!(!html.contains("<b>x</b>"), "{html}");
+    }
+
+    #[test]
+    fn extended_blocks_links_and_href_validation_render_safely() {
+        let page = PublicPageDocument::parse(&json!({
+            "title": "扩展页面",
+            "blocks": [
+                { "type": "list", "ordered": true, "items": ["第一", "第二"] },
+                { "type": "cards", "items": [
+                    { "title": "带链接", "text": "摘要", "meta": "2026-12-31", "href": "/c/post/demo?a=1#b" }
+                ] },
+                { "type": "quote", "text": "引用 <b>x</b>" },
+                { "type": "code", "language": "rust", "text": "fn main() { println!\"<x>\"); }" },
+                { "type": "definitions", "items": [{ "term": "发布日期", "detail": "2026-12-31" }] },
+                { "type": "links", "items": [{ "label": "返回列表", "href": "/c/post" }] }
+            ]
+        }))
+        .unwrap();
+        let html = render_public_page(&PublicRenderContext {
+            site_name: "站点",
+            theme_id: "demo",
+            theme_name: "主题",
+            settings: &Map::new(),
+            layout: None,
+            page: &page,
+            stylesheet: "/assets/public.css",
+        });
+        assert!(
+            html.contains("<ol class=\"hp-list\"><li>第一</li><li>第二</li></ol>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"hp-card-link\" href=\"/c/post/demo?a=1#b\">带链接</a>"),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<blockquote class=\"hp-quote\"><p>引用 &lt;b&gt;x&lt;/b&gt;</p></blockquote>"
+            ),
+            "{html}"
+        );
+        assert!(html.contains("<pre class=\"hp-code\"><code data-lang=\"rust\">fn main() { println!&quot;&lt;x&gt;&quot;); }</code></pre>"), "{html}");
+        assert!(
+            html.contains("<dt>发布日期</dt><dd>2026-12-31</dd>"),
+            "{html}"
+        );
+        assert!(
+            html.contains("<a class=\"hp-link\" href=\"/c/post\">返回列表</a>"),
+            "{html}"
+        );
+        assert!(!html.contains("<b>x</b>"), "{html}");
+
+        for bad_href in [
+            "javascript:alert(1)",
+            "//evil.example/x",
+            "https://evil.example/x",
+            "/ok\\bad",
+            "/has space",
+            "",
+        ] {
+            let bad = json!({
+                "title": "x",
+                "blocks": [{ "type": "links", "items": [{ "label": "x", "href": bad_href }] }]
+            });
+            assert!(
+                PublicPageDocument::parse(&bad).is_err(),
+                "应拒绝非法链接：{bad_href}"
+            );
+        }
+        for bad in [
+            json!({ "title": "x", "blocks": [{ "type": "list", "items": ["a"], "ordered": "yes" }] }),
+            json!({ "title": "x", "blocks": [{ "type": "quote", "text": "" }] }),
+            json!({ "title": "x", "blocks": [{ "type": "code", "text": "x", "language": "bad lang" }] }),
+            json!({ "title": "x", "blocks": [{ "type": "definitions", "items": [] }] }),
+            json!({ "title": "x", "blocks": [{ "type": "links", "items": [] }] }),
+            json!({ "title": "x", "blocks": [{ "type": "links", "items": [{ "label": "x" }] }] }),
+        ] {
+            assert!(PublicPageDocument::parse(&bad).is_err(), "应拒绝：{bad}");
+        }
     }
 
     #[test]

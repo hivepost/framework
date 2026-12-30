@@ -196,6 +196,40 @@ const BACKUP_TABLES_V8: &[&str] = &[
     "schema_migrations",
 ];
 
+/// schema v12 平台表清单（29 表 = v8 25 表 + 类型化内容 4 表：content_types /
+/// content_entries / content_terms / content_entry_terms；v9–v11 均未增表）。
+const BACKUP_TABLES_V12: &[&str] = &[
+    "roles",
+    "accounts",
+    "account_roots",
+    "account_devices",
+    "account_totp",
+    "workspaces",
+    "workspace_memberships",
+    "workspace_invitations",
+    "workspace_directories",
+    "workspace_key_epochs",
+    "workspace_key_envelopes",
+    "workspace_recovery_packages",
+    "workspace_objects",
+    "workspace_object_refs",
+    "workspace_quotas",
+    "workspace_plugins",
+    "workspace_recovery_claims",
+    "server_apps",
+    "server_app_migrations",
+    "workspace_apps",
+    "instance_settings",
+    "content_types",
+    "content_entries",
+    "content_terms",
+    "content_entry_terms",
+    "instance_role_grants",
+    "sessions",
+    "audit_events",
+    "schema_migrations",
+];
+
 fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
     if schema_version <= 2 {
         BACKUP_TABLES_V2
@@ -205,8 +239,10 @@ fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
         BACKUP_TABLES
     } else if schema_version == 7 {
         BACKUP_TABLES_V7
-    } else {
+    } else if schema_version <= 11 {
         BACKUP_TABLES_V8
+    } else {
+        BACKUP_TABLES_V12
     }
 }
 
@@ -219,6 +255,10 @@ const INSERT_ORDER: &[&str] = &[
     "account_totp",
     "server_apps",
     "server_app_migrations",
+    "content_types",
+    "content_terms",
+    "content_entries",
+    "content_entry_terms",
     "workspaces",
     "instance_settings",
     "workspace_apps",
@@ -2603,6 +2643,11 @@ async fn import_platform_payload_in_tx(
     tx.batch_execute("TRUNCATE TABLE hivepost_platform.roles CASCADE")
         .await
         .map_err(|error| pg_error(config, "清理迁移种子角色失败", error))?;
+    if schema_version >= 12 {
+        tx.batch_execute("TRUNCATE TABLE hivepost_platform.content_types CASCADE")
+            .await
+            .map_err(|error| pg_error(config, "清理迁移种子内容类型失败", error))?;
+    }
     let allowed_tables = backup_tables_for_schema(schema_version);
     for table in INSERT_ORDER {
         if !allowed_tables.contains(table) {
@@ -5085,7 +5130,7 @@ mod tests {
             format: PLATFORM_PAYLOAD_FORMAT.to_string(),
             format_version: PLATFORM_FORMAT_VERSION,
             schema_version: PLATFORM_SCHEMA_VERSION,
-            tables: BACKUP_TABLES_V8
+            tables: BACKUP_TABLES_V12
                 .iter()
                 .map(|table| {
                     let rows = if *table == "schema_migrations" {
@@ -5126,7 +5171,7 @@ mod tests {
             format: PLATFORM_PAYLOAD_FORMAT.to_string(),
             format_version: PLATFORM_FORMAT_VERSION,
             schema_version: PLATFORM_SCHEMA_VERSION,
-            tables: BACKUP_TABLES_V8
+            tables: BACKUP_TABLES_V12
                 .iter()
                 .map(|table| ((*table).to_string(), Vec::new()))
                 .collect(),
@@ -5275,7 +5320,7 @@ mod tests {
             schema_version: PLATFORM_SCHEMA_VERSION,
             apps: Vec::new(),
         };
-        let platform = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V8);
+        let platform = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V12);
         validate_app_data_payload(&payload, &platform).unwrap();
         let encrypted = encrypt_app_data_payload(&payload, "synthetic-backup-pass").unwrap();
         let text = String::from_utf8_lossy(&encrypted);
@@ -5536,6 +5581,8 @@ mod tests {
         assert_eq!(backup_tables_for_schema(8), BACKUP_TABLES_V8);
         assert_eq!(backup_tables_for_schema(9), BACKUP_TABLES_V8);
         assert_eq!(backup_tables_for_schema(10), BACKUP_TABLES_V8);
+        assert_eq!(backup_tables_for_schema(11), BACKUP_TABLES_V8);
+        assert_eq!(backup_tables_for_schema(12), BACKUP_TABLES_V12);
         // v3 旧备份：19 表集合可读取/校验（不含 workspace_recovery_claims）。
         assert!(!BACKUP_TABLES_V3.contains(&"workspace_recovery_claims"));
         assert!(BACKUP_TABLES.contains(&"workspace_recovery_claims"));
@@ -5558,6 +5605,17 @@ mod tests {
         ] {
             assert!(!BACKUP_TABLES_V8.contains(&excluded));
         }
+        // v12 备份：29 表 = v8 + 类型化内容 4 表。
+        assert_eq!(BACKUP_TABLES_V12.len(), 29);
+        for table in [
+            "content_types",
+            "content_entries",
+            "content_terms",
+            "content_entry_terms",
+        ] {
+            assert!(BACKUP_TABLES_V12.contains(&table));
+            assert!(!BACKUP_TABLES_V8.contains(&table));
+        }
         let v3_payload = payload_with_schema(3, BACKUP_TABLES_V3);
         validate_platform_payload(&v3_payload).unwrap();
         // v4–v6 备份：20 表集合（含 workspace_recovery_claims；v5 仅 RLS 策略、v6 仅实例级临时运维表，均无新备份表）。
@@ -5575,9 +5633,14 @@ mod tests {
         validate_platform_payload(&v8_payload).unwrap();
         let v9_payload = payload_with_schema(9, BACKUP_TABLES_V8);
         validate_platform_payload(&v9_payload).unwrap();
-        // v10 备份：仍为 25 表集合（v10 仅给 accounts 追加 email 列，不增表）。
-        let v10_payload = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V8);
+        // v10/v11 备份：仍为 25 表集合（v10 仅给 accounts 追加 email 列，v11 仅新增临时令牌表，不增备份表）。
+        let v10_payload = payload_with_schema(10, BACKUP_TABLES_V8);
         validate_platform_payload(&v10_payload).unwrap();
+        let v11_payload = payload_with_schema(11, BACKUP_TABLES_V8);
+        validate_platform_payload(&v11_payload).unwrap();
+        // v12 备份：29 表集合（新增类型化内容 4 表）。
+        let v12_payload = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V12);
+        validate_platform_payload(&v12_payload).unwrap();
         // 表集合与 schema 版本错配必须 corrupt，不得静默忽略新表/缺表。
         let v4_missing_claims = payload_with_schema(4, BACKUP_TABLES_V3);
         assert_eq!(
@@ -5622,7 +5685,7 @@ mod tests {
             "server-backup.corrupt"
         );
         // 更高 schema 备份：platform.schema-ahead 拒绝。
-        let future = payload_with_schema(PLATFORM_SCHEMA_VERSION + 1, BACKUP_TABLES_V8);
+        let future = payload_with_schema(PLATFORM_SCHEMA_VERSION + 1, BACKUP_TABLES_V12);
         assert_eq!(
             validate_platform_payload(&future).unwrap_err().code,
             "platform.schema-ahead"

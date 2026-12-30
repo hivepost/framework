@@ -201,3 +201,8 @@ required-features = ["platform"]
 name = "upgrade_auto"
 path = "tests/upgrade_auto.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "content"
+path = "tests/content.rs"
+required-features = ["platform"]

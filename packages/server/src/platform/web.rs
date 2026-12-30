@@ -264,6 +264,7 @@ pub fn router(state: PlatformWebState) -> Router {
         )
         .merge(super::workspace::routes())
         .merge(super::console::routes())
+        .merge(super::content::console_routes())
         .merge(super::workspace_e2ee_http::routes())
         .merge(super::admin_plugins::routes())
         .merge(super::instance::routes())
