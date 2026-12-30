@@ -26,6 +26,7 @@ const ADMIN_EMAIL: &str = "agent_owner@example.com";
 const MEMBER_USERNAME: &str = "agent_member";
 const MEMBER_PASSWORD: &str = "Cedar-Vault-Pass-Agent-2026";
 const API_KEY: &str = "sk-agent-secret-key-7c91";
+const PLUGIN_ID: &str = "agent-demo";
 
 /* -------------------- 假 OpenAI 兼容模型服务 -------------------- */
 
@@ -313,6 +314,105 @@ fn messages_of(conversation: &Value) -> &Vec<Value> {
         .expect("对话应包含消息数组")
 }
 
+fn write_agent_demo_plugin(site: &Path) {
+    let root: PathBuf = site.join("plugins").join(PLUGIN_ID);
+    fs::create_dir_all(root.join("app")).unwrap();
+    let manifest = json!({
+        "schema": 1,
+        "id": PLUGIN_ID,
+        "name": "Agent 演示插件",
+        "version": "0.1.0",
+        "runs": "local",
+        "hostVersion": ">=0.3.0",
+        "needs": { "js-runtime": "required", "crypto-sha256": "required" },
+        "data": { "where": "local-vault", "operator": null },
+        "permissions": [
+            { "id": "read-local", "why": "回显文本与读取 Agent 运行事件信封生成回执。" }
+        ],
+        "requires": [],
+        "keeps": [],
+        "main": "app/index.js",
+        "actions": [
+            {
+                "id": "echo",
+                "title": "回显文本",
+                "purpose": "把输入文本原样回显并给出大写形式",
+                "permission": "read-local",
+                "input": {
+                    "type": "object",
+                    "required": ["text"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "text": { "type": "string", "minLength": 1, "maxLength": 40 }
+                    }
+                },
+                "output": { "type": "object" },
+                "sideEffect": "read",
+                "confirm": false,
+                "binding": { "entry": "app" }
+            },
+            {
+                "id": "on-event",
+                "title": "运行完成回执",
+                "purpose": "读取 Agent 运行完成事件信封并返回摘要",
+                "permission": "read-local",
+                "input": {
+                    "type": "object",
+                    "required": ["kind", "atMs", "payload"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+                        "atMs": { "type": "integer", "minimum": 0 },
+                        "payload": { "type": "object" }
+                    }
+                },
+                "output": { "type": "object" },
+                "sideEffect": "read",
+                "confirm": false,
+                "binding": { "entry": "app" }
+            }
+        ],
+        "events": [
+            {
+                "id": "run-completed",
+                "event": "agent.run.completed",
+                "action": "on-event",
+                "title": "运行完成回执",
+                "purpose": "Agent 运行完成事件生成回执摘要"
+            }
+        ]
+    });
+    fs::write(
+        root.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/index.js"),
+        r#"function run(input) {
+  var req = {};
+  try { req = JSON.parse(String(input || '{}')); } catch (e) { req = {}; }
+  var action = req && req.action;
+  var data = (req && req.input) || {};
+  if (action === 'echo') {
+    var text = String(data.text || '');
+    return { echo: text, upper: text.toUpperCase(), action: 'echo' };
+  }
+  if (action === 'on-event') {
+    var payload = data.payload && typeof data.payload === 'object' ? data.payload : {};
+    return {
+      handled: String(data.kind || ''),
+      runId: String(payload.runId || ''),
+      digest: host.sha256(String(data.kind || '') + '|' + String(payload.runId || ''))
+    };
+  }
+  return { raw: String(input || '') };
+}
+"#,
+    )
+    .unwrap();
+}
+
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn agent_gateway_and_tool_loop_end_to_end() {
     let db = match TestDatabase::create().await {
@@ -326,6 +426,7 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
     let tmp = tempdir().unwrap();
     let site: PathBuf = tmp.path().join("site");
     fs::create_dir_all(&site).unwrap();
+    write_agent_demo_plugin(&site);
     let (_guard, port) = spawn_site(&site);
     let model = spawn_fake_model();
 
@@ -350,6 +451,32 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         ("X-Hivepost-CSRF", admin_csrf.as_str()),
     ];
 
+    // 安装并启用演示插件，授予 read-local：提供插件动作 echo 与 agent.run.completed 只读订阅。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/plugins/install",
+        Some(&json!({ "sourceId": PLUGIN_ID }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "安装插件失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{PLUGIN_ID}/enable"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "启用插件失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{PLUGIN_ID}/permissions/read-local/grant"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "授予权限失败：{body}");
+
     // 1) 初始状态：网关未配置、宿主内置工具进入工具目录、暂无对话。
     let (status, _, body) = http(
         port,
@@ -362,6 +489,17 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
     let initial = json_body(&body);
     assert_eq!(initial["gateway"]["configured"], false);
     assert_eq!(initial["gateway"]["config"]["apiKeySet"], false);
+    assert_eq!(initial["toolPolicy"]["mode"], "manual");
+    assert_eq!(initial["toolPolicy"]["modes"].as_array().unwrap().len(), 2);
+    let auto_tools: Vec<&str> = initial["toolPolicy"]["autoApprovedTools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|item| item.as_str())
+        .collect();
+    assert!(auto_tools.contains(&"host__system-health"));
+    assert!(auto_tools.contains(&"host__backup-status"));
+    assert!(!auto_tools.contains(&"agent-demo__echo"));
     assert_eq!(initial["conversations"], json!([]));
     let tool_names: Vec<String> = initial["tools"]
         .as_array()
@@ -374,6 +512,7 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         "host__audit-query",
         "host__backup-status",
         "host__users-list",
+        "agent-demo__echo",
     ] {
         assert!(
             tool_names.iter().any(|name| name == expected),
@@ -767,6 +906,229 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         "失败响应不得回显模型服务正文：{body}"
     );
 
+    // 8b) 工具审批策略：非法模式 400；切到 auto-read-host 只自动批准宿主内置只读工具。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/policy",
+        Some(&json!({ "mode": "auto-all" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "agent.policy");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/policy",
+        Some(&json!({ "mode": "auto-read-host" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let policy = json_body(&body);
+    assert_eq!(policy["mode"], "auto-read-host");
+    assert_eq!(policy["modes"].as_array().unwrap().len(), 2);
+    assert!(policy["autoApprovedTools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|item| item == "host__backup-status"));
+
+    // 8c) 自动批准宿主只读工具：模型请求 host__backup-status → 宿主登记后立即批准执行 → 结果回填，运行直接完成。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/conversations",
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let conv4 = json_body(&body)["conversation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let requests_before_auto = model.requests().len();
+    model.push_reply(
+        200,
+        assistant_tool_calls(&[("call_4", "host__backup-status", json!({ "limit": 3 }))]),
+    );
+    model.push_reply(200, assistant_text("备份状态正常。"));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv4}/messages"),
+        Some(&json!({ "text": "查备份状态" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    let run = last_run(conversation);
+    assert_eq!(run["status"], "completed");
+    assert_eq!(run["turns"], 2);
+    assert!(run["pending"].as_array().unwrap().is_empty());
+    let messages = messages_of(conversation);
+    let roles: Vec<&str> = messages
+        .iter()
+        .map(|message| message["role"].as_str().unwrap_or(""))
+        .collect();
+    assert_eq!(roles, vec!["user", "assistant", "tool", "assistant"]);
+    assert_eq!(messages[2]["toolCallId"], "call_4");
+    assert!(messages[2]["content"]
+        .as_str()
+        .unwrap()
+        .contains("\"backups\""));
+    assert_eq!(messages[3]["content"], "备份状态正常。");
+    let requests = model.requests();
+    assert_eq!(requests.len(), requests_before_auto + 2);
+    let auto_tool_msg = requests.last().unwrap().body["messages"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|message| message["role"] == "tool" && message["tool_call_id"] == "call_4")
+        .expect("自动批准后应回填工具结果");
+    let auto_payload: Value =
+        serde_json::from_str(auto_tool_msg["content"].as_str().unwrap()).unwrap();
+    assert!(auto_payload["backups"].is_array());
+
+    // 统一能力面仍保留调用记录：调用方模型/Agent，决定者为策略 agent-policy，状态 executed。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/capabilities",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let auto_inv = json_body(&body)["invocations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| {
+            item["caller"]["client"] == "agent"
+                && item["actionId"] == "backup-status"
+                && item["status"] == "executed"
+        })
+        .cloned()
+        .unwrap_or_else(|| panic!("能力面缺少自动批准的 backup-status 调用记录：{body}"));
+    assert_eq!(auto_inv["caller"]["source"], "model");
+    assert_eq!(auto_inv["decidedBy"], "agent-policy");
+
+    // 8d) 插件动作在 auto-read-host 下仍须人工批准；批准执行后结果回填并完成。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/conversations",
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let conv5 = json_body(&body)["conversation"]["id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    model.push_reply(
+        200,
+        assistant_tool_calls(&[("call_5", "agent-demo__echo", json!({ "text": "hi" }))]),
+    );
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv5}/messages"),
+        Some(&json!({ "text": "回显 hi" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let run = last_run(&detail["conversation"]).clone();
+    assert_eq!(run["status"], "waiting_approval");
+    assert_eq!(run["pending"].as_array().unwrap().len(), 1);
+    assert_eq!(run["pending"][0]["toolName"], "agent-demo__echo");
+    let plugin_inv = run["pending"][0]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let plugin_run = run["runId"].as_str().unwrap().to_string();
+    assert!(
+        !plugin_inv.starts_with("tool-"),
+        "插件动作不应使用宿主内置工具编号：{plugin_inv}"
+    );
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/capabilities/invocations/{plugin_inv}/approve"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/capabilities/invocations/{plugin_inv}/execute"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    model.push_reply(200, assistant_text("回显完成。"));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/agent/conversations/{conv5}/runs/{plugin_run}/continue"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let detail = json_body(&body);
+    let conversation = &detail["conversation"];
+    assert_eq!(last_run(conversation)["status"], "completed");
+    let plugin_tool_msg = messages_of(conversation)
+        .iter()
+        .find(|message| message["toolCallId"] == "call_5")
+        .expect("应回填插件动作结果");
+    let plugin_content = plugin_tool_msg["content"].as_str().unwrap();
+    assert!(plugin_content.contains("\"echo\""), "{plugin_content}");
+    assert!(plugin_content.contains("hi"), "{plugin_content}");
+
+    // 8e) Agent 事件发布与插件订阅投递：agent.run.completed / waiting_approval 写事件日志，
+    // 已授权订阅动作收到只读投递；事件载荷不含模型回复正文。
+    let events_log = fs::read_to_string(site.join("data/ops/events.jsonl")).unwrap_or_default();
+    assert!(
+        events_log.contains("\"agent.run.completed\""),
+        "{events_log}"
+    );
+    assert!(
+        events_log.contains("\"agent.run.waiting_approval\""),
+        "{events_log}"
+    );
+    assert!(
+        !events_log.contains("备份状态正常"),
+        "事件载荷不得包含模型回复正文：{events_log}"
+    );
+    let deliveries_path = site.join("data/ops/event-deliveries.json");
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(&deliveries_path).expect("应写入事件投递记录"))
+            .unwrap();
+    let deliveries = stored["deliveries"].as_array().unwrap();
+    let completed_delivery = deliveries
+        .iter()
+        .find(|item| {
+            item["eventKind"] == "agent.run.completed" && item["subscriptionId"] == "run-completed"
+        })
+        .unwrap_or_else(|| panic!("缺少 Agent 完成事件投递：{stored}"));
+    assert_eq!(completed_delivery["pluginId"], PLUGIN_ID);
+    assert_eq!(completed_delivery["actionId"], "on-event");
+    assert_eq!(completed_delivery["status"], "ok");
+
+    // 切回 manual，策略可随时恢复为全人工批准。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/policy",
+        Some(&json!({ "mode": "manual" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["mode"], "manual");
+
     // 9) 平台审计：记录 Agent 元信息动作，不包含消息正文、模型输出与 API Key。
     let (status, _, body) = http(
         port,
@@ -792,6 +1154,8 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         "agent.run.completed",
         "agent.run.continue",
         "agent.run.failed",
+        "agent.policy.update",
+        "agent.tool.auto_approved",
     ] {
         assert!(
             actions.iter().any(|action| action == expected),
@@ -801,6 +1165,10 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
     assert!(!body.contains(API_KEY), "审计不得包含 API Key");
     assert!(!body.contains("请检查站点健康"), "审计不得包含用户消息正文");
     assert!(!body.contains("站点健康正常"), "审计不得包含模型回复正文");
+    assert!(
+        !body.contains("备份状态正常"),
+        "审计不得包含自动批准运行的回复正文"
+    );
 
     // 10) 删除对话（已结束可删），删除后读取 404。
     let (status, _, body) = http(

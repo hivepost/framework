@@ -98,6 +98,7 @@
     agentDraft: '',
     agentBusy: false,
     agentTestResult: null,
+    agentPolicyChoice: 'manual',
     agentDetails: {},
     palette: { open: false, query: '', index: 0 }
   };
@@ -279,6 +280,7 @@
   async function loadAgent() {
     var data = await api('GET', '/api/console/agent');
     state.agent = data;
+    state.agentPolicyChoice = (data.toolPolicy && data.toolPolicy.mode) || 'manual';
     if (!state.agentGatewayForm) state.agentGatewayForm = agentGatewayFormFrom(data.gateway);
     var list = (data && data.conversations) || [];
     if (!state.agentConvId && list.length) state.agentConvId = list[0].id;
@@ -1789,6 +1791,76 @@
     }
   }
 
+  async function saveAgentPolicy(mode) {
+    if (state.agentBusy) return;
+    try {
+      await api('POST', '/api/console/agent/policy', { mode: mode });
+      await loadAgent();
+      toast('工具策略已保存', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '保存策略失败', 'error');
+    }
+  }
+
+  function renderAgentPolicyCard() {
+    var data = state.agent;
+    var policy = (data && data.toolPolicy) || { mode: 'manual', modes: [], autoApprovedTools: [] };
+    var modes = policy.modes || [];
+    var current = null;
+    for (var i = 0; i < modes.length; i++) {
+      if (modes[i].id === policy.mode) current = modes[i];
+    }
+    var select = h('select', { class: 'select', id: 'agent-policy-mode', 'aria-label': '工具审批策略' });
+    modes.forEach(function (mode) {
+      var option = h('option', { value: mode.id, text: mode.title || mode.id });
+      if (mode.id === state.agentPolicyChoice) option.selected = true;
+      select.appendChild(option);
+    });
+    select.addEventListener('change', function () {
+      state.agentPolicyChoice = select.value;
+      render();
+    });
+    var choice = null;
+    for (var j = 0; j < modes.length; j++) {
+      if (modes[j].id === state.agentPolicyChoice) choice = modes[j];
+    }
+    if (!choice) choice = current || { id: 'manual', title: '全部人工批准', purpose: '' };
+    var autoTools = policy.autoApprovedTools || [];
+    return h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '工具审批策略' }),
+          h('p', { class: 'card-desc', text: '默认全部人工批准；开启自动批准后仅宿主内置只读工具会登记后自动批准并立即执行，插件动作与非只读工具永不自动批准。' })
+        ),
+        h('span', { class: 'badge ' + (policy.mode === 'auto-read-host' ? 'warn' : 'muted'), text: (current && current.title) || policy.mode })
+      ),
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'agent-policy-mode', text: '策略' }),
+          select,
+          h('span', { class: 'help', text: choice.purpose || '' })
+        ),
+        h('div', { class: 'field' },
+          h('label', { text: '自动批准的宿主只读工具' }),
+          h('div', { class: 'agent-tool-calls' }, autoTools.map(function (name) {
+            return h('span', { class: 'agent-tool-tag', text: name });
+          })),
+          h('span', { class: 'help', text: '只在策略为「自动批准宿主内置只读工具」时生效；每次自动批准仍写入调用记录与审计 agent.tool.auto_approved。' })
+        )
+      ),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '当前策略：' + ((current && current.title) || policy.mode) }),
+        h('span', { class: 'spacer' }),
+        h('button', {
+          class: 'btn primary btn-sm', type: 'button', text: '保存策略',
+          disabled: state.agentBusy || state.agentPolicyChoice === policy.mode,
+          onclick: function () { saveAgentPolicy(state.agentPolicyChoice); }
+        })
+      )
+    );
+  }
+
   function renderAgentGatewayCard() {
     var data = state.agent;
     var gateway = (data && data.gateway) || {};
@@ -1948,6 +2020,7 @@
       return wrap;
     }
     wrap.appendChild(renderAgentGatewayCard());
+    wrap.appendChild(renderAgentPolicyCard());
 
     var conversations = data.conversations || [];
     var tools = data.tools || [];

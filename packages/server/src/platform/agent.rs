@@ -43,6 +43,9 @@ const MAX_TOOL_RESULT_BYTES: usize = 12 * 1024;
 const MAX_PREVIEW_CHARS: usize = 300;
 const MAX_TOOL_CALL_ID_CHARS: usize = 64;
 const DEFAULT_TITLE: &str = "新对话";
+const TOOL_POLICY_MANUAL: &str = "manual";
+const TOOL_POLICY_AUTO_READ_HOST: &str = "auto-read-host";
+const AUTO_APPROVER: &str = "agent-policy";
 
 pub fn routes() -> Router<PlatformWebState> {
     Router::new()
@@ -52,6 +55,7 @@ pub fn routes() -> Router<PlatformWebState> {
             get(gateway_get).post(gateway_set),
         )
         .route("/api/console/agent/gateway/test", post(gateway_test))
+        .route("/api/console/agent/policy", post(policy_update))
         .route(
             "/api/console/agent/conversations",
             post(conversation_create),
@@ -147,6 +151,18 @@ struct AgentConversation {
     runs: Vec<AgentRun>,
 }
 
+fn default_tool_policy() -> String {
+    TOOL_POLICY_MANUAL.to_string()
+}
+
+fn normalized_policy(raw: &str) -> &'static str {
+    if raw == TOOL_POLICY_AUTO_READ_HOST {
+        TOOL_POLICY_AUTO_READ_HOST
+    } else {
+        TOOL_POLICY_MANUAL
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 struct AgentState {
@@ -154,6 +170,9 @@ struct AgentState {
     schema: u32,
     #[serde(default)]
     next_seq: u64,
+    /// 工具审批策略：`manual`（默认，全部人工批准）| `auto-read-host`（仅宿主内置只读工具自动批准）。
+    #[serde(default = "default_tool_policy")]
+    tool_policy: String,
     #[serde(default)]
     conversations: Vec<AgentConversation>,
 }
@@ -174,7 +193,7 @@ fn truncate_chars(raw: &str, max: usize) -> String {
 impl AgentStore {
     pub fn load(data_dir: &Path) -> Self {
         let path = data_dir.join(STATE_REL);
-        let state = match fs::metadata(&path) {
+        let mut state = match fs::metadata(&path) {
             Ok(meta) if meta.is_file() && meta.len() <= MAX_STATE_BYTES => fs::read(&path)
                 .ok()
                 .and_then(|bytes| serde_json::from_slice::<AgentState>(&bytes).ok())
@@ -182,7 +201,12 @@ impl AgentStore {
                 .unwrap_or_default(),
             _ => AgentState::default(),
         };
+        state.tool_policy = normalized_policy(&state.tool_policy).to_string();
         Self { path, state }
+    }
+
+    fn tool_policy_mode(&self) -> String {
+        normalized_policy(&self.state.tool_policy).to_string()
     }
 
     fn save(&self) {
@@ -690,7 +714,90 @@ fn conversation_summaries(store: &AgentStore) -> Vec<Value> {
         .collect()
 }
 
+/* -------------------- 工具审批策略与事件发布 -------------------- */
+
+fn host_auto_approve_tools() -> Vec<String> {
+    host_tools::action_views()
+        .iter()
+        .filter_map(|view| {
+            view["actionId"]
+                .as_str()
+                .map(|action_id| format!("host__{action_id}"))
+        })
+        .collect()
+}
+
+fn policy_view(mode: &str) -> Value {
+    let mode = normalized_policy(mode);
+    json!({
+        "mode": mode,
+        "modes": [
+            {
+                "id": TOOL_POLICY_MANUAL,
+                "title": "全部人工批准",
+                "purpose": "每次工具调用都登记为待确认，由控制台人工批准后执行（默认）。",
+            },
+            {
+                "id": TOOL_POLICY_AUTO_READ_HOST,
+                "title": "自动批准宿主内置只读工具",
+                "purpose": "宿主内置只读工具自动批准并立即执行，结果回填模型；插件动作与非只读工具仍须人工批准。",
+            },
+        ],
+        "autoApprovedTools": host_auto_approve_tools(),
+    })
+}
+
+fn publish_agent_event(state: &PlatformWebState, kind: &str, payload: Value) {
+    super::events::publish_event(&state.data_dir, kind, payload, now_ms());
+}
+
+async fn fail_run_with_audit(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conv_id: &str,
+    run_id: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), Response> {
+    mark_run_failed(state, conv_id, run_id, code, message)?;
+    publish_agent_event(
+        state,
+        "agent.run.failed",
+        json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
+    );
+    audit_agent(
+        state,
+        session,
+        request_ctx,
+        "agent.run.failed",
+        "failure",
+        Some("agent_run"),
+        Some(run_id),
+        json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
+    )
+    .await;
+    Ok(())
+}
+
 /* -------------------- 模型 → 工具 → 回填主循环 -------------------- */
+
+struct AutoApproval {
+    call: AgentToolCall,
+    invocation_id: String,
+}
+
+enum AutoOutcome {
+    Executed {
+        output: Option<Value>,
+        output_sha256: Option<String>,
+        output_bytes: Option<u64>,
+    },
+    Failed {
+        code: String,
+        message: String,
+    },
+}
 
 async fn drive_run(
     state: &PlatformWebState,
@@ -702,24 +809,16 @@ async fn drive_run(
     let specs = match tool_catalog(state) {
         Ok(specs) => specs,
         Err(message) => {
-            mark_run_failed(
+            fail_run_with_audit(
                 state,
+                session,
+                request_ctx,
                 conv_id,
                 run_id,
                 "agent.catalog-unavailable",
                 &message,
-            )?;
-            audit_agent(
-                state,
-                session,
-                request_ctx,
-                "agent.run.failed",
-                "failure",
-                Some("agent_run"),
-                Some(run_id),
-                json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.catalog-unavailable" }),
             )
-            .await;
+            .await?;
             return Ok(());
         }
     };
@@ -758,41 +857,31 @@ async fn drive_run(
             Snapshot::Done => return Ok(()),
             Snapshot::MaxTurns => {
                 let message = format!("单次运行最多调用模型 {MAX_TURNS_PER_RUN} 次");
-                mark_run_failed(state, conv_id, run_id, "agent.max-turns", &message)?;
-                audit_agent(
+                fail_run_with_audit(
                     state,
                     session,
                     request_ctx,
-                    "agent.run.failed",
-                    "failure",
-                    Some("agent_run"),
-                    Some(run_id),
-                    json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.max-turns" }),
+                    conv_id,
+                    run_id,
+                    "agent.max-turns",
+                    &message,
                 )
-                .await;
+                .await?;
                 return Ok(());
             }
             Snapshot::Ready(messages) => messages,
         };
         let Some(config) = console::saved_model_gateway_config(&state.data_dir) else {
-            mark_run_failed(
+            fail_run_with_audit(
                 state,
+                session,
+                request_ctx,
                 conv_id,
                 run_id,
                 "agent.gateway-unconfigured",
                 "请先配置模型网关（Base URL 与模型名称）",
-            )?;
-            audit_agent(
-                state,
-                session,
-                request_ctx,
-                "agent.run.failed",
-                "failure",
-                Some("agent_run"),
-                Some(run_id),
-                json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.gateway-unconfigured" }),
             )
-            .await;
+            .await?;
             return Ok(());
         };
         let request = ChatRequest {
@@ -805,39 +894,29 @@ async fn drive_run(
         let response = match outcome {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
-                mark_run_failed(state, conv_id, run_id, error.code, &error.message)?;
-                audit_agent(
+                fail_run_with_audit(
                     state,
                     session,
                     request_ctx,
-                    "agent.run.failed",
-                    "failure",
-                    Some("agent_run"),
-                    Some(run_id),
-                    json!({ "conversationId": conv_id, "runId": run_id, "error": error.code }),
+                    conv_id,
+                    run_id,
+                    error.code,
+                    &error.message,
                 )
-                .await;
+                .await?;
                 return Ok(());
             }
             Err(_) => {
-                mark_run_failed(
+                fail_run_with_audit(
                     state,
+                    session,
+                    request_ctx,
                     conv_id,
                     run_id,
                     "agent.internal",
                     "模型调用任务异常终止",
-                )?;
-                audit_agent(
-                    state,
-                    session,
-                    request_ctx,
-                    "agent.run.failed",
-                    "failure",
-                    Some("agent_run"),
-                    Some(run_id),
-                    json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.internal" }),
                 )
-                .await;
+                .await?;
                 return Ok(());
             }
         };
@@ -848,7 +927,9 @@ async fn drive_run(
             source: ActionSource::Model,
         };
         let mut tool_request_audits: Vec<Value> = Vec::new();
+        let mut auto_tasks: Vec<AutoApproval> = Vec::new();
         let mut completed_usage: Option<(u32, u64, u64, u64)> = None;
+        let mut waiting_info: Option<(usize, Vec<String>)> = None;
         let mut failure: Option<(String, String)> = None;
         let mut status_after = String::new();
         {
@@ -885,6 +966,7 @@ async fn drive_run(
                     run.usage.total_tokens.saturating_add(response.total_tokens);
             }
             let turn = store.state.conversations[conv_idx].runs[run_idx].turns;
+            let policy_mode = store.tool_policy_mode();
             let content = response.content.trim().to_string();
             if response.tool_calls.is_empty() {
                 if content.is_empty() {
@@ -959,17 +1041,11 @@ async fn drive_run(
                         "对话消息已达上限，请新建对话".to_string(),
                     ));
                 } else {
-                    let outcomes: Vec<(AgentToolCall, ToolRegistration)> = normalized
-                        .into_iter()
-                        .map(|call| {
-                            let spec = specs.iter().find(|item| item.name == call.name);
-                            let registration =
-                                register_tool_call(state, spec, &call, &caller, run_id);
-                            (call, registration)
-                        })
-                        .collect();
-                    for (call, registration) in outcomes {
-                        match registration {
+                    for call in normalized {
+                        let spec = specs.iter().find(|item| item.name == call.name);
+                        let auto_eligible = policy_mode == TOOL_POLICY_AUTO_READ_HOST
+                            && spec.map(|item| item.host).unwrap_or(false);
+                        match register_tool_call(state, spec, &call, &caller, run_id) {
                             ToolRegistration::Pending(pending) => {
                                 tool_request_audits.push(json!({
                                     "conversationId": conv_id,
@@ -977,9 +1053,31 @@ async fn drive_run(
                                     "invocationId": pending.invocation_id,
                                     "tool": pending.tool_name,
                                 }));
-                                store.state.conversations[conv_idx].runs[run_idx]
-                                    .pending
-                                    .push(pending);
+                                if auto_eligible {
+                                    let approved = host_tools::decide(
+                                        &state.host_tools,
+                                        &pending.invocation_id,
+                                        true,
+                                        AUTO_APPROVER,
+                                        Some("auto-approved: auto-read-host"),
+                                    );
+                                    match approved {
+                                        Ok(_) => auto_tasks.push(AutoApproval {
+                                            call,
+                                            invocation_id: pending.invocation_id,
+                                        }),
+                                        Err(_) => {
+                                            // 自动批准失败时回退为人工待确认，不绕过统一能力面。
+                                            store.state.conversations[conv_idx].runs[run_idx]
+                                                .pending
+                                                .push(pending);
+                                        }
+                                    }
+                                } else {
+                                    store.state.conversations[conv_idx].runs[run_idx]
+                                        .pending
+                                        .push(pending);
+                                }
                             }
                             ToolRegistration::ImmediateError { code, message } => {
                                 let pushed = store.push_message(
@@ -1003,13 +1101,15 @@ async fn drive_run(
                             }
                         }
                     }
-                    if failure.is_none() {
-                        let pending_count = store.state.conversations[conv_idx].runs[run_idx]
-                            .pending
-                            .len();
-                        if pending_count > 0 {
-                            let run = &mut store.state.conversations[conv_idx].runs[run_idx];
-                            run.status = "waiting_approval".to_string();
+                    if failure.is_none() && auto_tasks.is_empty() {
+                        let pending = &store.state.conversations[conv_idx].runs[run_idx].pending;
+                        if !pending.is_empty() {
+                            waiting_info = Some((
+                                pending.len(),
+                                pending.iter().map(|item| item.tool_name.clone()).collect(),
+                            ));
+                            store.state.conversations[conv_idx].runs[run_idx].status =
+                                "waiting_approval".to_string();
                             status_after = "waiting_approval".to_string();
                         } else if turn >= MAX_TURNS_PER_RUN {
                             failure = Some((
@@ -1019,6 +1119,9 @@ async fn drive_run(
                         } else {
                             status_after = "running".to_string();
                         }
+                    } else if failure.is_none() {
+                        // 自动批准的宿主只读工具待异步执行，运行保持 running。
+                        status_after = "running".to_string();
                     }
                 }
             }
@@ -1066,6 +1169,30 @@ async fn drive_run(
                 }),
             )
             .await;
+            publish_agent_event(
+                state,
+                "agent.run.completed",
+                json!({
+                    "conversationId": conv_id,
+                    "runId": run_id,
+                    "turns": turns,
+                    "promptTokens": prompt,
+                    "completionTokens": completion,
+                    "totalTokens": total,
+                }),
+            );
+        }
+        if let Some((pending_count, tools)) = &waiting_info {
+            publish_agent_event(
+                state,
+                "agent.run.waiting_approval",
+                json!({
+                    "conversationId": conv_id,
+                    "runId": run_id,
+                    "pendingCount": pending_count,
+                    "tools": tools,
+                }),
+            );
         }
         if let Some((code, _)) = &failure {
             audit_agent(
@@ -1079,8 +1206,195 @@ async fn drive_run(
                 json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
             )
             .await;
+            publish_agent_event(
+                state,
+                "agent.run.failed",
+                json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
+            );
         }
         if status_after != "running" {
+            return Ok(());
+        }
+        if auto_tasks.is_empty() {
+            continue;
+        }
+
+        // 自动批准（仅宿主内置只读工具）：宿主执行后把结果回填为工具消息，再决定继续或等待其它待确认调用。
+        let mut auto_results: Vec<(AutoApproval, AutoOutcome)> = Vec::new();
+        for task in auto_tasks {
+            let executed = host_tools::execute(state, &task.invocation_id, AUTO_APPROVER).await;
+            let outcome = match executed {
+                Ok(result) => AutoOutcome::Executed {
+                    output: result.output,
+                    output_sha256: result.output_sha256,
+                    output_bytes: result.output_bytes,
+                },
+                Err(error) => AutoOutcome::Failed {
+                    code: error.code.to_string(),
+                    message: error.message,
+                },
+            };
+            auto_results.push((task, outcome));
+        }
+        let mut auto_audits: Vec<(&'static str, Value)> = Vec::new();
+        let mut auto_failure: Option<(String, String)> = None;
+        let mut auto_waiting: Option<(usize, Vec<String>)> = None;
+        let mut auto_status = String::new();
+        {
+            let mut store = lock_store(state)?;
+            let Some(conv_idx) = store.conversation_index(conv_id) else {
+                return Err(json_error(
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "对话不存在",
+                ));
+            };
+            let Some(run_idx) = store.run_index(conv_id, run_id) else {
+                return Err(json_error(
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "运行记录不存在",
+                ));
+            };
+            if store.state.conversations[conv_idx].runs[run_idx].status != "running" {
+                return Ok(());
+            }
+            for (task, outcome) in auto_results {
+                let (content, audit_outcome, detail) = match outcome {
+                    AutoOutcome::Executed {
+                        output,
+                        output_sha256,
+                        output_bytes,
+                    } => {
+                        let content = match &output {
+                            Some(value) => tool_result_content(value),
+                            None => "null".to_string(),
+                        };
+                        (
+                            content,
+                            "success",
+                            json!({
+                                "conversationId": conv_id,
+                                "runId": run_id,
+                                "invocationId": task.invocation_id,
+                                "tool": task.call.name,
+                                "policy": TOOL_POLICY_AUTO_READ_HOST,
+                                "outputSha256": output_sha256,
+                                "outputBytes": output_bytes,
+                            }),
+                        )
+                    }
+                    AutoOutcome::Failed { code, message } => (
+                        error_content(&code, &message),
+                        "failure",
+                        json!({
+                            "conversationId": conv_id,
+                            "runId": run_id,
+                            "invocationId": task.invocation_id,
+                            "tool": task.call.name,
+                            "policy": TOOL_POLICY_AUTO_READ_HOST,
+                            "failure": code,
+                        }),
+                    ),
+                };
+                auto_audits.push((audit_outcome, detail));
+                let pushed = store.push_message(
+                    conv_idx,
+                    AgentMessage {
+                        role: "tool".to_string(),
+                        content,
+                        tool_calls: Vec::new(),
+                        tool_call_id: Some(task.call.id),
+                        tool_name: Some(task.call.name),
+                        at_ms: now_ms(),
+                    },
+                );
+                if !pushed {
+                    auto_failure = Some((
+                        "agent.conversation-full".to_string(),
+                        "对话消息已达上限，请新建对话".to_string(),
+                    ));
+                    break;
+                }
+            }
+            if auto_failure.is_none() {
+                let pending = &store.state.conversations[conv_idx].runs[run_idx].pending;
+                if !pending.is_empty() {
+                    auto_waiting = Some((
+                        pending.len(),
+                        pending.iter().map(|item| item.tool_name.clone()).collect(),
+                    ));
+                    store.state.conversations[conv_idx].runs[run_idx].status =
+                        "waiting_approval".to_string();
+                    auto_status = "waiting_approval".to_string();
+                } else {
+                    let turn = store.state.conversations[conv_idx].runs[run_idx].turns;
+                    if turn >= MAX_TURNS_PER_RUN {
+                        auto_failure = Some((
+                            "agent.max-turns".to_string(),
+                            format!("单次运行最多调用模型 {MAX_TURNS_PER_RUN} 次"),
+                        ));
+                    } else {
+                        auto_status = "running".to_string();
+                    }
+                }
+            }
+            if let Some((code, message)) = &auto_failure {
+                let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+                run.status = "failed".to_string();
+                run.finished_at_ms = Some(now_ms());
+                run.error = Some(code.clone());
+                run.error_message = Some(truncate_chars(message, MAX_PREVIEW_CHARS));
+                auto_status = "failed".to_string();
+            }
+            store.state.conversations[conv_idx].updated_at_ms = now_ms();
+            store.save();
+        }
+        for (outcome, detail) in auto_audits {
+            let invocation_id = detail["invocationId"].as_str().map(str::to_string);
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.tool.auto_approved",
+                outcome,
+                Some("capability"),
+                invocation_id.as_deref(),
+                detail,
+            )
+            .await;
+        }
+        if let Some((code, _)) = &auto_failure {
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.run.failed",
+                "failure",
+                Some("agent_run"),
+                Some(run_id),
+                json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
+            )
+            .await;
+            publish_agent_event(
+                state,
+                "agent.run.failed",
+                json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
+            );
+        }
+        if let Some((pending_count, tools)) = &auto_waiting {
+            publish_agent_event(
+                state,
+                "agent.run.waiting_approval",
+                json!({
+                    "conversationId": conv_id,
+                    "runId": run_id,
+                    "pendingCount": pending_count,
+                    "tools": tools,
+                }),
+            );
+        }
+        if auto_status != "running" {
             return Ok(());
         }
     }
@@ -1102,12 +1416,13 @@ async fn agent_view(
         }
     };
     let config = console::saved_model_gateway_config(&state.data_dir);
-    let conversations = match lock_store(&state) {
-        Ok(store) => conversation_summaries(&store),
+    let (conversations, policy_mode) = match lock_store(&state) {
+        Ok(store) => (conversation_summaries(&store), store.tool_policy_mode()),
         Err(response) => return response,
     };
     Json(json!({
         "gateway": model_gateway::settings_view(config.as_ref()),
+        "toolPolicy": policy_view(&policy_mode),
         "tools": tool_catalog_view(&specs),
         "conversations": conversations,
         "limits": {
@@ -1271,6 +1586,54 @@ async fn gateway_test(
             "模型测试任务异常终止",
         ),
     }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PolicyUpdateRequest {
+    mode: String,
+}
+
+async fn policy_update(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<PolicyUpdateRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可修改 Agent 工具审批策略")
+    {
+        return response;
+    }
+    let raw = request.mode.trim();
+    if raw != TOOL_POLICY_MANUAL && raw != TOOL_POLICY_AUTO_READ_HOST {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "agent.policy",
+            "工具审批策略只能是 manual 或 auto-read-host",
+        );
+    }
+    let mode = normalized_policy(raw);
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        store.state.schema = STATE_SCHEMA;
+        store.state.tool_policy = mode.to_string();
+        store.save();
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.policy.update",
+        "success",
+        Some("agent_policy"),
+        Some(mode),
+        json!({ "mode": mode }),
+    )
+    .await;
+    Json(policy_view(mode)).into_response()
 }
 
 /* -------------------- HTTP 处理：对话与运行 -------------------- */
@@ -1692,6 +2055,11 @@ async fn run_continue(
             json!({ "conversationId": conversation_id, "runId": run_id, "error": code }),
         )
         .await;
+        publish_agent_event(
+            &state,
+            "agent.run.failed",
+            json!({ "conversationId": conversation_id, "runId": run_id, "error": code }),
+        );
     } else {
         audit_agent(
             &state,

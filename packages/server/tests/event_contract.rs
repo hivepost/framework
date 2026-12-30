@@ -317,13 +317,23 @@ async fn plugin_event_subscriptions_dispatch_and_console_catalog_end_to_end() {
     assert_eq!(status, 200, "{body}");
     let initial = json_body(&body);
     let host_events = initial["hostEvents"].as_array().unwrap();
-    assert_eq!(host_events.len(), 8, "{body}");
+    assert_eq!(host_events.len(), 11, "{body}");
     assert!(host_events
         .iter()
         .any(|item| item["kind"] == "task.succeeded" && item["title"] == "任务执行成功"));
     assert!(host_events
         .iter()
         .any(|item| item["kind"] == "backup.scheduled.failed"));
+    for kind in [
+        "agent.run.waiting_approval",
+        "agent.run.completed",
+        "agent.run.failed",
+    ] {
+        assert!(
+            host_events.iter().any(|item| item["kind"] == kind),
+            "宿主事件白名单缺少 {kind}：{body}"
+        );
+    }
     assert_eq!(initial["subscriptions"], json!([]));
     assert_eq!(initial["deliveries"], json!([]));
 

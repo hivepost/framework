@@ -76,6 +76,21 @@ pub const HOST_EVENT_KINDS: &[(&str, &str, &str)] = &[
         "系统升级回滚",
         "系统升级失败后自动回滚",
     ),
+    (
+        "agent.run.waiting_approval",
+        "Agent 等待工具审批",
+        "Agent 运行登记了待确认工具调用并等待控制台批准",
+    ),
+    (
+        "agent.run.completed",
+        "Agent 运行完成",
+        "Agent 运行给出最终回复并完成",
+    ),
+    (
+        "agent.run.failed",
+        "Agent 运行失败",
+        "Agent 运行因模型错误、策略限制或内部错误失败",
+    ),
 ];
 
 pub fn host_event_kind_known(kind: &str) -> bool {
