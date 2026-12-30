@@ -1,4 +1,7 @@
 use super::auth::{LoginOutcome, PlatformAuth, PlatformSession};
+use super::recovery_rate::RecoveryRateAttempt;
+const PASSWORD_RESET_TTL_SECS: u64 = 30 * 60;
+const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 use super::logging::{RequestContext, RequestLogContext};
 use axum::body::Body;
 use axum::extract::{ConnectInfo, Path as AxumPath, State};
@@ -249,6 +252,14 @@ pub fn router(state: PlatformWebState) -> Router {
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/login/totp", post(auth_login_totp))
+        .route(
+            "/api/auth/password-reset/request",
+            post(password_reset_request),
+        )
+        .route(
+            "/api/auth/password-reset/confirm",
+            post(password_reset_confirm),
+        )
         .route("/metrics", get(super::metrics::metrics_handler));
     public
         .merge(protected)
@@ -1363,6 +1374,8 @@ struct CreateAccountRequest {
     username: String,
     password: String,
     #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
     instance_admin: bool,
     #[serde(default)]
     workspace_role: Option<String>,
@@ -1400,18 +1413,239 @@ async fn create_account(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
     Extension(request_ctx): Extension<RequestContext>,
+    headers: HeaderMap,
     Json(request): Json<CreateAccountRequest>,
 ) -> Response {
+    let email = request
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     match state
         .auth
         .create_account(
             &session,
             &request.username,
             &request.password,
+            email.as_deref(),
             request.instance_admin,
             request.workspace_role.as_deref(),
             &request_ctx.request_id,
         )
+        .await
+    {
+        Ok(value) => {
+            if let Some(email) = email.as_deref() {
+                if let Some(record) = issue_and_send_account_invite(
+                    &state,
+                    request.username.trim(),
+                    email,
+                    &request_base_url(&headers),
+                )
+                .await
+                {
+                    state
+                        .auth
+                        .record_instance_audit(
+                            Some(&session.account_id),
+                            "account",
+                            "account.invite.sent",
+                            "success",
+                            Some(&request_ctx.request_id),
+                            Some("account"),
+                            Some(request.username.trim()),
+                            json!({ "status": record.status, "reason": record.reason }),
+                        )
+                        .await;
+                }
+            }
+            Json(value).into_response()
+        }
+        Err(error) => error.into_response(),
+    }
+}
+
+pub(crate) fn request_base_url(headers: &HeaderMap) -> String {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or("localhost");
+    let scheme = headers
+        .get("x-forwarded-proto")
+        .and_then(|value| value.to_str().ok())
+        .map(str::trim)
+        .map(|value| {
+            if value.eq_ignore_ascii_case("https") {
+                "https"
+            } else {
+                "http"
+            }
+        })
+        .unwrap_or("http");
+    format!("{scheme}://{host}")
+}
+
+/// 为已有邮箱的新账号签发邀请令牌并发送设置口令邮件；返回通知记录（失败不阻断账号创建）。
+pub(crate) async fn issue_and_send_account_invite(
+    state: &PlatformWebState,
+    username: &str,
+    email: &str,
+    base_url: &str,
+) -> Option<super::notify::NotificationRecord> {
+    let _ = email;
+    let ticket = state
+        .auth
+        .issue_account_action_token(username, "invite", INVITE_TTL_SECS)
+        .await
+        .ok()
+        .flatten()?;
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    let link = format!("{base_url}/login?reset={}", ticket.token);
+    let data_dir = state.data_dir.clone();
+    let to = ticket.email.clone();
+    let username = ticket.username.clone();
+    tokio::task::spawn_blocking(move || {
+        super::notify::notify_account_invite(
+            &data_dir,
+            &to,
+            &site_name,
+            &username,
+            &link,
+            INVITE_TTL_SECS / 3600,
+            super::site_backup::now_unix_ms(),
+        )
+    })
+    .await
+    .ok()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PasswordResetRequestBody {
+    identifier: String,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PasswordResetConfirmBody {
+    token: String,
+    password: String,
+}
+
+fn password_reset_accepted() -> Response {
+    Json(json!({
+        "ok": true,
+        "message": "如果该账号绑定了邮箱且站点已启用邮件服务，重置链接已发送，请查收邮件。",
+    }))
+    .into_response()
+}
+
+/// 忘记口令：按用户名或邮箱申请重置。无论账号是否存在/是否有邮箱都返回同一提示，
+/// 避免账号枚举；限速沿用恢复限速器（按标识与来源 IP）。
+async fn password_reset_request(
+    State(state): State<PlatformWebState>,
+    Extension(peer): Extension<PeerInfo>,
+    Extension(request_ctx): Extension<RequestContext>,
+    headers: HeaderMap,
+    Json(request): Json<PasswordResetRequestBody>,
+) -> Response {
+    let identifier = request.identifier.trim().to_string();
+    if identifier.is_empty()
+        || identifier.chars().count() > 254
+        || identifier.chars().any(char::is_control)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "auth.validation",
+            "请输入用户名或邮箱",
+        );
+    }
+    let bucket_identifier = identifier.to_lowercase();
+    let allowed = state
+        .recovery_rate_limiter
+        .allow_attempt(&RecoveryRateAttempt {
+            account_id: "password-reset",
+            workspace_id: &bucket_identifier,
+            source_ip: &peer.source,
+        })
+        .await;
+    match allowed {
+        Ok(true) => {}
+        Ok(false) => {
+            return json_error(
+                StatusCode::TOO_MANY_REQUESTS,
+                "auth.rate-limited",
+                "请求过于频繁，请稍后再试",
+            );
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::SERVICE_UNAVAILABLE,
+                "platform.unavailable",
+                "限速服务暂不可用，请稍后再试",
+            );
+        }
+    }
+    let ticket = match state
+        .auth
+        .issue_account_action_token(&identifier, "password_reset", PASSWORD_RESET_TTL_SECS)
+        .await
+    {
+        Ok(Some(ticket)) => ticket,
+        Ok(None) => return password_reset_accepted(),
+        Err(error) => return error.into_response(),
+    };
+    let base_url = request_base_url(&headers);
+    let link = format!("{base_url}/login?reset={}", ticket.token);
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    let data_dir = state.data_dir.clone();
+    let to = ticket.email.clone();
+    let username = ticket.username.clone();
+    let outcome = tokio::task::spawn_blocking(move || {
+        super::notify::notify_password_reset(
+            &data_dir,
+            &to,
+            &site_name,
+            &username,
+            &link,
+            PASSWORD_RESET_TTL_SECS / 60,
+            super::site_backup::now_unix_ms(),
+        )
+    })
+    .await
+    .ok();
+    let delivered = outcome
+        .as_ref()
+        .map(|record| record.status == "sent")
+        .unwrap_or(false);
+    state
+        .auth
+        .record_instance_audit(
+            None,
+            "system",
+            "account.password-reset.requested",
+            "success",
+            Some(&request_ctx.request_id),
+            Some("account"),
+            Some(&ticket.account_id),
+            json!({ "delivered": delivered }),
+        )
+        .await;
+    password_reset_accepted()
+}
+
+/// 使用一次性令牌设置新口令（邀请/忘记口令共用）；令牌单次有效、限时、过期即拒。
+async fn password_reset_confirm(
+    State(state): State<PlatformWebState>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<PasswordResetConfirmBody>,
+) -> Response {
+    match state
+        .auth
+        .complete_account_action_token(&request.token, &request.password, &request_ctx.request_id)
         .await
     {
         Ok(value) => Json(value).into_response(),
@@ -1647,6 +1881,27 @@ const LOGIN_HTML: &str = r#"<!doctype html>
     <div id="error" class="error" role="alert" aria-live="assertive" hidden></div>
     <p id="progress" class="progress" role="status" aria-live="polite"></p>
     <button id="submit" type="submit">登录</button>
+  </form>
+  <button id="forgot-link" class="link-btn" type="button">忘记密码？</button>
+  <form id="reset-request-form" class="hidden" autocomplete="off" aria-busy="false">
+    <p class="hint">输入账号用户名或绑定的邮箱，我们会向绑定邮箱发送一次性重置链接（30 分钟内有效）。</p>
+    <label for="reset-identifier">用户名或邮箱</label>
+    <input id="reset-identifier" name="reset-identifier" type="text" maxlength="254" autocomplete="username" spellcheck="false" required>
+    <div id="reset-request-error" class="error" role="alert" aria-live="assertive" hidden></div>
+    <p id="reset-request-progress" class="progress" role="status" aria-live="polite"></p>
+    <button id="reset-request-submit" type="submit">发送重置邮件</button>
+    <button id="reset-request-back" class="link-btn" type="button">返回登录</button>
+  </form>
+  <form id="reset-confirm-form" class="hidden" autocomplete="off" aria-busy="false">
+    <p class="hint">请通过邮件中的链接设置新密码（至少 12 位，不能包含用户名；设置后其他会话会失效）。</p>
+    <label for="reset-password">新密码</label>
+    <input id="reset-password" name="reset-password" type="password" maxlength="128" autocomplete="new-password" spellcheck="false" required>
+    <label for="reset-password-confirm">确认新密码</label>
+    <input id="reset-password-confirm" name="reset-password-confirm" type="password" maxlength="128" autocomplete="new-password" spellcheck="false" required>
+    <div id="reset-confirm-error" class="error" role="alert" aria-live="assertive" hidden></div>
+    <p id="reset-confirm-progress" class="progress" role="status" aria-live="polite"></p>
+    <button id="reset-confirm-submit" type="submit">设置新密码</button>
+    <button id="reset-confirm-back" class="link-btn" type="button">返回登录</button>
   </form>
   <form id="totp-form" class="hidden" autocomplete="off" aria-busy="false">
     <p class="hint">密码校验通过。请输入认证器中的 6 位验证码，或一个一次性恢复码。</p>

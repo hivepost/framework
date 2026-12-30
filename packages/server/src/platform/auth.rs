@@ -792,11 +792,13 @@ impl PlatformAuth {
         }))
     }
 
+    #[allow(clippy::too_many_arguments)]
     pub async fn create_account(
         &self,
         actor: &PlatformSession,
         username: &str,
         password: &str,
+        email: Option<&str>,
         instance_admin: bool,
         workspace_role: Option<&str>,
         request_id: &str,
@@ -808,6 +810,11 @@ impl PlatformAuth {
             password,
             PasswordSubject::new(username, username, instance_admin),
         )?;
+        let email = match email.map(str::trim).filter(|value| !value.is_empty()) {
+            Some(raw) => Some(validate_email(raw)?),
+            None => None,
+        };
+        let email_owned = email.clone().unwrap_or_default();
         if let Some(role) = workspace_role {
             if !matches!(
                 role,
@@ -827,6 +834,7 @@ impl PlatformAuth {
                 let actor_id = actor_id.clone();
                 let username = username_owned.clone();
                 let password_hash = password_hash.clone();
+                let email = email_owned.clone();
                 let workspace_role = workspace_role_owned.clone();
                 let request_id = request_id_owned.clone();
                 Box::pin(async move {
@@ -834,13 +842,29 @@ impl PlatformAuth {
                     let account_id = format!("acc_{}", random_hex(16));
                     let insert = tx
                         .execute(
-                            "INSERT INTO hivepost_platform.accounts (id, username, display_name, status, password_hash, password_updated_at, password_policy_version)
-                             VALUES ($1, $2, $2, 'active', $3, now(), $4)",
-                            &[&account_id, &username, &password_hash, &PASSWORD_POLICY_VERSION],
+                            "INSERT INTO hivepost_platform.accounts (id, username, display_name, status, password_hash, password_updated_at, password_policy_version, email)
+                             VALUES ($1, $2, $2, 'active', $3, now(), $4, $5)",
+                            &[
+                                &account_id,
+                                &username,
+                                &password_hash,
+                                &PASSWORD_POLICY_VERSION,
+                                &email,
+                            ],
                         )
                         .await;
                     if let Err(error) = insert {
                         if is_unique_violation(&error) {
+                            let constraint = error
+                                .as_db_error()
+                                .and_then(|db| db.constraint())
+                                .unwrap_or("");
+                            if constraint == "accounts_email_ci_unique" {
+                                return Ok(Err(AuthError::conflict(
+                                    "auth.email-taken",
+                                    "邮箱已被其他账号使用",
+                                )));
+                            }
                             return Ok(Err(AuthError::conflict(
                                 "auth.username-taken",
                                 "用户名已存在",
@@ -1173,6 +1197,224 @@ impl PlatformAuth {
             })
             .await?;
         outcome
+    }
+
+    /// 签发账号一次性动作令牌（邀请设置口令 / 忘记口令重置）：只存 SHA-256 哈希；
+    /// 同一账号同用途的旧未使用令牌立即失效；无邮箱、账号不存在或非 active 返回 None。
+    pub async fn issue_account_action_token(
+        &self,
+        identifier: &str,
+        purpose: &str,
+        ttl_secs: u64,
+    ) -> Result<Option<ActionTokenTicket>, AuthError> {
+        if !matches!(purpose, "invite" | "password_reset") {
+            return Err(AuthError::validation("未知账号动作令牌用途"));
+        }
+        let identifier = identifier.trim();
+        if identifier.is_empty()
+            || identifier.chars().count() > 254
+            || identifier.chars().any(char::is_control)
+        {
+            return Ok(None);
+        }
+        let token = random_hex(32);
+        let token_hash = hash_action_token(&token);
+        let identifier_owned = identifier.to_string();
+        let purpose_owned = purpose.to_string();
+        let ttl_secs_f = ttl_secs as f64;
+        let outcome: Option<(String, String, String)> = self
+            .db
+            .run(move |client| {
+                let identifier = identifier_owned.clone();
+                let purpose = purpose_owned.clone();
+                let token_hash = token_hash.clone();
+                Box::pin(async move {
+                    let row = client
+                        .query_opt(
+                            "SELECT a.id, a.username, a.email, a.status
+                             FROM hivepost_platform.accounts a
+                             WHERE lower(a.username) = lower($1)
+                                OR (a.email <> '' AND lower(a.email) = lower($1))
+                             ORDER BY (lower(a.username) = lower($1)) DESC, a.created_at ASC
+                             LIMIT 1",
+                            &[&identifier],
+                        )
+                        .await?;
+                    let Some(row) = row else {
+                        return Ok(None);
+                    };
+                    let account_id: String = row.get(0);
+                    let username: String = row.get(1);
+                    let email: String = row.get(2);
+                    let status: String = row.get(3);
+                    if status != "active" || email.trim().is_empty() {
+                        return Ok(None);
+                    }
+                    let tx = client.transaction().await?;
+                    tx.execute(
+                        "UPDATE hivepost_platform.account_action_tokens
+                         SET used_at = now()
+                         WHERE account_id = $1 AND purpose = $2 AND used_at IS NULL",
+                        &[&account_id, &purpose],
+                    )
+                    .await?;
+                    let _ = tx
+                        .execute(
+                            "DELETE FROM hivepost_platform.account_action_tokens
+                             WHERE expires_at < now() - interval '1 day'
+                                OR used_at < now() - interval '7 days'",
+                            &[],
+                        )
+                        .await?;
+                    tx.execute(
+                        "INSERT INTO hivepost_platform.account_action_tokens
+                             (account_id, purpose, token_hash, expires_at)
+                         VALUES ($1, $2, $3, now() + make_interval(secs => $4))",
+                        &[&account_id, &purpose, &token_hash, &ttl_secs_f],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    Ok(Some((account_id, username, email)))
+                })
+            })
+            .await?;
+        Ok(
+            outcome.map(|(account_id, username, email)| ActionTokenTicket {
+                account_id,
+                username,
+                email,
+                token,
+                expires_in_secs: ttl_secs,
+            }),
+        )
+    }
+
+    /// 使用一次性动作令牌（邀请/口令重置）设置新口令：令牌单次使用、过期即拒，
+    /// 设置成功后撤销该账号所有会话并作废其余未使用令牌，写入审计。
+    pub async fn complete_account_action_token(
+        &self,
+        token: &str,
+        password: &str,
+        request_id: &str,
+    ) -> Result<Value, AuthError> {
+        let token = token.trim();
+        if token.len() != 64 || !token.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(reset_token_error());
+        }
+        let token_hash = hash_action_token(token);
+        let probe = self
+            .db
+            .run({
+                let token_hash = token_hash.clone();
+                move |client| {
+                    let token_hash = token_hash.clone();
+                    Box::pin(async move {
+                        client
+                            .query_opt(
+                                "SELECT a.id, a.username, a.display_name, a.status,
+                                        EXISTS(SELECT 1 FROM hivepost_platform.instance_role_grants g
+                                               WHERE g.account_id = a.id AND g.role_id = 'instance_admin')
+                                 FROM hivepost_platform.account_action_tokens t
+                                 JOIN hivepost_platform.accounts a ON a.id = t.account_id
+                                 WHERE t.token_hash = $1
+                                   AND t.purpose IN ('invite', 'password_reset')
+                                   AND t.used_at IS NULL
+                                   AND t.expires_at > now()
+                                 LIMIT 1",
+                                &[&token_hash],
+                            )
+                            .await
+                    })
+                }
+            })
+            .await?;
+        let Some(probe) = probe else {
+            return Err(reset_token_error());
+        };
+        let account_id: String = probe.get(0);
+        let username: String = probe.get(1);
+        let display_name: String = probe.get(2);
+        let status: String = probe.get(3);
+        let is_admin: bool = probe.get(4);
+        if status != "active" {
+            return Err(reset_token_error());
+        }
+        validate_password_v1(
+            password,
+            PasswordSubject::new(&username, &display_name, is_admin),
+        )?;
+        let password_hash = hash_password_async(password.to_string()).await?;
+        let request_id_owned = request_id.to_string();
+        let outcome: Result<(), AuthError> = self
+            .db
+            .run(move |client| {
+                let token_hash = token_hash.clone();
+                let account_id = account_id.clone();
+                let password_hash = password_hash.clone();
+                let request_id = request_id_owned.clone();
+                Box::pin(async move {
+                    let tx = begin_scoped_tx(client, &DbScope::Instance).await?;
+                    let consumed = tx
+                        .query_opt(
+                            "UPDATE hivepost_platform.account_action_tokens
+                             SET used_at = now()
+                             WHERE token_hash = $1 AND account_id = $2
+                               AND purpose IN ('invite', 'password_reset')
+                               AND used_at IS NULL AND expires_at > now()
+                             RETURNING id",
+                            &[&token_hash, &account_id],
+                        )
+                        .await?;
+                    if consumed.is_none() {
+                        return Ok(Err(reset_token_error()));
+                    }
+                    let updated = tx
+                        .execute(
+                            "UPDATE hivepost_platform.accounts
+                             SET password_hash = $2, password_policy_version = $3,
+                                 password_updated_at = now(), updated_at = now()
+                             WHERE id = $1 AND status = 'active'",
+                            &[&account_id, &password_hash, &PASSWORD_POLICY_VERSION],
+                        )
+                        .await?;
+                    if updated != 1 {
+                        return Ok(Err(reset_token_error()));
+                    }
+                    tx.execute(
+                        "UPDATE hivepost_platform.sessions
+                         SET revoked_at = now()
+                         WHERE account_id = $1 AND revoked_at IS NULL",
+                        &[&account_id],
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE hivepost_platform.account_action_tokens
+                         SET used_at = now()
+                         WHERE account_id = $1 AND used_at IS NULL",
+                        &[&account_id],
+                    )
+                    .await?;
+                    insert_audit(
+                        &tx,
+                        "instance",
+                        None,
+                        "account",
+                        Some(&account_id),
+                        "account.password.reset",
+                        "success",
+                        Some(&request_id),
+                        Some("account"),
+                        Some(&account_id),
+                        json!({ "via": "email-token" }),
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    Ok(Ok(()))
+                })
+            })
+            .await?;
+        outcome?;
+        Ok(json!({ "ok": true }))
     }
 
     pub async fn delete_account(
@@ -2443,6 +2685,31 @@ async fn verify_password_async(
     })
 }
 
+/// 账号一次性动作令牌（明文只出现在邮件与内存，不落库）。
+#[derive(Debug, Clone)]
+pub struct ActionTokenTicket {
+    pub account_id: String,
+    pub username: String,
+    pub email: String,
+    pub token: String,
+    pub expires_in_secs: u64,
+}
+
+fn hash_action_token(token: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(b"hivepost/account-action-token/v1:");
+    hasher.update(token.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn reset_token_error() -> AuthError {
+    AuthError::new(
+        StatusCode::BAD_REQUEST,
+        "auth.reset-token",
+        "重置链接无效或已过期，请重新申请",
+    )
+}
+
 fn is_unique_violation(error: &tokio_postgres::Error) -> bool {
     error
         .as_db_error()
@@ -2517,7 +2784,7 @@ async fn fetch_accounts<C: GenericClient>(client: &C) -> Result<Vec<Value>, toki
                     (EXTRACT(EPOCH FROM a.created_at) * 1000)::bigint,
                     EXISTS(SELECT 1 FROM hivepost_platform.instance_role_grants g
                            WHERE g.account_id = a.id AND g.role_id = 'instance_admin'),
-                    wm.role_id, w.id, w.slug, w.name
+                    wm.role_id, w.id, w.slug, w.name, a.email
              FROM hivepost_platform.accounts a
              LEFT JOIN hivepost_platform.workspace_memberships wm ON wm.account_id = a.id
              LEFT JOIN hivepost_platform.workspaces w ON w.id = wm.workspace_id
@@ -2556,6 +2823,7 @@ async fn fetch_accounts<C: GenericClient>(client: &C) -> Result<Vec<Value>, toki
                         "instanceAdmin": instance_admin,
                         "instanceRoles": if instance_admin { vec!["instance_admin"] } else { Vec::<&str>::new() },
                         "workspaces": [],
+                        "email": row.get::<_, String>(10),
                         "createdAtMs": created_at_ms,
                     }),
                 ));

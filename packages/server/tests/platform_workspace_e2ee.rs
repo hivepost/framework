@@ -454,7 +454,7 @@ async fn migration_v3_upgrade_rollback_legacy_seed_and_schema_ahead() {
         .unwrap();
     assert_eq!(report.from_version, 2);
     assert_eq!(report.to_version, 3);
-    assert_eq!(PLATFORM_SCHEMA_VERSION, 10);
+    assert_eq!(PLATFORM_SCHEMA_VERSION, 11);
     assert_eq!(report.applied, vec![3]);
     let row = client
         .query_one(
@@ -639,8 +639,8 @@ async fn migration_v3_upgrade_rollback_legacy_seed_and_schema_ahead() {
         .unwrap();
     assert_eq!(report_v6.from_version, 5);
     assert_eq!(report_v6.to_version, PLATFORM_SCHEMA_VERSION);
-    assert_eq!(PLATFORM_SCHEMA_VERSION, 10);
-    assert_eq!(report_v6.applied, vec![6, 7, 8, 9, 10]);
+    assert_eq!(PLATFORM_SCHEMA_VERSION, 11);
+    assert_eq!(report_v6.applied, vec![6, 7, 8, 9, 10, 11]);
     for table in ["workspace_request_nonces", "recovery_rate_attempts"] {
         let exists = client
             .query_one(
@@ -781,6 +781,7 @@ async fn migration_v3_upgrade_rollback_legacy_seed_and_schema_ahead() {
             (8, "platform_s3_experience_and_security".to_string()),
             (9, "platform_workspace_ordinary".to_string()),
             (10, "platform_account_email".to_string()),
+            (11, "platform_account_action_tokens".to_string()),
         ]
     );
 
@@ -788,11 +789,11 @@ async fn migration_v3_upgrade_rollback_legacy_seed_and_schema_ahead() {
     let again = apply_migrations(&mut client, PLATFORM_MIGRATIONS)
         .await
         .unwrap();
-    assert_eq!(again.from_version, 10);
-    assert_eq!(again.to_version, 10);
+    assert_eq!(again.from_version, 11);
+    assert_eq!(again.to_version, 11);
     assert!(again.applied.is_empty());
 
-    // 旧程序（仅知 v1–v7）遇 schema 10 以 platform.schema-ahead 拒绝；更旧程序同理。
+    // 旧程序（仅知 v1–v7）遇更新的 schema 以 platform.schema-ahead 拒绝；更旧程序同理。
     let ahead_v7_program = apply_migrations(&mut client, &PLATFORM_MIGRATIONS[..7])
         .await
         .expect_err("old v7 program must reject schema 8");

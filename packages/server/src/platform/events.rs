@@ -59,18 +59,27 @@ pub fn publish_event(data_dir: &Path, kind: &str, payload: Value, now_ms: u64) -
 }
 
 fn dispatch_subscribers(data_dir: &Path, event: &EventRecord, now_ms: u64) {
-    if event.kind == "backup.scheduled.failed" {
-        let failure_code = event
-            .payload
-            .get("failureCode")
-            .and_then(Value::as_str)
-            .unwrap_or("backup.failed");
-        let detail = event
-            .payload
-            .get("detail")
-            .and_then(Value::as_str)
-            .unwrap_or("");
-        notify::notify_backup_failed(data_dir, failure_code, detail, now_ms);
+    match event.kind.as_str() {
+        "backup.scheduled.failed" => {
+            let failure_code = event
+                .payload
+                .get("failureCode")
+                .and_then(Value::as_str)
+                .unwrap_or("backup.failed");
+            let detail = event
+                .payload
+                .get("detail")
+                .and_then(Value::as_str)
+                .unwrap_or("");
+            notify::notify_backup_failed(data_dir, failure_code, detail, now_ms);
+        }
+        "system.upgrade.available"
+        | "system.upgrade.succeeded"
+        | "system.upgrade.failed"
+        | "system.upgrade.rollback" => {
+            notify::notify_upgrade_event(data_dir, &event.kind, &event.payload, now_ms);
+        }
+        _ => {}
     }
 }
 

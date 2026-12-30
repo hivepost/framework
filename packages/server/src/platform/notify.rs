@@ -50,8 +50,39 @@ fn truncate(text: &str, max_chars: usize) -> String {
 }
 
 /// 发送一条系统通知并记录结果（同步阻塞，适合运维任务或后台线程调用）。
+/// 未指定收件人时发往 SMTP 设置里的「通知接收邮箱」。
 pub fn notify_event(
     data_dir: &Path,
+    kind: &str,
+    subject: &str,
+    body: &str,
+    now_ms: u64,
+) -> NotificationRecord {
+    deliver_notification(data_dir, None, kind, subject, body, now_ms)
+}
+
+/// 发送到指定收件人（账号邮箱：邀请/口令重置等面向用户的邮件），优先于通知接收邮箱。
+pub fn notify_recipient(
+    data_dir: &Path,
+    recipient: &str,
+    kind: &str,
+    subject: &str,
+    body: &str,
+    now_ms: u64,
+) -> NotificationRecord {
+    deliver_notification(
+        data_dir,
+        Some(recipient.to_string()),
+        kind,
+        subject,
+        body,
+        now_ms,
+    )
+}
+
+fn deliver_notification(
+    data_dir: &Path,
+    recipient_override: Option<String>,
     kind: &str,
     subject: &str,
     body: &str,
@@ -60,38 +91,43 @@ pub fn notify_event(
     let (recipient, status, reason, detail, message_id) = match console::saved_smtp_config(data_dir)
     {
         None => (
-            None,
+            recipient_override.clone(),
             "skipped",
             Some("smtp.unconfigured".to_string()),
             None,
             None,
         ),
-        Some(config) => match config.notify_address.clone() {
-            None => (
-                None,
-                "skipped",
-                Some("recipient.unconfigured".to_string()),
-                None,
-                None,
-            ),
-            Some(to) => {
-                let mail = smtp::OutgoingMail {
-                    to: to.clone(),
-                    subject: subject.to_string(),
-                    text_body: body.to_string(),
-                };
-                match smtp::send_mail(&config, &mail) {
-                    Ok(id) => (Some(to), "sent", None, None, Some(id)),
-                    Err(error) => (
-                        Some(to),
-                        "failed",
-                        Some(error.code.to_string()),
-                        Some(truncate(&error.message, MAX_TEXT_CHARS)),
-                        None,
-                    ),
+        Some(config) => {
+            let target = recipient_override
+                .clone()
+                .or_else(|| config.notify_address.clone());
+            match target {
+                None => (
+                    None,
+                    "skipped",
+                    Some("recipient.unconfigured".to_string()),
+                    None,
+                    None,
+                ),
+                Some(to) => {
+                    let mail = smtp::OutgoingMail {
+                        to: to.clone(),
+                        subject: subject.to_string(),
+                        text_body: body.to_string(),
+                    };
+                    match smtp::send_mail(&config, &mail) {
+                        Ok(id) => (Some(to), "sent", None, None, Some(id)),
+                        Err(error) => (
+                            Some(to),
+                            "failed",
+                            Some(error.code.to_string()),
+                            Some(truncate(&error.message, MAX_TEXT_CHARS)),
+                            None,
+                        ),
+                    }
                 }
             }
-        },
+        }
     };
     let record = NotificationRecord {
         at_ms: now_ms,
@@ -105,6 +141,104 @@ pub fn notify_event(
     };
     let _ = append_record(data_dir, &record);
     record
+}
+
+/// 账号邀请 / 初始账号通知：收件人为账号邮箱，链接可设置口令（一次性、限时）。
+pub fn notify_account_invite(
+    data_dir: &Path,
+    to: &str,
+    site_name: &str,
+    username: &str,
+    link: &str,
+    expires_hours: u64,
+    now_ms: u64,
+) -> NotificationRecord {
+    let site = site_name.trim();
+    let site = if site.is_empty() { "HivePost" } else { site };
+    let subject = format!("[{site}] 账号已创建，请设置口令");
+    let body = format!(
+        "你好 {username}：\n\n\
+         站点「{site}」已为你创建账号（用户名：{username}）。\n\
+         请打开下面的链接设置你的登录口令（{expires_hours} 小时内有效，仅可使用一次）：\n\
+         {link}\n\n\
+         如果这不是你预期的操作，请忽略本邮件并联系站点管理员。\n"
+    );
+    notify_recipient(data_dir, to, "account.invite", &subject, &body, now_ms)
+}
+
+/// 忘记口令重置邮件：收件人为账号邮箱，链接可设置新口令（一次性、限时）。
+pub fn notify_password_reset(
+    data_dir: &Path,
+    to: &str,
+    site_name: &str,
+    username: &str,
+    link: &str,
+    expires_minutes: u64,
+    now_ms: u64,
+) -> NotificationRecord {
+    let site = site_name.trim();
+    let site = if site.is_empty() { "HivePost" } else { site };
+    let subject = format!("[{site}] 重置登录口令");
+    let body = format!(
+        "你好 {username}：\n\n\
+         我们收到了站点「{site}」账号 {username} 的口令重置请求。\n\
+         请打开下面的链接设置新口令（{expires_minutes} 分钟内有效，仅可使用一次）：\n\
+         {link}\n\n\
+         如果这不是你本人的操作，请忽略本邮件；你的当前口令仍然有效。\n"
+    );
+    notify_recipient(
+        data_dir,
+        to,
+        "account.password-reset",
+        &subject,
+        &body,
+        now_ms,
+    )
+}
+
+/// 升级相关事件通知：订阅 `system.upgrade.*` 事件，发给通知接收邮箱。
+pub fn notify_upgrade_event(
+    data_dir: &Path,
+    kind: &str,
+    payload: &Value,
+    now_ms: u64,
+) -> NotificationRecord {
+    let site = console::effective_site_name(data_dir);
+    let label = match kind {
+        "system.upgrade.available" => "有可用更新",
+        "system.upgrade.succeeded" => "升级成功",
+        "system.upgrade.failed" => "升级失败",
+        "system.upgrade.rollback" => "升级已回滚",
+        _ => "升级通知",
+    };
+    let mut details = Vec::new();
+    for key in [
+        "version",
+        "fromVersion",
+        "toVersion",
+        "message",
+        "detail",
+        "reason",
+        "code",
+    ] {
+        if let Some(value) = payload.get(key).and_then(Value::as_str) {
+            let trimmed = value.trim();
+            if !trimmed.is_empty() {
+                details.push(format!("{key}: {}", truncate(trimmed, 160)));
+            }
+        }
+    }
+    let subject = format!("[{site}] {label}");
+    let mut body = format!(
+        "站点「{site}」升级通知：{label}\n时间（UTC）：{}\n",
+        smtp::format_rfc2822(now_ms / 1000)
+    );
+    if !details.is_empty() {
+        body.push_str(&details.join("\n"));
+        body.push('\n');
+    }
+    body.push_str("请登录站点控制台「设置」查看当前状态与后续操作。\n");
+    notify_event(data_dir, kind, &subject, &body, now_ms)
 }
 
 fn backup_failure_mail(

@@ -983,7 +983,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let verified = json_body(&body);
     assert_eq!(verified["ok"], true);
     assert_eq!(verified["report"]["format"], "hivepost-server-backup");
-    assert_eq!(verified["report"]["platform"]["schemaVersion"], 10);
+    assert_eq!(verified["report"]["platform"]["schemaVersion"], 11);
     assert!(
         verified["report"]["platform"]["tables"]["accounts"]
             .as_u64()
@@ -1102,7 +1102,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     // 备份版本高于当前程序：校验返回精确 reason（平台 schema 超前 / 备份格式超前）并提示升级。
     let manifest_raw = fs::read_to_string(backup_dir.join("manifest.json")).unwrap();
     for (dir_name, key, value, reason) in [
-        ("future-schema", "schema", 11u64, "platform.schema-ahead"),
+        ("future-schema", "schema", 12u64, "platform.schema-ahead"),
         (
             "future-format",
             "format",
@@ -2214,4 +2214,351 @@ async fn console_health_reports_checks_and_guards_admin() {
     );
     assert_eq!(status, 403, "{body}");
     assert_eq!(json_body(&body)["code"], "console.forbidden");
+}
+
+fn decode_notification_mail(raw: &str) -> String {
+    let (_, encoded_body) = raw.split_once("\r\n\r\n").expect("邮件应有头/体分隔");
+    let joined: String = encoded_body
+        .chars()
+        .filter(|c| *c != '\r' && *c != '\n')
+        .collect();
+    String::from_utf8(
+        base64::engine::general_purpose::STANDARD
+            .decode(joined)
+            .expect("通知正文应为 base64"),
+    )
+    .expect("通知正文应为 UTF-8")
+}
+
+fn extract_reset_token(body: &str) -> String {
+    let marker = "/login?reset=";
+    let index = body
+        .find(marker)
+        .unwrap_or_else(|| panic!("邮件正文缺少重置链接：{body}"))
+        + marker.len();
+    body[index..].chars().take(64).collect()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn account_invite_password_reset_and_upgrade_notifications() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!(
+                "跳过 account_invite_password_reset_and_upgrade_notifications：未配置 PostgreSQL 测试环境"
+            );
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+    let fake = support::smtp::spawn_fake_smtp("unused", "unused");
+    let data_dir = site.join("data");
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "通知测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+    let login_body = json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&login_body), &[]);
+    assert_eq!(status, 200, "{body}");
+    let admin_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let admin_cookie = cookie_from_head(&head);
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+
+    // SMTP 配置：发件服务 + 通知接收邮箱。
+    let smtp_body = json!({
+        "host": "127.0.0.1",
+        "port": fake.port,
+        "security": "none",
+        "username": "",
+        "password": "",
+        "clearPassword": false,
+        "fromAddress": "noreply@example.com",
+        "fromName": "通知测试",
+        "notifyAddress": "alerts@example.com",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/smtp",
+        Some(&smtp_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // 1) 创建账号并附带邮箱 → 发送邀请/设置口令邮件。
+    let member_username = "invitee";
+    let member_email = "invitee@example.com";
+    let initial_password = "Cedar-Vault-Pass-Auth-2026";
+    let create_body = json!({
+        "username": member_username,
+        "password": initial_password,
+        "email": member_email,
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建带邮箱账号失败：{body}");
+    let accounts = json_body(&body);
+    let member = accounts["accounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|account| account["username"] == member_username)
+        .unwrap();
+    assert_eq!(member["email"], member_email);
+    let messages = fake.messages();
+    assert_eq!(messages.len(), 1, "创建账号应发送一封邀请邮件");
+    let invite_body = decode_notification_mail(&messages[0]);
+    assert!(invite_body.contains(member_username), "{invite_body}");
+    assert!(invite_body.contains("通知测试站"), "{invite_body}");
+    assert!(invite_body.contains("/login?reset="), "{invite_body}");
+    let invite_token = extract_reset_token(&invite_body);
+    assert_eq!(invite_token.len(), 64);
+    // 邀请链接令牌不落明文（通知日志不存正文；令牌表仅存哈希，这里校验数据库不含明文）。
+    let (app_client, app_connection) = tokio_postgres::connect(db.app_url(), tokio_postgres::NoTls)
+        .await
+        .unwrap();
+    tokio::spawn(async move {
+        let _ = app_connection.await;
+    });
+    let plain_tokens_run: i64 = app_client
+        .query_one(
+            "SELECT count(*)::bigint FROM hivepost_platform.account_action_tokens WHERE token_hash = $1",
+            &[&invite_token],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert_eq!(plain_tokens_run, 0, "令牌表不应保存明文令牌");
+    let hashed_tokens: i64 = app_client
+        .query_one(
+            "SELECT count(*)::bigint FROM hivepost_platform.account_action_tokens WHERE purpose = 'invite'",
+            &[],
+        )
+        .await
+        .unwrap()
+        .get(0);
+    assert!(hashed_tokens >= 1);
+    drop(app_client);
+    // 邀请审计记录已写入。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=account.invite",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(json_body(&body)["events"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|event| event["action"] == "account.invite.sent" && event["outcome"] == "success"));
+
+    // 2) 邀请令牌确认：弱口令被拒；强口令成功并撤销旧会话；令牌一次性。
+    let weak_confirm = json!({ "token": invite_token, "password": "short" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/confirm",
+        Some(&weak_confirm),
+        &[],
+    );
+    assert_eq!(status, 400, "{body}");
+    let invite_password = "New-Vault-Pass-Auth-2026";
+    let confirm_body = json!({ "token": invite_token, "password": invite_password }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/confirm",
+        Some(&confirm_body),
+        &[],
+    );
+    assert_eq!(status, 200, "邀请令牌确认失败：{body}");
+    assert_eq!(json_body(&body)["ok"], true);
+    // 旧初始口令失效，新口令可登录。
+    let (status, _, _) = http(
+        port,
+        "POST",
+        "/api/auth/login",
+        Some(&json!({ "username": member_username, "password": initial_password }).to_string()),
+        &[],
+    );
+    assert_ne!(status, 200);
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/login",
+        Some(&json!({ "username": member_username, "password": invite_password }).to_string()),
+        &[],
+    );
+    assert_eq!(status, 200, "新口令登录失败：{body}");
+    // 同一令牌再次使用被拒。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/confirm",
+        Some(&confirm_body),
+        &[],
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.reset-token");
+    // 无法解析的令牌格式被拒。
+    let bad_token = json!({ "token": "not-a-token", "password": invite_password }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/confirm",
+        Some(&bad_token),
+        &[],
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.reset-token");
+
+    // 3) 忘记口令申请：按邮箱或用户名均发送重置邮件；未知标识返回同一提示且不发信。
+    let request_by_email = json!({ "identifier": member_email }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/request",
+        Some(&request_by_email),
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["ok"], true);
+    assert!(json_body(&body)["message"]
+        .as_str()
+        .unwrap()
+        .contains("如果该账号绑定了邮箱"));
+    assert_eq!(fake.messages().len(), 2);
+    let reset_body_1 = decode_notification_mail(&fake.messages()[1]);
+    assert!(reset_body_1.contains("重置") && !reset_body_1.contains(member_email));
+    assert!(reset_body_1.contains(member_username));
+    let reset_token_old = extract_reset_token(&reset_body_1);
+
+    let unknown_request = json!({ "identifier": "nobody@example.com" }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/request",
+        Some(&unknown_request),
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["ok"], true);
+    assert_eq!(fake.messages().len(), 2, "未知标识不应发信");
+
+    // 再次申请会作废旧的重置令牌（新令牌替换旧令牌）。
+    let request_by_name = json!({ "identifier": member_username }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/request",
+        Some(&request_by_name),
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(fake.messages().len(), 3);
+    let reset_token_latest = extract_reset_token(&decode_notification_mail(&fake.messages()[2]));
+    assert_ne!(reset_token_old, reset_token_latest);
+    let reset_password = "Reset-Vault-Pass-Auth-2026";
+    let old_token_confirm =
+        json!({ "token": reset_token_old, "password": reset_password }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/confirm",
+        Some(&old_token_confirm),
+        &[],
+    );
+    assert_eq!(status, 400, "旧重置令牌应已失效：{body}");
+    assert_eq!(json_body(&body)["code"], "auth.reset-token");
+    let latest_confirm =
+        json!({ "token": reset_token_latest, "password": reset_password }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/password-reset/confirm",
+        Some(&latest_confirm),
+        &[],
+    );
+    assert_eq!(status, 200, "重置口令失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/auth/login",
+        Some(&json!({ "username": member_username, "password": reset_password }).to_string()),
+        &[],
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, _) = http(
+        port,
+        "POST",
+        "/api/auth/login",
+        Some(&json!({ "username": member_username, "password": invite_password }).to_string()),
+        &[],
+    );
+    assert_ne!(status, 200);
+    // 口令重置审计记录存在。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=account.password",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let audit_text = body;
+    assert!(
+        audit_text.contains("account.password.reset"),
+        "{audit_text}"
+    );
+    assert!(audit_text.contains("email-token"), "{audit_text}");
+
+    // 4) 升级事件经事件总线触发邮件通知（发给通知接收邮箱）。
+    let now_ms = hivepost_server::platform::site_backup::now_unix_ms();
+    hivepost_server::platform::events::publish_event(
+        &data_dir,
+        "system.upgrade.succeeded",
+        json!({ "fromVersion": "0.3.2", "toVersion": "0.3.3", "message": "已应用更新" }),
+        now_ms,
+    );
+    assert_eq!(fake.messages().len(), 4, "升级事件应发送通知邮件");
+    let upgrade_mail = fake.messages()[3].clone();
+    assert!(
+        upgrade_mail.contains("To: <alerts@example.com>"),
+        "{upgrade_mail}"
+    );
+    let upgrade_body = decode_notification_mail(&upgrade_mail);
+    assert!(upgrade_body.contains("升级成功"), "{upgrade_body}");
+    assert!(upgrade_body.contains("0.3.3"), "{upgrade_body}");
+    let notifications_raw = fs::read_to_string(data_dir.join("ops/notifications.jsonl")).unwrap();
+    let last_record: Value =
+        serde_json::from_str(notifications_raw.lines().last().unwrap()).unwrap();
+    assert_eq!(last_record["kind"], "system.upgrade.succeeded");
+    assert_eq!(last_record["status"], "sent");
+    assert_eq!(last_record["recipient"], "alerts@example.com");
+    assert!(!notifications_raw.contains(&invite_token));
+    assert!(!notifications_raw.contains(&reset_token_latest));
 }

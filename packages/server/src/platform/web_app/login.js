@@ -21,6 +21,21 @@
   var totpForm = document.getElementById("totp-form");
   var totpCode = document.getElementById("totp-code");
   var totpSubmit = document.getElementById("totp-submit");
+  var forgotLink = document.getElementById("forgot-link");
+  var resetRequestForm = document.getElementById("reset-request-form");
+  var resetRequestIdentifier = document.getElementById("reset-identifier");
+  var resetRequestError = document.getElementById("reset-request-error");
+  var resetRequestProgress = document.getElementById("reset-request-progress");
+  var resetRequestSubmit = document.getElementById("reset-request-submit");
+  var resetRequestBack = document.getElementById("reset-request-back");
+  var resetConfirmForm = document.getElementById("reset-confirm-form");
+  var resetPassword = document.getElementById("reset-password");
+  var resetPasswordConfirm = document.getElementById("reset-password-confirm");
+  var resetConfirmError = document.getElementById("reset-confirm-error");
+  var resetConfirmProgress = document.getElementById("reset-confirm-progress");
+  var resetConfirmSubmit = document.getElementById("reset-confirm-submit");
+  var resetConfirmBack = document.getElementById("reset-confirm-back");
+  var resetToken = new URLSearchParams(location.search).get("reset") || "";
   var challengeId = null;
   var ALLOWED_NEXT = [];
   try {
@@ -91,6 +106,143 @@
     });
   }
 
+  function showBox(el, message, visible) {
+    if (!el) return;
+    el.textContent = visible ? (message || "") : "";
+    el.hidden = !visible;
+  }
+
+  function showResetConfirm() {
+    form.classList.add("hidden");
+    if (totpForm) totpForm.classList.add("hidden");
+    if (forgotLink) forgotLink.classList.add("hidden");
+    if (resetRequestForm) resetRequestForm.classList.add("hidden");
+    if (resetConfirmForm) resetConfirmForm.classList.remove("hidden");
+    title.textContent = "设置新密码";
+    sub.textContent = "通过邮件中的一次性链接设置新登录密码。";
+    setProgress("");
+    if (resetPassword) {
+      resetPassword.value = "";
+      resetPassword.focus();
+    }
+  }
+
+  function showForgotRequest() {
+    hideError();
+    form.classList.add("hidden");
+    if (totpForm) totpForm.classList.add("hidden");
+    if (forgotLink) forgotLink.classList.add("hidden");
+    if (resetConfirmForm) resetConfirmForm.classList.add("hidden");
+    if (resetRequestForm) resetRequestForm.classList.remove("hidden");
+    showBox(resetRequestError, "", false);
+    if (resetRequestProgress) resetRequestProgress.textContent = "";
+    if (resetRequestIdentifier) resetRequestIdentifier.focus();
+  }
+
+  function showLoginForm() {
+    if (resetRequestForm) resetRequestForm.classList.add("hidden");
+    if (resetConfirmForm) resetConfirmForm.classList.add("hidden");
+    form.classList.remove("hidden");
+    if (forgotLink) forgotLink.classList.remove("hidden");
+    title.textContent = "登录 " + (document.documentElement.getAttribute("data-brand") || "HivePost");
+    sub.textContent = "请输入账号与密码。";
+    setProgress("");
+    hideError();
+  }
+
+  if (forgotLink) {
+    forgotLink.addEventListener("click", showForgotRequest);
+  }
+  if (resetRequestBack) {
+    resetRequestBack.addEventListener("click", showLoginForm);
+  }
+  if (resetConfirmBack) {
+    resetConfirmBack.addEventListener("click", showLoginForm);
+  }
+  if (resetRequestForm) {
+    resetRequestForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      showBox(resetRequestError, "", false);
+      if (resetRequestProgress) resetRequestProgress.textContent = "";
+      var identifier = resetRequestIdentifier ? resetRequestIdentifier.value.trim() : "";
+      if (!identifier) {
+        showBox(resetRequestError, "请输入用户名或邮箱", true);
+        return;
+      }
+      if (resetRequestSubmit) resetRequestSubmit.disabled = true;
+      if (resetRequestProgress) resetRequestProgress.textContent = "正在发送…";
+      try {
+        var res = await fetch("/api/auth/password-reset/request", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ identifier: identifier }),
+        });
+        var data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok) {
+          showBox(resetRequestError, data.error || ("请求失败（HTTP " + res.status + "）"), true);
+          if (resetRequestProgress) resetRequestProgress.textContent = "";
+          return;
+        }
+        if (resetRequestProgress) {
+          resetRequestProgress.textContent = data.message || "如果该账号绑定了邮箱且站点已启用邮件服务，重置链接已发送，请查收邮件。";
+        }
+      } catch (err) {
+        showBox(resetRequestError, "网络错误，请稍后再试", true);
+        if (resetRequestProgress) resetRequestProgress.textContent = "";
+      } finally {
+        if (resetRequestSubmit) resetRequestSubmit.disabled = false;
+      }
+    });
+  }
+  if (resetConfirmForm) {
+    resetConfirmForm.addEventListener("submit", async function (event) {
+      event.preventDefault();
+      showBox(resetConfirmError, "", false);
+      if (resetConfirmProgress) resetConfirmProgress.textContent = "";
+      var next = resetPassword ? resetPassword.value : "";
+      var confirmValue = resetPasswordConfirm ? resetPasswordConfirm.value : "";
+      if (!next) {
+        showBox(resetConfirmError, "请输入新密码", true);
+        return;
+      }
+      if (next !== confirmValue) {
+        showBox(resetConfirmError, "两次输入的新密码不一致", true);
+        return;
+      }
+      if (resetConfirmSubmit) resetConfirmSubmit.disabled = true;
+      if (resetConfirmProgress) resetConfirmProgress.textContent = "正在保存新密码…";
+      try {
+        var res = await fetch("/api/auth/password-reset/confirm", {
+          method: "POST",
+          credentials: "same-origin",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ token: resetToken, password: next }),
+        });
+        var data = {};
+        try { data = await res.json(); } catch (_) {}
+        if (!res.ok) {
+          showBox(resetConfirmError, data.error || ("设置失败（HTTP " + res.status + "）"), true);
+          if (resetConfirmProgress) resetConfirmProgress.textContent = "";
+          return;
+        }
+        if (resetPassword) resetPassword.value = "";
+        if (resetPasswordConfirm) resetPasswordConfirm.value = "";
+        resetToken = "";
+        try { history.replaceState(null, "", "/login"); } catch (_) {}
+        showLoginForm();
+        sub.textContent = "密码已重置，请使用新密码登录。";
+        passwordInput.focus();
+      } catch (err) {
+        showBox(resetConfirmError, "网络错误，请稍后再试", true);
+        if (resetConfirmProgress) resetConfirmProgress.textContent = "";
+      } finally {
+        if (resetConfirmSubmit) resetConfirmSubmit.disabled = false;
+      }
+    });
+  }
+
   async function loadMode() {
     try {
       var res = await fetch("/api/auth/me", { credentials: "same-origin" });
@@ -113,8 +265,10 @@
         workspaceNameRow.classList.remove("hidden");
         passwordInput.setAttribute("autocomplete", "new-password");
         submit.textContent = "创建管理员并开始";
+        if (forgotLink) forgotLink.classList.add("hidden");
         applyProfileDefaults(selectedProfile());
       } else {
+        if (forgotLink) forgotLink.classList.remove("hidden");
         setBusy(false);
       }
     } catch (_) {
@@ -254,5 +408,9 @@
     });
   }
 
-  loadMode();
+  if (resetToken) {
+    showResetConfirm();
+  } else {
+    loadMode();
+  }
 })();

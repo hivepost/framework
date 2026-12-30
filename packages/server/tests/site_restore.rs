@@ -371,7 +371,7 @@ async fn restore_site_cli_reverts_data_and_database_with_safety_backup() {
     assert!(ok, "restore-site 失败：{stderr}\n{stdout}");
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["format"], "hivepost-server-backup");
-    assert_eq!(report["schemaVersion"], 10);
+    assert_eq!(report["schemaVersion"], 11);
     assert_eq!(report["previousDataRemoved"], true);
     assert_eq!(report["restorePlanCleared"], true);
     let safety_name = report["safetyBackup"].as_str().unwrap().to_string();
@@ -414,7 +414,7 @@ async fn restore_site_cli_reverts_data_and_database_with_safety_backup() {
     assert!(listed.iter().any(|entry| entry.name == backup_name));
     assert!(listed.iter().any(|entry| entry.name == safety_name));
 
-    // 11) 数据库侧断言：before-user 在、after-user 不在、平台 schema 仍为 v10。
+    // 11) 数据库侧断言：before-user 在、after-user 不在、平台 schema 仍为 v11。
     let client = connect(db.app_url()).await;
     let before_count: i64 = client
         .query_one(
@@ -442,7 +442,7 @@ async fn restore_site_cli_reverts_data_and_database_with_safety_backup() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(schema_version, 10);
+    assert_eq!(schema_version, 11);
     drop(client);
 
     // 12) 重启恢复后的站点：readyz 200；备份前账号可登录，备份后账号认证失败。

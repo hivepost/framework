@@ -15,7 +15,7 @@ use super::smtp;
 use super::web::PlatformWebState;
 use super::workspace::{audit_workspace, json_error, kernel_error_response, workspace_access};
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -1105,6 +1105,8 @@ struct UsersManageRequest {
     #[serde(default)]
     password: Option<String>,
     #[serde(default)]
+    email: Option<String>,
+    #[serde(default)]
     role: Option<String>,
     #[serde(default)]
     disabled: Option<bool>,
@@ -1130,6 +1132,7 @@ async fn users_manage(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
     Extension(request_ctx): Extension<RequestContext>,
+    headers: HeaderMap,
     Json(request): Json<UsersManageRequest>,
 ) -> Response {
     if let Err(response) = require_instance_admin(&session, "仅实例管理员可管理账号") {
@@ -1137,6 +1140,12 @@ async fn users_manage(
     }
     let username = request.username.as_deref().map(str::trim).unwrap_or("");
     let action = request.action.trim();
+    let create_email = request
+        .email
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .map(str::to_string);
     let outcome = match action {
         "create" => {
             let role = request.role.as_deref().unwrap_or("");
@@ -1159,6 +1168,7 @@ async fn users_manage(
                     &session,
                     username,
                     password,
+                    create_email.as_deref(),
                     instance_admin,
                     Some(workspace_role),
                     &request_ctx.request_id,
@@ -1238,7 +1248,35 @@ async fn users_manage(
         }
     };
     match outcome {
-        Ok(value) => Json(users_bridge_view(value, &session)).into_response(),
+        Ok(value) => {
+            if action == "create" {
+                if let Some(email) = create_email.as_deref() {
+                    if let Some(record) = super::web::issue_and_send_account_invite(
+                        &state,
+                        username,
+                        email,
+                        &super::web::request_base_url(&headers),
+                    )
+                    .await
+                    {
+                        state
+                            .auth
+                            .record_instance_audit(
+                                Some(&session.account_id),
+                                "account",
+                                "account.invite.sent",
+                                "success",
+                                Some(&request_ctx.request_id),
+                                Some("account"),
+                                Some(username),
+                                json!({ "status": record.status, "reason": record.reason }),
+                            )
+                            .await;
+                    }
+                }
+            }
+            Json(users_bridge_view(value, &session)).into_response()
+        }
         Err(error) => error.into_response(),
     }
 }

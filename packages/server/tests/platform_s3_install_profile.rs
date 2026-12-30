@@ -469,12 +469,13 @@ async fn migration_v7_to_v8_idempotent_rollback_and_old_program_schema_ahead() {
         .await
         .unwrap();
     assert_eq!(report.from_version, 7);
-    assert_eq!(report.to_version, 10);
-    assert_eq!(report.applied, vec![8, 9, 10]);
-    assert_eq!(PLATFORM_SCHEMA_VERSION, 10);
+    assert_eq!(report.to_version, 11);
+    assert_eq!(report.applied, vec![8, 9, 10, 11]);
+    assert_eq!(PLATFORM_SCHEMA_VERSION, 11);
     for table in [
         "instance_settings",
         "account_totp",
+        "account_action_tokens",
         "login_throttle",
         "login_challenges",
     ] {
@@ -540,14 +541,14 @@ async fn migration_v7_to_v8_idempotent_rollback_and_old_program_schema_ahead() {
     let again = apply_migrations(&mut client, PLATFORM_MIGRATIONS)
         .await
         .unwrap();
-    assert_eq!(again.from_version, 10);
-    assert_eq!(again.to_version, 10);
+    assert_eq!(again.from_version, 11);
+    assert_eq!(again.to_version, 11);
     assert!(again.applied.is_empty());
 
-    // 旧 v7 程序（仅知迁移 1–7）遇 schema 10 以 platform.schema-ahead 拒绝。
+    // 旧 v7 程序（仅知迁移 1–7）遇更新的 schema 11 以 platform.schema-ahead 拒绝。
     let ahead = apply_migrations(&mut client, &PLATFORM_MIGRATIONS[..7])
         .await
-        .expect_err("old v7 program must reject schema 10");
+        .expect_err("old v7 program must reject newer schema");
     assert_eq!(ahead.code, "platform.schema-ahead");
     drop(client);
 
@@ -607,7 +608,7 @@ async fn fresh_empty_database_has_no_instance_settings_before_setup() {
     let report = apply_migrations(&mut client, PLATFORM_MIGRATIONS)
         .await
         .unwrap();
-    assert_eq!(report.to_version, 10);
+    assert_eq!(report.to_version, 11);
     assert_eq!(table_count(&client, "instance_settings").await, 0);
     assert_eq!(table_count(&client, "login_throttle").await, 0);
     assert_eq!(table_count(&client, "login_challenges").await, 0);
@@ -1555,7 +1556,7 @@ async fn backup_v4_25_tables_verify_restore_and_legacy_backups_migrate_to_v8() {
     assert!(ok, "v4 备份失败：{stderr}\n{stdout}");
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["manifest"]["formatVersion"], 5);
-    assert_eq!(report["manifest"]["platform"]["schemaVersion"], 10);
+    assert_eq!(report["manifest"]["platform"]["schemaVersion"], 11);
     assert_eq!(report["manifest"]["includes"]["appPackages"], true);
     assert!(report["manifest"]["appData"].is_object());
     assert!(backup_dir.join("app-data.enc").is_file());
@@ -1570,7 +1571,7 @@ async fn backup_v4_25_tables_verify_restore_and_legacy_backups_migrate_to_v8() {
     assert!(ok, "v4 离线校验失败：{stderr}\n{stdout}");
     let verify: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(verify["formatVersion"], 5);
-    assert_eq!(verify["platform"]["schemaVersion"], 10);
+    assert_eq!(verify["platform"]["schemaVersion"], 11);
     let tables = verify["platform"]["tables"].as_object().unwrap();
     assert_eq!(tables.len(), 25, "v5 platform.enc 必须为 25 表");
     assert!(tables.contains_key("instance_settings"));
@@ -1609,7 +1610,7 @@ async fn backup_v4_25_tables_verify_restore_and_legacy_backups_migrate_to_v8() {
     assert!(ok, "v4 整实例恢复失败：{stderr}\n{stdout}");
     let restored: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(restored["formatVersion"], 5);
-    assert_eq!(restored["platform"]["schemaVersion"], 10);
+    assert_eq!(restored["platform"]["schemaVersion"], 11);
     let target_client = connect(target_db.app_url()).await;
     assert_eq!(
         target_client
@@ -1679,8 +1680,8 @@ async fn backup_v4_25_tables_verify_restore_and_legacy_backups_migrate_to_v8() {
         .await
         .unwrap();
     assert_eq!(migrated.from_version, 2);
-    assert_eq!(migrated.to_version, 10);
-    assert_eq!(migrated.applied, vec![3, 4, 5, 6, 7, 8, 9, 10]);
+    assert_eq!(migrated.to_version, 11);
+    assert_eq!(migrated.applied, vec![3, 4, 5, 6, 7, 8, 9, 10, 11]);
     let v1_tables: i64 = v1_restore_client
         .query_one(
             "SELECT count(*)::bigint FROM information_schema.tables
@@ -1785,8 +1786,8 @@ async fn backup_v4_25_tables_verify_restore_and_legacy_backups_migrate_to_v8() {
         .await
         .unwrap();
     assert_eq!(migrated.from_version, 7);
-    assert_eq!(migrated.to_version, 10);
-    assert_eq!(migrated.applied, vec![8, 9, 10]);
+    assert_eq!(migrated.to_version, 11);
+    assert_eq!(migrated.applied, vec![8, 9, 10, 11]);
     let inserted: (String, Option<String>, bool) = {
         let row = v7_restore_client
             .query_one(

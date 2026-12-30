@@ -145,6 +145,15 @@ non-instance-admins.
   record to `data/ops/notifications.jsonl` (0600, capped history; skipped when SMTP or recipient
   is unconfigured, failed when delivery fails). Console → Settings → Mail lists the latest
   notification records; success/failure notification never changes the original backup result.
+- Account emails: creating an account (Admin API or the Users plugin) can include an optional
+  email; the host issues a one-time, time-limited invite/set-password token and sends a link
+  to `/login?reset=<token>`. The login page has "Forgot password?" → `POST
+  /api/auth/password-reset/request` (generic response, rate-limited, sends to the account email
+  only) and the same reset form consumes the token via `POST /api/auth/password-reset/confirm`
+  (token hashes only in `hivepost_platform.account_action_tokens`, single use, 30 min for resets
+  / 7 days for invites; success revokes existing sessions and invalidates other tokens).
+  Upgrade events (`system.upgrade.available/succeeded/failed/rollback`) on the event bus are
+  dispatched to the notification subscriber (email to the notification address).
 
 ### Backup and restore
 
@@ -277,7 +286,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 - 控制台「设置 → 邮件」保存宿主 SMTP 发件服务：服务器地址/端口、加密方式（不加密 / STARTTLS / SSL-TLS）、可选用户名与密码（AUTH PLAIN / LOGIN）、发件人地址与发件人名称，以及可选的「通知接收邮箱」。密码保存在 `data/console/settings.json`（Unix 上 0600），接口只返回 `passwordSet` 不回显密码，错误与审计也不含密码；保存时留空口令保持不变，清空用户名会同时清除口令。
 - 「发送测试邮件」调用 `POST /api/console/smtp/test`（仅实例管理员 + CSRF），用已保存配置发出纯文本测试邮件（主题带当前站点名），用于先验证连通性、加密与认证。
-- 定时备份失败通知：填写通知接收邮箱后，系统定时备份失败时会通过已保存的 SMTP 配置自动发信（主题带站点名，正文含错误码与处理建议），无论成功、跳过或失败都会向 `data/ops/notifications.jsonl` 追加脱敏记录（0600、限制历史长度，不含口令）；控制台「最近通知」展示最近 10 条。通知结果不影响定时备份本身的错误码与备份状态。后续成员邀请与口令重置通知复用同一发件服务。
+- 定时备份失败通知：填写通知接收邮箱后，系统定时备份失败时会通过已保存的 SMTP 配置自动发信（主题带站点名，正文含错误码与处理建议），无论成功、跳过或失败都会向 `data/ops/notifications.jsonl` 追加脱敏记录（0600、限制历史长度，不含口令）；控制台「最近通知」展示最近 10 条。通知结果不影响定时备份本身的错误码与备份状态。
+- 账号邮件：创建账号（平台管理接口或用户管理插件）可附带可选邮箱，宿主签发一次性限时邀请/设置口令令牌并向该邮箱发送 `/login?reset=<令牌>` 链接；登录页「忘记密码？」调用 `POST /api/auth/password-reset/request`（统一提示防枚举、按标识与来源 IP 限速、仅发往账号绑定邮箱），重置表单通过 `POST /api/auth/password-reset/confirm` 消费令牌（库中仅存 SHA-256 哈希于 `account_action_tokens`，单次使用，重置 30 分钟 / 邀请 7 天有效；成功会撤销既有会话并作废其余令牌）。事件总线上的升级事件（`system.upgrade.available/succeeded/failed/rollback`）由订阅者向通知接收邮箱发送邮件。
 
 ### 备份与恢复
 

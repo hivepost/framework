@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 10;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 11;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -881,6 +881,25 @@ CREATE UNIQUE INDEX IF NOT EXISTS accounts_email_ci_unique
     ON hivepost_platform.accounts (lower(email)) WHERE email <> '';
 "#;
 
+/// 迁移 11：账号一次性动作令牌（邀请设置口令 / 忘记口令重置）。
+/// 只存令牌哈希（SHA-256 hex），不存明文；临时认证表不启用工作区 RLS，不进平台备份清单
+/// （与 `login_challenges` 同类临时运维表）。
+const MIGRATION_0011_SQL: &str = r#"
+CREATE TABLE hivepost_platform.account_action_tokens (
+    id BIGINT GENERATED ALWAYS AS IDENTITY PRIMARY KEY,
+    account_id TEXT NOT NULL REFERENCES hivepost_platform.accounts(id) ON DELETE CASCADE,
+    purpose TEXT NOT NULL CHECK (purpose IN ('invite', 'password_reset')),
+    token_hash TEXT NOT NULL UNIQUE CHECK (length(token_hash) = 64),
+    expires_at TIMESTAMPTZ NOT NULL,
+    used_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX account_action_tokens_account_purpose_idx
+    ON hivepost_platform.account_action_tokens (account_id, purpose);
+CREATE INDEX account_action_tokens_expires_idx
+    ON hivepost_platform.account_action_tokens (expires_at);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -931,6 +950,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 10,
         name: "platform_account_email",
         sql: MIGRATION_0010_SQL,
+    },
+    Migration {
+        version: 11,
+        name: "platform_account_action_tokens",
+        sql: MIGRATION_0011_SQL,
     },
 ];
 

@@ -599,10 +599,12 @@
     };
     if (action === 'create') {
       if (!username || !params.password || !params.role) return null;
+      var createRows = [['用户名', username], ['角色', roleLabelOf(params.role)], ['初始密码', '••••••••（已隐藏）']];
+      if (params.email) createRows.push(['邀请邮箱', String(params.email)]);
       return {
         title: '创建账号',
-        desc: '将在本站创建新账号；创建后该账号可立即用所设密码登录。',
-        rows: [['用户名', username], ['角色', roleLabelOf(params.role)], ['初始密码', '••••••••（已隐藏）']],
+        desc: params.email ? '将在本站创建新账号，并向填写的邮箱发送一次性邀请/设置口令链接。' : '将在本站创建新账号；创建后该账号可立即用所设密码登录。',
+        rows: createRows,
         confirmText: '创建账号'
       };
     }

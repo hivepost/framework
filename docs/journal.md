@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-2y 通知补全：账号邀请 / 忘记口令重置 / 升级事件通知
+- 做了什么：平台迁移 v11 新增 `account_action_tokens`（仅存 SHA-256 令牌哈希，约定 30 分钟重置 / 7 天邀请，单次使用；临时认证表不进备份清单）；`auth.rs` 的 `create_account` 支持可选邮箱（校验+唯一）并新增 `issue_account_action_token` / `complete_account_action_token`（重发/再次申请作废旧令牌，确认后撤销既有会话、作废其余令牌并写 `account.password.reset` 审计）；`notify.rs` 增 `notify_recipient` 与邀请/重置/升级通知邮件（收件人为账号邮箱或通知接收邮箱）；`events.rs` 订阅 `system.upgrade.*` 事件发升级通知；`web.rs` 新增公开接口 `POST /api/auth/password-reset/request`（统一提示防枚举 + 恢复限速器限速）与 `POST /api/auth/password-reset/confirm`，创建账号带邮箱时发送邀请；登录页新增「忘记密码？」申请表单与 `/login?reset=<令牌>` 设置新口令表单；控制台 `users.manage` 与内置 user-admin 插件创建设置邮箱字段并触发邀请；README 中英同步。
+- 验证：集成测试 `account_invite_password_reset_and_upgrade_notifications`（创建带邮箱账号→邀请邮件与审计→弱口令拒绝→令牌设置新口令并校验旧口令失效/令牌单次/明文不落库→按邮箱/用户名申请重置、未知标识同提示不发信、重发作废旧令牌→升级事件发信且通知日志记录）；schema 版本断言同步到 v11；`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`node --check login.js/console.js`、`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：界面中英（控制台/登录/安装 + 工作区）。
+
 ## 2026-12-30 · 1D-2x 扩展页来源/验签/权限/卸载 UI（走实例管理接口）
 - 做了什么：`console.js` 扩展页重做插件卡片：展示来源徽标（官方内置/市场/侧载/自建）、验签徽标（已验签/未验签）、判定与发布者、SHA-256 摘要、自动更新状态、下架记录/安全公告/功能受限提示；折叠式「权限与授权」面板列出清单声明的每项权限（id、说明、已授予/已授予（仅一次）/已拒绝/未授予）与授予/拒绝/撤销按钮；已安装插件新增带确认对话框的卸载（说明撤销所有工作区启用/授权并保留数据）；安装/启停/权限/卸载与 Agent 工作台重试统一走 `/api/platform/admin/plugins/*`（仅实例管理员 + 实例级审计）；`console.css` 增权限面板样式；README 中英同步。
 - 验证：`node --check console.js`、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`xtask verify-template`、模块边界门禁、`git diff --check` 通过；底层权限/卸载/审计行为沿用既有 `platform_s3_web_governance` 集成测试。
