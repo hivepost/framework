@@ -5,9 +5,10 @@ use crate::app_run::{AppRunExtension, AppRunRequest, AppRunSession};
 use crate::backup::{BackupDomain, BackupExport, BackupFileSummary, BackupUnlockInputs};
 use crate::bundle::{validate_patch_rows, BundleManifest, PatchRows};
 use crate::capability::{
-    CapabilityActionView, CapabilityCaller, CapabilityCatalogView, CapabilityExecutionResult,
-    CapabilityInvocationDetail, CapabilityInvocationRequest, CapabilityInvocationStatus,
-    CapabilityInvocationView,
+    CapabilityActionView, CapabilityCaller, CapabilityCatalogView, CapabilityEventCatalogView,
+    CapabilityEventView, CapabilityExecutionResult, CapabilityInvocationDetail,
+    CapabilityInvocationRequest, CapabilityInvocationStatus, CapabilityInvocationView,
+    EventDeliveryOutcome,
 };
 use crate::error::KernelError;
 use crate::event_log::{EventLog, Fact};
@@ -1433,6 +1434,27 @@ impl Kernel {
         sources_dir: PathBuf,
         host: HostProfile,
     ) -> Result<Self, KernelError> {
+        let mut kernel = Self::open_projection(data_dir, sources_dir, host)?;
+        kernel.ensure_host_advertisement()?;
+        Ok(kernel)
+    }
+
+    /// 只读投影构造（跨进程事件分发等只读场景）：打开并校验事件日志与状态版本，
+    /// 但不追加宿主能力声明等任何事实；调用方不得执行会写事实的操作
+    /// （事件分发配合 `run_app_with(..., record_facts = false)` 使用）。
+    pub fn open_read_only(
+        data_dir: PathBuf,
+        sources_dir: PathBuf,
+        host: HostProfile,
+    ) -> Result<Self, KernelError> {
+        Self::open_projection(data_dir, sources_dir, host)
+    }
+
+    fn open_projection(
+        data_dir: PathBuf,
+        sources_dir: PathBuf,
+        host: HostProfile,
+    ) -> Result<Self, KernelError> {
         let log = EventLog::open(&data_dir)?;
         // 降级保护：数据状态版本高于当前程序支持的版本时拒绝打开，避免旧程序静默忽略新事实。
         if let Some(version) = data_state_version(log.facts()) {
@@ -1449,7 +1471,7 @@ impl Kernel {
             .parent()
             .map(|parent| parent.join("bundles"))
             .unwrap_or_else(|| sources_dir.join("bundles"));
-        let mut kernel = Self {
+        Ok(Self {
             data_dir,
             sources_dir,
             bundles_dir,
@@ -1470,9 +1492,7 @@ impl Kernel {
             backup_domains: Vec::new(),
             state_audits: Vec::new(),
             identity_signer: None,
-        };
-        kernel.ensure_host_advertisement()?;
-        Ok(kernel)
+        })
     }
 
     /// 注入应用运行扩展（ADR 0116）：宿主在构造 `Kernel` 时显式注册产品扩展。
@@ -5919,6 +5939,7 @@ impl Kernel {
             None,
             false,
             false,
+            true,
         )
     }
 
@@ -5938,6 +5959,7 @@ impl Kernel {
             None,
             false,
             false,
+            true,
         )
     }
 
@@ -5959,6 +5981,7 @@ impl Kernel {
             user_id,
             None,
             false,
+            true,
             true,
         )
     }
@@ -6002,6 +6025,7 @@ impl Kernel {
             None,
             false,
             false,
+            true,
         )
     }
 
@@ -6023,6 +6047,7 @@ impl Kernel {
             None,
             false,
             false,
+            true,
         )
     }
 
@@ -6037,6 +6062,7 @@ impl Kernel {
         bridge_password: Option<&str>,
         redact_output: bool,
         workspace_scoped: bool,
+        record_facts: bool,
     ) -> Result<AppRunResult, KernelError> {
         let projected = self.project()?;
         let plugin = projected
@@ -6059,7 +6085,11 @@ impl Kernel {
         self.verify_installed_files(plugin)?;
         plugin.require_remote_entry_ready(self.host.network_available, "app.run")?;
         let read_tier = plugin.require_permission("read-local", "app.run")?;
-        let data_dir = self.ensure_plugin_data_dir(plugin)?;
+        let data_dir = if record_facts {
+            self.ensure_plugin_data_dir(plugin)?
+        } else {
+            None
+        };
         let plugin_dir = self.data_dir.join("plugins").join(plugin_id);
         let canonical_root = fs::canonicalize(&plugin_dir)?;
         let main_path = plugin_dir.join(main_rel);
@@ -6080,19 +6110,21 @@ impl Kernel {
         } else {
             plugin.allowed_host_ops()
         };
-        self.record_permission_used(plugin_id, "read-local", read_tier, "app.run", json!({}))?;
-        if plugin.manifest.runs == "remote-entry" {
-            let net_tier = plugin.require_permission("network", "app.run")?;
-            self.record_permission_used(
-                plugin_id,
-                "network",
-                net_tier,
-                "app.run",
-                json!({
-                    "op": "remote.service",
-                    "target": &plugin.manifest.remote_endpoint,
-                }),
-            )?;
+        if record_facts {
+            self.record_permission_used(plugin_id, "read-local", read_tier, "app.run", json!({}))?;
+            if plugin.manifest.runs == "remote-entry" {
+                let net_tier = plugin.require_permission("network", "app.run")?;
+                self.record_permission_used(
+                    plugin_id,
+                    "network",
+                    net_tier,
+                    "app.run",
+                    json!({
+                        "op": "remote.service",
+                        "target": &plugin.manifest.remote_endpoint,
+                    }),
+                )?;
+            }
         }
         let run_seq = self.log.facts().len() as u64 + 1;
         let run_id = format!("app-{run_seq:06}");
@@ -6195,8 +6227,8 @@ impl Kernel {
         if let Some(session) = &app_run_session {
             session.audit(self)?;
         }
-        let consume_res = if workspace_scoped {
-            // 工作区作用域执行不消耗实例级一次性授权，避免跨工作区影响全局权限状态。
+        let consume_res = if workspace_scoped || !record_facts {
+            // 工作区作用域 / 只读事件投递不消耗实例级一次性授权，避免跨工作区影响全局权限状态。
             Ok(())
         } else {
             self.consume_once_grants_except(plugin_id, "app.run", &reserved_once)
@@ -6209,52 +6241,54 @@ impl Kernel {
         let parsed: Value = serde_json::from_str(&output.output_json)
             .unwrap_or_else(|_| Value::String(output.output_json.clone()));
 
-        let mut payload = if workspace_scoped {
-            // 工作区插件作用域：事实只落元信息，不落 output/hostLogs（防跨工作区/服务端可读泄露）。
-            json!({
-                "pluginId": plugin_id,
-                "workspaceScoped": true,
-                "outputRedacted": true,
-                "config": config,
-                "dataWhere": &plugin.manifest.data.where_,
-                "dataDir": &data_dir,
-            })
-        } else if bridge_requested {
-            // 带桥运行不得把 output/hostLogs 写进 app.ran（可能含正文）；扩展字段由注入会话提供。
-            let mut fields = serde_json::Map::new();
-            fields.insert("pluginId".to_string(), json!(plugin_id));
-            if let Some(session) = &app_run_session {
-                if let Some(Value::Object(extra)) = session.fact_fields() {
-                    for (key, value) in extra {
-                        fields.insert(key, value);
+        if record_facts {
+            let mut payload = if workspace_scoped {
+                // 工作区插件作用域：事实只落元信息，不落 output/hostLogs（防跨工作区/服务端可读泄露）。
+                json!({
+                    "pluginId": plugin_id,
+                    "workspaceScoped": true,
+                    "outputRedacted": true,
+                    "config": config,
+                    "dataWhere": &plugin.manifest.data.where_,
+                    "dataDir": &data_dir,
+                })
+            } else if bridge_requested {
+                // 带桥运行不得把 output/hostLogs 写进 app.ran（可能含正文）；扩展字段由注入会话提供。
+                let mut fields = serde_json::Map::new();
+                fields.insert("pluginId".to_string(), json!(plugin_id));
+                if let Some(session) = &app_run_session {
+                    if let Some(Value::Object(extra)) = session.fact_fields() {
+                        for (key, value) in extra {
+                            fields.insert(key, value);
+                        }
                     }
                 }
+                fields.insert("config".to_string(), json!(config));
+                fields.insert("dataWhere".to_string(), json!(&plugin.manifest.data.where_));
+                fields.insert("dataDir".to_string(), json!(&data_dir));
+                Value::Object(fields)
+            } else {
+                json!({
+                    "pluginId": plugin_id,
+                    "output": parsed,
+                    "hostLogs": output.host_logs,
+                    "config": config,
+                    "dataWhere": &plugin.manifest.data.where_,
+                    "dataDir": &data_dir,
+                })
+            };
+            if redact_output {
+                if let Some(obj) = payload.as_object_mut() {
+                    obj.remove("output");
+                    obj.remove("hostLogs");
+                    obj.insert("capabilityRun".to_string(), json!(true));
+                }
             }
-            fields.insert("config".to_string(), json!(config));
-            fields.insert("dataWhere".to_string(), json!(&plugin.manifest.data.where_));
-            fields.insert("dataDir".to_string(), json!(&data_dir));
-            Value::Object(fields)
-        } else {
-            json!({
-                "pluginId": plugin_id,
-                "output": parsed,
-                "hostLogs": output.host_logs,
-                "config": config,
-                "dataWhere": &plugin.manifest.data.where_,
-                "dataDir": &data_dir,
-            })
-        };
-        if redact_output {
-            if let Some(obj) = payload.as_object_mut() {
-                obj.remove("output");
-                obj.remove("hostLogs");
-                obj.insert("capabilityRun".to_string(), json!(true));
+            if let Some(profile_id) = profile_id {
+                payload["profileId"] = json!(profile_id);
             }
+            self.log.append("app.ran", "user", payload)?;
         }
-        if let Some(profile_id) = profile_id {
-            payload["profileId"] = json!(profile_id);
-        }
-        self.log.append("app.ran", "user", payload)?;
         Ok(AppRunResult {
             plugin_id: plugin_id.to_string(),
             profile_id: profile_id.map(str::to_string),
@@ -7079,8 +7113,261 @@ impl Kernel {
             None,
             true,
             true,
+            true,
         )?;
         Ok(app.output)
+    }
+
+    // ───────────── 事件订阅契约（扩展契约 v2）─────────────
+
+    /// 只读事件订阅目录：已安装插件清单 `events[]` 的订阅声明 + 可用性 / 权限 / 信任结论。
+    pub fn event_catalog(&self) -> Result<CapabilityEventCatalogView, KernelError> {
+        let projected = self.project()?;
+        let registry = self.current_registry()?;
+        let mut subscriptions = Vec::new();
+        for plugin in projected.plugins.values() {
+            for subscription in &plugin.manifest.events {
+                let action = plugin
+                    .manifest
+                    .actions
+                    .iter()
+                    .find(|action| action.id == subscription.action);
+                let executable = plugin.manifest.runs == "local"
+                    && action.is_some_and(|action| {
+                        action.side_effect == "read"
+                            && !action.confirm
+                            && action
+                                .binding
+                                .as_ref()
+                                .map(|binding| binding.entry.as_str())
+                                == Some("app")
+                    });
+                let missing_needs = plugin
+                    .manifest
+                    .missing_required_needs(&self.host.capabilities);
+                let policy_sha = plugin
+                    .artifact_sha256
+                    .as_deref()
+                    .or(plugin.installed_hash.as_deref());
+                let delisted = matches!(plugin.source_type.as_str(), "official" | "market")
+                    && registry
+                        .as_ref()
+                        .map(|registry| {
+                            registry
+                                .active_delist(
+                                    &plugin.manifest.id,
+                                    &plugin.manifest.version,
+                                    policy_sha,
+                                )
+                                .is_some()
+                        })
+                        .unwrap_or(false);
+                let critical_advisory = registry
+                    .as_ref()
+                    .map(|registry| {
+                        registry
+                            .advisories_for(
+                                &plugin.manifest.id,
+                                &plugin.manifest.version,
+                                policy_sha,
+                            )
+                            .into_iter()
+                            .any(|item| item.severity == "critical")
+                    })
+                    .unwrap_or(false);
+                let required = action
+                    .map(|action| Self::capability_required_permissions(plugin, action))
+                    .unwrap_or_default();
+                let missing: Vec<String> = required
+                    .iter()
+                    .filter(|permission| plugin.granted_tier(permission).is_none())
+                    .cloned()
+                    .collect();
+                let denied: Vec<String> = missing
+                    .iter()
+                    .filter(|permission| plugin.denied_permissions.contains(*permission))
+                    .cloned()
+                    .collect();
+                let unavailable_reason = if action.is_none() {
+                    Some("no-action")
+                } else if !executable {
+                    Some("not-readonly")
+                } else if !missing_needs.is_empty() {
+                    Some("host-capability")
+                } else if delisted {
+                    Some("plugin-delisted")
+                } else if critical_advisory {
+                    Some("advisory-blocked")
+                } else if !plugin.enabled {
+                    Some("plugin-disabled")
+                } else if !missing.is_empty() {
+                    Some("missing-permissions")
+                } else {
+                    None
+                };
+                subscriptions.push(CapabilityEventView {
+                    plugin_id: plugin.manifest.id.clone(),
+                    plugin_name: plugin.manifest.name.clone(),
+                    plugin_version: plugin.manifest.version.clone(),
+                    subscription_id: subscription.id.clone(),
+                    event: subscription.event.clone(),
+                    title: subscription.title.clone(),
+                    purpose: subscription.purpose.clone(),
+                    action_id: subscription.action.clone(),
+                    executable,
+                    available: unavailable_reason.is_none(),
+                    unavailable_reason: unavailable_reason.map(str::to_string),
+                    requires_permissions: required,
+                    missing_permissions: missing,
+                    denied_permissions: denied,
+                    source_type: plugin.source_type.clone(),
+                    publisher: plugin.publisher.clone(),
+                    signature_status: plugin.signature_status.clone(),
+                    conclusion: plugin.conclusion.clone(),
+                });
+            }
+        }
+        Ok(CapabilityEventCatalogView {
+            standard_version: crate::acceptance::STANDARD_VERSION.to_string(),
+            subscriptions,
+        })
+    }
+
+    /// 事件投递：按宿主事件 kind 匹配已启用、策略通过且权限已授予的插件订阅声明，
+    /// 以 `{"kind", "atMs", "payload"}` 调用对应的本机只读动作（只读、免确认、app 绑定）。
+    ///
+    /// 投递采用计算型只读运行（不注入宿主副作用注入点、不追加任何内核事实/权限使用记录），
+    /// 因此可在跨进程事件分发（`open_read_only`）中安全执行；不可用/未授权的订阅静默跳过，
+    /// 已尝试的订阅返回结果元信息（输出只记摘要与字节数，不保存正文）。
+    pub fn dispatch_event(
+        &mut self,
+        event_kind: &str,
+        payload: &Value,
+        at_ms: u64,
+    ) -> Result<Vec<EventDeliveryOutcome>, KernelError> {
+        let projected = self.project()?;
+        let mut targets: Vec<(String, String, String, crate::manifest::ActionSpec)> = Vec::new();
+        for plugin in projected.plugins.values() {
+            for subscription in &plugin.manifest.events {
+                if subscription.event != event_kind || !plugin.enabled {
+                    continue;
+                }
+                if !plugin
+                    .manifest
+                    .missing_required_needs(&self.host.capabilities)
+                    .is_empty()
+                {
+                    continue;
+                }
+                let Some(action) = plugin
+                    .manifest
+                    .actions
+                    .iter()
+                    .find(|action| action.id == subscription.action)
+                    .cloned()
+                else {
+                    continue;
+                };
+                if plugin.manifest.runs != "local"
+                    || action.side_effect != "read"
+                    || action.confirm
+                    || action
+                        .binding
+                        .as_ref()
+                        .map(|binding| binding.entry.as_str())
+                        != Some("app")
+                {
+                    continue;
+                }
+                let registry = self.current_registry()?;
+                let policy_sha = plugin
+                    .artifact_sha256
+                    .as_deref()
+                    .or(plugin.installed_hash.as_deref());
+                if check_runtime_policy(
+                    registry.as_ref(),
+                    &plugin.manifest.id,
+                    &plugin.manifest.version,
+                    policy_sha,
+                    &plugin.source_type,
+                    "事件订阅",
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let required = Self::capability_required_permissions(plugin, &action);
+                if required
+                    .iter()
+                    .any(|permission| plugin.require_permission(permission, "事件订阅").is_err())
+                {
+                    continue;
+                }
+                targets.push((
+                    plugin.manifest.id.clone(),
+                    subscription.id.clone(),
+                    action.id.clone(),
+                    action,
+                ));
+            }
+        }
+        targets.sort_by(|left, right| left.0.cmp(&right.0).then(left.1.cmp(&right.1)));
+        let mut outcomes = Vec::with_capacity(targets.len());
+        for (plugin_id, subscription_id, action_id, action) in targets {
+            let started = std::time::Instant::now();
+            let input = json!({
+                "kind": event_kind,
+                "atMs": at_ms,
+                "payload": payload,
+            });
+            let mut outcome = EventDeliveryOutcome {
+                plugin_id: plugin_id.clone(),
+                subscription_id,
+                action_id: action_id.clone(),
+                event: event_kind.to_string(),
+                status: "ok".to_string(),
+                error_code: None,
+                output_sha256: None,
+                output_bytes: None,
+                duration_ms: 0,
+            };
+            if let Err(_message) = crate::capability::validate_input(&action.input, &input) {
+                outcome.status = "failed".to_string();
+                outcome.error_code = Some("event.input-invalid".to_string());
+            } else {
+                let envelope = json!({ "action": action_id, "input": input }).to_string();
+                match self.run_app_with(
+                    &plugin_id,
+                    &envelope,
+                    &json!({}),
+                    None,
+                    "event",
+                    None,
+                    true,
+                    true,
+                    false,
+                ) {
+                    Ok(app) => match serde_json::to_vec(&app.output) {
+                        Ok(bytes) => {
+                            outcome.output_sha256 = Some(crate::digest::content_sha256_hex(&bytes));
+                            outcome.output_bytes = Some(bytes.len() as u64);
+                        }
+                        Err(_) => {
+                            outcome.status = "failed".to_string();
+                            outcome.error_code = Some("event.output-invalid".to_string());
+                        }
+                    },
+                    Err(error) => {
+                        outcome.status = "failed".to_string();
+                        outcome.error_code =
+                            Some(error.code().unwrap_or("event.execution-failed").to_string());
+                    }
+                }
+            }
+            outcome.duration_ms = started.elapsed().as_millis() as u64;
+            outcomes.push(outcome);
+        }
+        Ok(outcomes)
     }
 
     // ───────────── 模型无关能力面（ADR 0073 / P1-C）─────────────
@@ -7621,6 +7908,7 @@ impl Kernel {
             None,
             true,
             false,
+            true,
         ) {
             Ok(result) => result,
             Err(e) => {
@@ -11022,6 +11310,7 @@ impl Kernel {
             Some(bridge_password),
             false,
             false,
+            true,
         )
     }
 }

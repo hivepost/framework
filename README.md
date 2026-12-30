@@ -176,6 +176,20 @@ non-instance-admins.
   success events (`backup.scheduled.succeeded`) are recorded for future subscribers.
   Console → System → Tasks lists built-in tasks, due state, last run, the copy-ready timer
   command and recent events. The legacy `backup-scheduled` command remains supported.
+- Plugin event subscriptions: a plugin manifest may declare `events[]` entries
+  `{ "id": "...", "event": "<kind>", "action": "<action-id>", "title": "...", "purpose": "..." }`
+  (up to 16 per plugin, unique lowercase-hyphen ids) to subscribe to host event-bus kinds from a
+  fixed whitelist (`task.succeeded`, `task.failed`, `backup.scheduled.succeeded`,
+  `backup.scheduled.failed`, `system.upgrade.available/succeeded/failed/rollback`). The referenced
+  action must be declared in `actions[]` and be read-only (`sideEffect: "read"`, `confirm: false`,
+  `binding.entry: "app"`). When a matching event is published, the host invokes the action with
+  `{"kind", "atMs", "payload"}` only if the plugin is enabled, passes policy checks and has the
+  required permissions granted; execution uses a read-only projection (no kernel facts written, no
+  side-effect host ops) and records delivery metadata plus output digest/bytes in
+  `data/ops/event-deliveries.json` (0600 on Unix, atomic, latest 100; never output bodies).
+  Console → System → Events shows the host event whitelist, subscription availability/permission
+  gaps and recent deliveries. Built-in sample plugin `task-receipt` subscribes to `task.succeeded`
+  and `task.failed`.
 
 ### Mail (SMTP)
 
@@ -339,6 +353,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 - 通用宿主任务调度不常驻守护进程：外部系统定时器调用 `hivepost-server-ops task-run --site-dir <站点> --password-file <口令文件> --due-only`（或 `--data-dir <目录> --database-url <连接串>`），由宿主按内置任务的间隔与最近运行记录只执行到期任务；`--task <id>` 可显式执行单个任务（同时带 `--due-only` 时仍先判断是否到期）。
 - 内置任务：`backup.scheduled`（沿用控制台「设置 → 备份」的计划与保留份数，调用既有定时备份执行逻辑）与 `notifications.compact`（每天把通知日志整理为最近 200 条）。每次运行写入 `data/ops/task-runs.json`（0600）并向宿主事件总线发布 `task.succeeded` / `task.failed` 事件（`data/ops/events.jsonl`，限长压缩）；`backup.scheduled.failed` 事件由订阅者发送失败通知邮件，`backup.scheduled.succeeded` 事件供后续订阅者使用。控制台「系统 → 任务」展示内置任务、到期状态、最近运行、可复制的定时器命令与最近事件；旧 `backup-scheduled` 命令继续可用。
+- 插件事件订阅：插件清单可声明 `events[]` 项 `{ "id": "...", "event": "<kind>", "action": "<动作 id>", "title": "...", "purpose": "..." }`（每插件最多 16 项，id 为小写字母/数字/连字符且唯一），只能订阅宿主事件白名单（`task.succeeded`、`task.failed`、`backup.scheduled.succeeded`、`backup.scheduled.failed`、`system.upgrade.available/succeeded/failed/rollback`）；引用的动作必须在 `actions[]` 中声明且为只读、免确认、app 绑定（`sideEffect: "read"`、`confirm: false`、`binding.entry: "app"`）。匹配事件发布时，仅当插件已启用、通过发布策略检查且所需权限已授予，宿主才以 `{"kind", "atMs", "payload"}` 调用该动作；投递以只读投影执行（不写内核事实、不注入副作用宿主操作），并把元信息与输出摘要/字节数记入 `data/ops/event-deliveries.json`（Unix 0600、原子写、最多 100 条，不保存输出正文）。控制台「系统 → 事件」展示宿主事件白名单、订阅可用性/权限缺口与最近投递；内置示例插件 `task-receipt` 订阅 `task.succeeded` 与 `task.failed`。
 
 ### 邮件（SMTP）
 

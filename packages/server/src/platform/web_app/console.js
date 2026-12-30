@@ -18,6 +18,7 @@
     tools: { title: '工具', section: '管理' },
     settings: { title: '设置', section: '系统' },
     tasks: { title: '任务', section: '系统' },
+    events: { title: '事件', section: '系统' },
     health: { title: '站点健康', section: '系统' },
     audit: { title: '审计', section: '系统' }
   };
@@ -37,6 +38,7 @@
     audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.2 2.8 7.2 7 9 4.2-1.8 7-4.8 7-9V6z"/><path d="M9 12h6M9 9h6M9 15h4"/></svg>',
     health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
     tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    events: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a8 8 0 0 1 16 0"/><path d="M7.5 11a4.5 4.5 0 0 1 9 0"/><circle cx="12" cy="11" r="1.4"/><path d="M12 13v7"/></svg>',
     tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
@@ -75,6 +77,8 @@
     healthError: '',
     tasks: null,
     tasksError: '',
+    events: null,
+    eventsError: '',
     audit: null,
     auditAction: '',
     auditError: '',
@@ -252,6 +256,7 @@
   }
   async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
   async function loadTasks() { state.tasks = await api('GET', '/api/console/tasks'); }
+  async function loadEvents() { state.events = await api('GET', '/api/console/events'); }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
     params.set('limit', '50');
@@ -303,6 +308,10 @@
       else if (route === 'tasks') {
         state.tasksError = '';
         await loadTasks();
+      }
+      else if (route === 'events') {
+        state.eventsError = '';
+        await loadEvents();
       }
       else if (route === 'audit') {
         state.auditError = '';
@@ -359,7 +368,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -461,6 +470,7 @@
     if (state.route === 'tools') return viewTools();
     if (state.route === 'settings') return viewSettings();
     if (state.route === 'tasks') return viewTasks();
+    if (state.route === 'events') return viewEvents();
     if (state.route === 'health') return viewHealth();
     if (state.route === 'audit') return viewAudit();
     return viewOverview();
@@ -959,6 +969,142 @@
     return wrap;
   }
 
+  /* -------------------- 视图：事件 -------------------- */
+
+  async function refreshEvents() {
+    state.eventsError = '';
+    try {
+      await loadEvents();
+    } catch (err) {
+      state.events = null;
+      state.eventsError = err && err.message ? err.message : String(err);
+    }
+    render();
+  }
+
+  function eventStatusInfo(status) {
+    if (status === 'ok') return ['成功', 'ok'];
+    if (status === 'failed') return ['失败', 'err'];
+    return [status || '—', 'muted'];
+  }
+
+  function viewEvents() {
+    var wrap = h('div', null, pageHead('系统', '事件', '宿主事件总线与插件事件订阅声明：事件发布后由宿主调用已授权的只读动作并记录投递结果。'));
+    if (state.eventsError) wrap.appendChild(h('div', { class: 'notice error', text: state.eventsError }));
+    var data = state.events;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在读取事件…'));
+      return wrap;
+    }
+    var hostEvents = data.hostEvents || [];
+    var subscriptions = data.subscriptions || [];
+    var deliveries = data.deliveries || [];
+
+    var hostCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '宿主事件' }),
+        h('span', { class: 'badge muted', text: hostEvents.length + ' 种' })
+      ),
+      h('p', { class: 'card-desc', text: '宿主事件总线可被插件订阅的系统事件白名单（清单 events[] 只能订阅这些事件）。' })
+    );
+    var hostList = h('div', { class: 'item-list' });
+    hostEvents.forEach(function (ev) {
+      hostList.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('h3', { class: 'item-title mono', text: ev.kind }),
+            h('span', { class: 'item-meta', text: ev.title || '' })
+          ),
+          ev.purpose ? h('p', { class: 'item-desc', text: ev.purpose }) : null
+        )
+      ));
+    });
+    hostCard.appendChild(hostList);
+    wrap.appendChild(hostCard);
+
+    var subCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '插件事件订阅' }),
+        h('span', { class: 'badge muted', text: subscriptions.length + ' 项' })
+      ),
+      h('p', { class: 'card-desc', text: '来自已安装插件清单的 events[]：事件发布时宿主以 {"kind","atMs","payload"} 调用声明的只读动作；插件需已启用并授予对应权限。' })
+    );
+    if (!subscriptions.length) {
+      subCard.appendChild(h('div', { class: 'empty', text: '已安装插件尚未声明任何事件订阅（events[]）。' }));
+    } else {
+      subscriptions.forEach(function (sub) {
+        var available = Boolean(sub.available);
+        subCard.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-icon', text: (sub.title || sub.subscriptionId || '?').charAt(0) }),
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: sub.title || sub.subscriptionId }),
+              h('span', { class: 'item-meta', text: sub.pluginName + ' v' + sub.pluginVersion + ' · ' + sub.subscriptionId }),
+              h('span', { class: 'badge mono', text: sub.event }),
+              available
+                ? h('span', { class: 'badge ok', text: '可用' })
+                : h('span', { class: 'badge muted', text: '不可用：' + toolUnavailableLabel(sub.unavailableReason) })
+            ),
+            sub.purpose ? h('p', { class: 'item-desc', text: sub.purpose }) : null,
+            (sub.requiresPermissions && sub.requiresPermissions.length)
+              ? h('p', { class: 'help', text: '处理动作：' + sub.actionId + ' · 需要权限 ' + sub.requiresPermissions.join('、') })
+              : h('p', { class: 'help', text: '处理动作：' + sub.actionId }),
+            (sub.missingPermissions && sub.missingPermissions.length)
+              ? h('p', { class: 'item-desc', text: '缺少已授予权限：' + sub.missingPermissions.join('、') })
+              : null
+          )
+        ));
+      });
+    }
+    wrap.appendChild(subCard);
+
+    var deliveryCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '最近投递' }),
+        h('span', { class: 'badge muted', text: deliveries.length + ' 条' })
+      ),
+      h('p', { class: 'card-desc', text: '最近 50 条事件投递记录（最新在前）；只记元信息与输出摘要，不保存输出正文。' })
+    );
+    if (!deliveries.length) {
+      deliveryCard.appendChild(h('div', { class: 'empty', text: '暂无事件投递记录。' }));
+    } else {
+      var tbody = h('tbody');
+      deliveries.forEach(function (item) {
+        var info = eventStatusInfo(item.status);
+        var resultText = item.status === 'ok'
+          ? ((item.outputBytes != null ? item.outputBytes + ' B' : '—') + (item.outputSha256 ? ' · ' + item.outputSha256.slice(0, 12) : ''))
+          : (item.errorCode || '—');
+        tbody.appendChild(h('tr', null,
+          h('td', { class: 'mono', text: formatTimestamp(item.atMs) }),
+          h('td', { class: 'mono', text: item.eventKind || '—' }),
+          h('td', null,
+            h('div', { text: item.pluginId || '—' }),
+            h('div', { class: 'mono', text: item.subscriptionId || '—' })
+          ),
+          h('td', { class: 'mono', text: item.actionId || '—' }),
+          h('td', null, h('span', { class: 'badge ' + info[1], text: info[0] })),
+          h('td', { class: 'mono', text: resultText })
+        ));
+      });
+      deliveryCard.appendChild(h('div', { class: 'table-wrap' },
+        h('table', { class: 'facts' },
+          h('thead', null, h('tr', null,
+            h('th', { text: '时间' }), h('th', { text: '事件' }), h('th', { text: '插件 / 订阅' }),
+            h('th', { text: '动作' }), h('th', { text: '状态' }), h('th', { text: '结果' })
+          )),
+          tbody
+        )
+      ));
+    }
+    deliveryCard.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '投递由事件发布方进程以只读投影执行，不写入内核事实日志' }),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn btn-sm', type: 'button', text: '刷新事件', onclick: refreshEvents })
+    ));
+    wrap.appendChild(deliveryCard);
+    return wrap;
+  }
+
   /* -------------------- 视图：站点健康 -------------------- */
 
   async function refreshHealth() {
@@ -1081,7 +1227,9 @@
       'plugin-delisted': '插件已下架',
       'advisory-blocked': '安全公告已阻止',
       'plugin-disabled': '插件已停用',
-      'missing-permissions': '缺少插件权限授权'
+      'missing-permissions': '缺少插件权限授权',
+      'no-action': '缺少处理动作',
+      'not-readonly': '处理动作须只读且免确认'
     };
     return map[reason] || reason || '不可用';
   }

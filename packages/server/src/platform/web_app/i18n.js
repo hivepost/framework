@@ -1260,6 +1260,26 @@
     '读取最近定时备份状态与已有备份摘要列表（不含口令或密钥）。': 'Read the latest scheduled backup status and the summary list of existing backups (no passwords or keys).',
     '列出站点账号': 'List site accounts',
     '读取站点账号列表、实例管理员标记与工作区角色（不含口令、会话或令牌）。': 'Read site accounts with instance-admin flags and workspace roles (no passwords, sessions or tokens).',
+    /* 事件页（事件订阅契约） */
+    '事件': 'Events',
+    '宿主事件总线与插件事件订阅声明：事件发布后由宿主调用已授权的只读动作并记录投递结果。': 'Host event bus and plugin event subscriptions: when an event is published the host invokes the authorized read-only action and records the delivery.',
+    '正在读取事件…': 'Loading events…',
+    '宿主事件': 'Host events',
+    '宿主事件总线可被插件订阅的系统事件白名单（清单 events[] 只能订阅这些事件）。': 'Whitelist of host event-bus kinds plugins can subscribe to (manifest events[] may only subscribe to these).',
+    '插件事件订阅': 'Plugin event subscriptions',
+    '来自已安装插件清单的 events[]：事件发布时宿主以 {"kind","atMs","payload"} 调用声明的只读动作；插件需已启用并授予对应权限。': 'From events[] in installed plugin manifests: when an event is published the host calls the declared read-only action with {"kind","atMs","payload"}; the plugin must be enabled with its permissions granted.',
+    '已安装插件尚未声明任何事件订阅（events[]）。': 'No installed plugin declares event subscriptions (events[]).',
+    '处理动作：{action}': 'Handler action: {action}',
+    '处理动作：{action} · 需要权限 {list}': 'Handler action: {action} · requires permissions {list}',
+    '最近投递': 'Recent deliveries',
+    '最近 50 条事件投递记录（最新在前）；只记元信息与输出摘要，不保存输出正文。': 'Latest 50 event deliveries (newest first); metadata and output digests only, never output bodies.',
+    '暂无事件投递记录。': 'No event deliveries yet.',
+    '刷新事件': 'Refresh events',
+    '投递由事件发布方进程以只读投影执行，不写入内核事实日志': 'Deliveries run in the publishing process with a read-only projection and never write kernel facts',
+    '{n} 种': '{n} kinds',
+    '缺少处理动作': 'Missing handler action',
+    '处理动作须只读且免确认': 'Handler action must be read-only without confirmation',
+    '插件 / 订阅': 'Plugin / subscription',
   };
 
   var lang = 'zh';

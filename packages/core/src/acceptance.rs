@@ -36,6 +36,7 @@ const KNOWN_MANIFEST_KEYS: &[&str] = &[
     "backgroundJobs",
     "actions",
     "publicPages",
+    "events",
 ];
 
 const CODE_EXTENSIONS: &[&str] = &[

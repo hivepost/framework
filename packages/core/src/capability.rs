@@ -130,6 +130,58 @@ pub struct CapabilityCatalogView {
     pub actions: Vec<CapabilityActionView>,
 }
 
+/// 事件订阅目录里的单项：声明字段 + 当前可用性/权限/信任信息。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityEventView {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+    pub subscription_id: String,
+    pub event: String,
+    pub title: String,
+    pub purpose: String,
+    pub action_id: String,
+    pub executable: bool,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub requires_permissions: Vec<String>,
+    pub missing_permissions: Vec<String>,
+    pub denied_permissions: Vec<String>,
+    pub source_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    pub signature_status: String,
+    pub conclusion: String,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityEventCatalogView {
+    pub standard_version: String,
+    pub subscriptions: Vec<CapabilityEventView>,
+}
+
+/// 一次事件投递的结果（只记元信息与输出摘要，不保存输出正文）。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EventDeliveryOutcome {
+    pub plugin_id: String,
+    pub subscription_id: String,
+    pub action_id: String,
+    pub event: String,
+    /// `ok` | `failed`
+    pub status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error_code: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_sha256: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub output_bytes: Option<u64>,
+    pub duration_ms: u64,
+}
+
 /// 内核能力调用请求（HTTP / napi / MCP 在入口构造调用者，内核不信任入口提供的 userId）。
 #[derive(Debug, Clone)]
 pub struct CapabilityInvocationRequest {

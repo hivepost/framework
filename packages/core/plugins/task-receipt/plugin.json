@@ -1,0 +1,60 @@
+{
+  "schema": 1,
+  "id": "task-receipt",
+  "name": "官方事件样例 · 任务回执",
+  "version": "0.1.0",
+  "runs": "local",
+  "hostVersion": ">=0.3.0",
+  "needs": {
+    "js-runtime": "required",
+    "crypto-sha256": "required"
+  },
+  "data": {
+    "where": "local-vault",
+    "operator": null
+  },
+  "permissions": [
+    { "id": "read-local", "why": "事件订阅动作：只读取宿主投递的任务事件信封并计算摘要，不访问文件、网络或其他数据。" }
+  ],
+  "requires": [],
+  "keeps": ["task-receipt"],
+  "main": "app/index.js",
+  "actions": [
+    {
+      "id": "record-task-event",
+      "title": "生成任务事件回执",
+      "purpose": "读取宿主计划任务的成功/失败事件信封，返回事件类型、任务 id 与摘要",
+      "permission": "read-local",
+      "input": {
+        "type": "object",
+        "required": ["kind", "atMs", "payload"],
+        "additionalProperties": false,
+        "properties": {
+          "kind": { "type": "string", "minLength": 1, "maxLength": 64 },
+          "atMs": { "type": "integer", "minimum": 0 },
+          "payload": { "type": "object" }
+        }
+      },
+      "output": { "type": "object" },
+      "sideEffect": "read",
+      "confirm": false,
+      "binding": { "entry": "app" }
+    }
+  ],
+  "events": [
+    {
+      "id": "task-succeeded",
+      "event": "task.succeeded",
+      "action": "record-task-event",
+      "title": "任务成功回执",
+      "purpose": "宿主计划任务成功完成时生成回执摘要"
+    },
+    {
+      "id": "task-failed",
+      "event": "task.failed",
+      "action": "record-task-event",
+      "title": "任务失败回执",
+      "purpose": "宿主计划任务执行失败时生成回执摘要"
+    }
+  ]
+}

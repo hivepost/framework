@@ -46,6 +46,48 @@ pub const PUBLIC_PAGE_PREFIX: &str = "/p/";
 pub const MAX_PUBLIC_PAGES_PER_PLUGIN: usize = 8;
 const PUBLIC_PAGE_PATH_MAX_CHARS: usize = 128;
 const PUBLIC_PAGE_TITLE_MAX_CHARS: usize = 60;
+/// 单个插件最多声明的事件订阅数量。
+pub const MAX_EVENTS_PER_PLUGIN: usize = 16;
+
+/// 宿主事件总线上可被插件订阅的系统事件（kind, title, purpose）。
+/// 插件清单 `events[]` 只能订阅这张白名单里的事件，避免伪造/监听未声明事件。
+pub const HOST_EVENT_KINDS: &[(&str, &str, &str)] = &[
+    ("task.succeeded", "任务执行成功", "宿主计划任务成功完成"),
+    ("task.failed", "任务执行失败", "宿主计划任务执行失败"),
+    (
+        "backup.scheduled.succeeded",
+        "定时备份成功",
+        "定时备份创建并校验成功",
+    ),
+    (
+        "backup.scheduled.failed",
+        "定时备份失败",
+        "定时备份失败并记录失败状态",
+    ),
+    (
+        "system.upgrade.available",
+        "发现可用更新",
+        "更新系统发现新版本",
+    ),
+    ("system.upgrade.succeeded", "系统升级成功", "系统升级完成"),
+    ("system.upgrade.failed", "系统升级失败", "系统升级失败"),
+    (
+        "system.upgrade.rollback",
+        "系统升级回滚",
+        "系统升级失败后自动回滚",
+    ),
+];
+
+pub fn host_event_kind_known(kind: &str) -> bool {
+    HOST_EVENT_KINDS.iter().any(|(known, _, _)| *known == kind)
+}
+
+pub fn host_event_meta(kind: &str) -> Option<(&'static str, &'static str)> {
+    HOST_EVENT_KINDS
+        .iter()
+        .find(|(known, _, _)| *known == kind)
+        .map(|(_, title, purpose)| (*title, *purpose))
+}
 
 /// 插件可在清单里声明的「能力角色」（`provides`）：宿主按角色发现可替换的插件实现。
 /// 第一版角色：
@@ -224,6 +266,27 @@ pub struct Manifest {
     /// 声明后必须同时声明 `needs.public-entry`（按既有映射同时声明 `network` 权限）。
     #[serde(default, rename = "publicPages", skip_serializing_if = "Vec::is_empty")]
     pub public_pages: Vec<PublicPageSpec>,
+    /// 可选：事件订阅声明（扩展契约 v2）：声明订阅哪些宿主事件；宿主事件总线发布匹配事件时，
+    /// 以 `{"kind", "atMs", "payload"}` 调用 `actions[]` 中对应的本机只读动作并记录投递结果。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub events: Vec<EventSpec>,
+}
+
+/// 事件订阅声明（扩展契约 v2）：订阅的宿主事件 + 处理动作。
+/// 字段严格解析（`deny_unknown_fields`），防止藏开关或绕过只读动作约束。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct EventSpec {
+    /// 订阅项本地 id（1–48 字符，小写字母/数字/连字符，插件内唯一）。
+    pub id: String,
+    /// 订阅的宿主事件 kind（必须来自 [`HOST_EVENT_KINDS`]）。
+    pub event: String,
+    /// 事件处理动作 id（`actions[]` 中声明的只读、免确认、app 绑定动作）。
+    pub action: String,
+    /// 展示标题（1–60 字符）。
+    pub title: String,
+    /// 用途说明（1–200 字符）。
+    pub purpose: String,
 }
 
 /// 公开只读页声明（扩展契约 v2）：路由路径 + 展示标题 + 只读动作 id。
@@ -807,6 +870,79 @@ impl Manifest {
                 ));
             }
         }
+        if self.events.len() > MAX_EVENTS_PER_PLUGIN {
+            return Err(format!("events 最多声明 {MAX_EVENTS_PER_PLUGIN} 项"));
+        }
+        let mut seen_event_ids = HashSet::new();
+        for event in &self.events {
+            if !jobs::is_valid_job_id(&event.id) {
+                return Err(format!(
+                    "events.id 只能是小写字母、数字、连字符，1–48 字符，首尾不能是连字符：{}",
+                    event.id
+                ));
+            }
+            if !seen_event_ids.insert(event.id.as_str()) {
+                return Err(format!("events.id 重复：{}", event.id));
+            }
+            if !host_event_kind_known(&event.event) {
+                let known = HOST_EVENT_KINDS
+                    .iter()
+                    .map(|(kind, _, _)| *kind)
+                    .collect::<Vec<_>>()
+                    .join("、");
+                return Err(format!(
+                    "events 订阅项 {} 订阅了未知宿主事件 {}（可用：{known}）",
+                    event.id, event.event
+                ));
+            }
+            let title = event.title.trim();
+            if title.is_empty() || title.chars().count() > 60 || title.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "events 订阅项 {} 的 title 不能为空、不能含控制字符且不超过 60 字符",
+                    event.id
+                ));
+            }
+            let purpose = event.purpose.trim();
+            if purpose.is_empty()
+                || purpose.chars().count() > 200
+                || purpose.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "events 订阅项 {} 的 purpose 不能为空、不能含控制字符且不超过 200 字符",
+                    event.id
+                ));
+            }
+            let Some(action) = self.actions.iter().find(|item| item.id == event.action) else {
+                return Err(format!(
+                    "events 订阅项 {} 引用了未在 actions 中声明的动作：{}",
+                    event.id, event.action
+                ));
+            };
+            if action.side_effect != "read" {
+                return Err(format!(
+                    "events 订阅项 {} 的动作 {} 必须是只读动作（sideEffect = read）",
+                    event.id, event.action
+                ));
+            }
+            if action.confirm {
+                return Err(format!(
+                    "events 订阅项 {} 的动作 {} 必须 confirm = false（事件投递不能要求人工确认）",
+                    event.id, event.action
+                ));
+            }
+            if action
+                .binding
+                .as_ref()
+                .map(|binding| binding.entry.as_str())
+                != Some("app")
+            {
+                return Err(format!(
+                    "events 订阅项 {} 的动作 {} 必须绑定 binding.entry = app",
+                    event.id, event.action
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -870,6 +1006,10 @@ impl Manifest {
 
     pub fn declares_public_pages(&self) -> bool {
         !self.public_pages.is_empty()
+    }
+
+    pub fn declares_events(&self) -> bool {
+        !self.events.is_empty()
     }
 }
 
@@ -1453,6 +1593,156 @@ mod tests {
             .actions
             .iter()
             .find(|item| item.id == "render-notice")
+            .unwrap();
+        assert_eq!(action.side_effect, "read");
+        assert!(!action.confirm);
+    }
+
+    fn event_subscription_manifest() -> Manifest {
+        let mut m = public_page_manifest();
+        m.public_pages.clear();
+        m.needs.remove("public-entry");
+        m.permissions.retain(|p| p.id != "network");
+        m.actions = vec![ActionSpec {
+            id: "on-task".into(),
+            title: "任务回执".into(),
+            purpose: "处理宿主任务事件并返回摘要".into(),
+            permission: Some("read-local".into()),
+            input: json!({
+                "type": "object",
+                "required": ["kind", "atMs", "payload"],
+                "properties": {
+                    "kind": { "type": "string" },
+                    "atMs": { "type": "integer" },
+                    "payload": { "type": "object" }
+                },
+                "additionalProperties": false
+            }),
+            output: json!({ "type": "object" }),
+            side_effect: "read".into(),
+            confirm: false,
+            binding: Some(ActionBinding {
+                entry: "app".into(),
+            }),
+        }];
+        m.events = vec![EventSpec {
+            id: "task-ok".into(),
+            event: "task.succeeded".into(),
+            action: "on-task".into(),
+            title: "任务成功回执".into(),
+            purpose: "记录任务成功事件".into(),
+        }];
+        m
+    }
+
+    #[test]
+    fn event_subscriptions_manifest_rules() {
+        let base = event_subscription_manifest();
+        assert!(base.validate().is_ok());
+        assert!(base.declares_events());
+        assert!(host_event_kind_known("task.succeeded"));
+        assert!(!host_event_kind_known("plugin.unknown.event"));
+        assert_eq!(
+            host_event_meta("backup.scheduled.failed"),
+            Some(("定时备份失败", "定时备份失败并记录失败状态"))
+        );
+
+        // 只能订阅宿主事件白名单。
+        let mut unknown_event = base.clone();
+        unknown_event.events[0].event = "evil.event".into();
+        let err = unknown_event.validate().unwrap_err();
+        assert!(
+            err.contains("未知宿主事件") && err.contains("task.succeeded"),
+            "{err}"
+        );
+
+        // id 规则与唯一性、数量上限。
+        let long_id = "a".repeat(49);
+        for bad_id in ["", "Task-OK", "task_ok", "-task", long_id.as_str()] {
+            let mut m = base.clone();
+            m.events[0].id = bad_id.into();
+            assert!(m.validate().is_err(), "非法订阅 id 应被拒绝：{bad_id}");
+        }
+        let mut dup = base.clone();
+        dup.events.push(EventSpec {
+            id: "task-ok".into(),
+            event: "task.failed".into(),
+            action: "on-task".into(),
+            title: "重复".into(),
+            purpose: "重复 id".into(),
+        });
+        assert!(dup.validate().unwrap_err().contains("重复"));
+        let mut too_many = base.clone();
+        too_many.events = (0..=MAX_EVENTS_PER_PLUGIN)
+            .map(|index| EventSpec {
+                id: format!("ev-{index}"),
+                event: "task.succeeded".into(),
+                action: "on-task".into(),
+                title: "事件".into(),
+                purpose: "用途".into(),
+            })
+            .collect();
+        assert!(too_many.validate().unwrap_err().contains("最多"));
+
+        // 标题/用途校验。
+        let mut bad_title = base.clone();
+        bad_title.events[0].title = "  ".into();
+        assert!(bad_title.validate().unwrap_err().contains("title"));
+        let mut bad_purpose = base.clone();
+        bad_purpose.events[0].purpose = "x".repeat(201);
+        assert!(bad_purpose.validate().unwrap_err().contains("purpose"));
+
+        // 动作必须已声明，且为只读、免确认、app 绑定动作。
+        let mut unknown_action = base.clone();
+        unknown_action.events[0].action = "nope".into();
+        assert!(unknown_action.validate().unwrap_err().contains("actions"));
+        let mut write_action = base.clone();
+        write_action.actions[0].side_effect = "local-write".into();
+        write_action.actions[0].confirm = true;
+        assert!(write_action.validate().unwrap_err().contains("sideEffect"));
+        let mut confirm_action = base.clone();
+        confirm_action.actions[0].confirm = true;
+        assert!(confirm_action
+            .validate()
+            .unwrap_err()
+            .contains("confirm = false"));
+        let mut unbound = base.clone();
+        unbound.actions[0].binding = None;
+        assert!(unbound.validate().unwrap_err().contains("binding.entry"));
+
+        // 严格字段：未知字段拒绝。
+        let parsed = serde_json::from_str::<EventSpec>(
+            r#"{"id":"a","event":"task.succeeded","action":"on-task","title":"t","purpose":"p","hidden":true}"#,
+        );
+        assert!(parsed.is_err());
+        let mut value = serde_json::to_value(&base).unwrap();
+        value["events"][0]["hidden"] = json!(true);
+        assert!(serde_json::from_value::<Manifest>(value).is_err());
+    }
+
+    #[test]
+    fn builtin_task_receipt_manifest_declares_event_subscriptions() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("plugins")
+            .join("task-receipt")
+            .join("plugin.json");
+        let manifest = Manifest::from_file(&path).expect("task-receipt manifest should be valid");
+        assert_eq!(manifest.id, "task-receipt");
+        assert!(manifest.declares_events());
+        let events: Vec<&str> = manifest
+            .events
+            .iter()
+            .map(|event| event.event.as_str())
+            .collect();
+        assert_eq!(events, vec!["task.succeeded", "task.failed"]);
+        assert!(manifest
+            .events
+            .iter()
+            .all(|event| event.action == "record-task-event"));
+        let action = manifest
+            .actions
+            .iter()
+            .find(|item| item.id == "record-task-event")
             .unwrap();
         assert_eq!(action.side_effect, "read");
         assert!(!action.confirm);

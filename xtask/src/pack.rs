@@ -263,7 +263,13 @@ mod tests {
         .expect("仓库内站点模板与内置插件应通过校验");
         assert!(report.themes.iter().any(|id| id == "hivepost-sample"));
         assert!(report.apps.iter().any(|id| id == "hivepost-sample"));
-        for id in ["fact-log", "user-admin", "notes", "public-notice"] {
+        for id in [
+            "fact-log",
+            "user-admin",
+            "notes",
+            "public-notice",
+            "task-receipt",
+        ] {
             assert!(report.plugins.iter().any(|p| p == id), "缺少内置插件 {id}");
         }
         assert!(report

@@ -12,6 +12,7 @@ pub mod capability_api;
 pub mod config;
 pub mod console;
 pub mod db;
+pub mod event_api;
 pub mod events;
 pub mod host_tools;
 pub mod instance;

@@ -23,7 +23,7 @@ fn seed_assets_pass_l0() {
         .iter()
         .filter(|a| a.kind == "bundle")
         .collect();
-    assert_eq!(plugin_reports.len(), 8);
+    assert_eq!(plugin_reports.len(), 9);
     assert_eq!(bundle_reports.len(), 0);
     assert!(!report.has_block_failures());
 

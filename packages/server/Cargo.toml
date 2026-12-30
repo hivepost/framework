@@ -143,6 +143,11 @@ path = "tests/public_site.rs"
 required-features = ["platform"]
 
 [[test]]
+name = "event_contract"
+path = "tests/event_contract.rs"
+required-features = ["platform"]
+
+[[test]]
 name = "site_restore"
 path = "tests/site_restore.rs"
 required-features = ["platform"]

@@ -1,9 +1,12 @@
 //! 宿主事件总线：系统事件先追加到 `data/ops/events.jsonl`（0600、限长压缩），
-//! 再分发给内置订阅者（当前：`backup.scheduled.failed` → 失败通知邮件）。
+//! 再分发给内置订阅者（当前：`backup.scheduled.failed` → 失败通知邮件）与
+//! 插件清单 `events[]` 声明的只读订阅动作（`Kernel::dispatch_event`，只读投影运行、
+//! 不写内核事实；投递元信息落 `data/ops/event-deliveries.json`，0600、原子写、最多 100 条）。
 //!
 //! 事件载荷只允许脱敏摘要（不写口令、连接串或令牌）；任何订阅者失败都不阻断调用方。
 
 use super::notify;
+use hivepost_core::kernel::{HostProfile, Kernel};
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -15,6 +18,10 @@ const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_STORED_RECORDS: usize = 200;
 const MAX_RECENT_LIMIT: usize = 100;
 const MAX_KIND_CHARS: usize = 64;
+const DELIVERIES_REL: &str = "ops/event-deliveries.json";
+const DELIVERIES_SCHEMA: u32 = 1;
+const MAX_DELIVERIES: usize = 100;
+const MAX_RECENT_DELIVERIES: usize = 50;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -55,7 +62,175 @@ pub fn publish_event(data_dir: &Path, kind: &str, payload: Value, now_ms: u64) -
     };
     let _ = append_event(data_dir, &record);
     dispatch_subscribers(data_dir, &record, now_ms);
+    dispatch_plugin_subscribers(data_dir, &record);
     record
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliveryRecord {
+    at_ms: u64,
+    event_kind: String,
+    plugin_id: String,
+    subscription_id: String,
+    action_id: String,
+    status: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_code: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_bytes: Option<u64>,
+    duration_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct DeliveriesFile {
+    #[serde(default = "default_deliveries_schema")]
+    schema: u32,
+    #[serde(default)]
+    deliveries: Vec<DeliveryRecord>,
+}
+
+fn default_deliveries_schema() -> u32 {
+    DELIVERIES_SCHEMA
+}
+
+impl Default for DeliveriesFile {
+    fn default() -> Self {
+        Self {
+            schema: DELIVERIES_SCHEMA,
+            deliveries: Vec::new(),
+        }
+    }
+}
+
+fn deliveries_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(DELIVERIES_REL)
+}
+
+fn load_deliveries(data_dir: &Path) -> DeliveriesFile {
+    let Ok(raw) = fs::read_to_string(deliveries_path(data_dir)) else {
+        return DeliveriesFile::default();
+    };
+    match serde_json::from_str::<DeliveriesFile>(&raw) {
+        Ok(file) if file.schema == DELIVERIES_SCHEMA => file,
+        _ => DeliveriesFile::default(),
+    }
+}
+
+fn save_deliveries(data_dir: &Path, file: &DeliveriesFile) -> Result<(), String> {
+    let path = deliveries_path(data_dir);
+    let dir = path
+        .parent()
+        .ok_or_else(|| "事件投递记录路径非法".to_string())?;
+    fs::create_dir_all(dir).map_err(|error| format!("无法创建事件投递目录：{error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(dir, fs::Permissions::from_mode(0o700));
+    }
+    let mut payload = file.clone();
+    payload.schema = DELIVERIES_SCHEMA;
+    let body = serde_json::to_string_pretty(&payload)
+        .map_err(|error| format!("序列化事件投递记录失败：{error}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, body).map_err(|error| format!("写入事件投递记录失败：{error}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|error| format!("替换事件投递记录失败：{error}"))
+}
+
+fn append_delivery_records(data_dir: &Path, records: &[DeliveryRecord]) -> Result<(), String> {
+    if records.is_empty() {
+        return Ok(());
+    }
+    let mut file = load_deliveries(data_dir);
+    file.deliveries.extend(records.iter().cloned());
+    if file.deliveries.len() > MAX_DELIVERIES {
+        let excess = file.deliveries.len() - MAX_DELIVERIES;
+        file.deliveries.drain(0..excess);
+    }
+    save_deliveries(data_dir, &file)
+}
+
+/// 最近事件投递记录（倒序，最多 50 条）。
+pub fn recent_deliveries(data_dir: &Path, limit: usize) -> Vec<Value> {
+    let limit = limit.clamp(1, MAX_RECENT_DELIVERIES);
+    let mut deliveries = load_deliveries(data_dir).deliveries;
+    if deliveries.len() > limit {
+        let keep_from = deliveries.len() - limit;
+        deliveries.drain(0..keep_from);
+    }
+    deliveries.reverse();
+    deliveries
+        .into_iter()
+        .filter_map(|record| serde_json::to_value(record).ok())
+        .collect()
+}
+
+fn dispatch_plugins_dir(data_dir: &Path) -> Option<PathBuf> {
+    if let Some(root) = super::site_backup::site_root_from_data_dir(data_dir) {
+        let dir = root.join("plugins");
+        if dir.is_dir() {
+            return Some(dir);
+        }
+    }
+    let fallback = crate::ext::default_plugin_sources();
+    if fallback.is_dir() {
+        Some(fallback)
+    } else {
+        None
+    }
+}
+
+fn dispatch_plugin_subscribers(data_dir: &Path, event: &EventRecord) {
+    let Some(plugins_dir) = dispatch_plugins_dir(data_dir) else {
+        return;
+    };
+    let host = HostProfile::new(
+        "事件分发宿主",
+        env!("CARGO_PKG_VERSION"),
+        super::admin_plugins::SERVER_CAPABILITIES,
+    );
+    let registry_path = std::env::var("HIVEPOST_PUBLISHER_REGISTRY")
+        .ok()
+        .map(|raw| PathBuf::from(raw.trim()))
+        .filter(|path| path.is_file());
+    let opened = match registry_path {
+        Some(path) => Kernel::open_read_only(data_dir.to_path_buf(), plugins_dir, host)
+            .and_then(|kernel| kernel.with_publisher_registry_file(&path)),
+        None => Kernel::open_read_only(data_dir.to_path_buf(), plugins_dir, host),
+    };
+    let Ok(mut kernel) = opened else {
+        return;
+    };
+    let Ok(outcomes) = kernel.dispatch_event(&event.kind, &event.payload, event.at_ms) else {
+        return;
+    };
+    if outcomes.is_empty() {
+        return;
+    }
+    let records: Vec<DeliveryRecord> = outcomes
+        .into_iter()
+        .map(|outcome| DeliveryRecord {
+            at_ms: event.at_ms,
+            event_kind: event.kind.clone(),
+            plugin_id: outcome.plugin_id,
+            subscription_id: outcome.subscription_id,
+            action_id: outcome.action_id,
+            status: outcome.status,
+            error_code: outcome.error_code,
+            output_sha256: outcome.output_sha256,
+            output_bytes: outcome.output_bytes,
+            duration_ms: outcome.duration_ms,
+        })
+        .collect();
+    let _ = append_delivery_records(data_dir, &records);
 }
 
 fn dispatch_subscribers(data_dir: &Path, event: &EventRecord, now_ms: u64) {
@@ -202,5 +377,41 @@ mod tests {
         assert_eq!(notifications[0]["kind"], "backup.scheduled.failed");
         assert_eq!(notifications[0]["status"], "skipped");
         assert_eq!(notifications[0]["reason"], "smtp.unconfigured");
+    }
+
+    #[test]
+    fn delivery_log_keeps_latest_bounded_records_newest_first() {
+        let tmp = tempdir().unwrap();
+        let data = tmp.path();
+        let records: Vec<DeliveryRecord> = (0..(MAX_DELIVERIES + 5))
+            .map(|index| DeliveryRecord {
+                at_ms: index as u64,
+                event_kind: "task.succeeded".into(),
+                plugin_id: "event-demo".into(),
+                subscription_id: format!("sub-{index}"),
+                action_id: "on-task".into(),
+                status: "ok".into(),
+                error_code: None,
+                output_sha256: Some("a".repeat(64)),
+                output_bytes: Some(12),
+                duration_ms: 1,
+            })
+            .collect();
+        append_delivery_records(data, &records).unwrap();
+        let stored = load_deliveries(data);
+        assert_eq!(stored.deliveries.len(), MAX_DELIVERIES);
+        assert_eq!(stored.deliveries.first().unwrap().at_ms, 5);
+        let recent = recent_deliveries(data, 3);
+        assert_eq!(recent.len(), 3);
+        assert_eq!(
+            recent[0]["subscriptionId"],
+            format!("sub-{}", MAX_DELIVERIES + 4)
+        );
+        assert_eq!(recent[0]["eventKind"], "task.succeeded");
+        assert_eq!(recent[0]["outputBytes"], 12);
+        assert!(recent[0].get("errorCode").is_none());
+        // 损坏的记录文件回退为空，不阻塞事件发布。
+        fs::write(deliveries_path(data), "{broken").unwrap();
+        assert!(recent_deliveries(data, 5).is_empty());
     }
 }
