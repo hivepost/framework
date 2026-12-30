@@ -372,9 +372,9 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     ];
 
     // A) 正常链路：准备 → 暂存 → 解包校验 → 应用 + 健康检查 → applied。
-    let pkg_v040 = release_package("0.4.0", "readme-0.4.0", plugin_manifest("demo"));
+    let pkg_v040 = release_package("0.5.0", "readme-0.5.0", plugin_manifest("demo"));
     pkg_server.set(pkg_v040.clone());
-    let manifest = signed_manifest(&signer, "0.4.0", &pkg_v040, &pkg_url);
+    let manifest = signed_manifest(&signer, "0.5.0", &pkg_v040, &pkg_url);
     let payload = json!({ "manifest": manifest }).to_string();
     let (status, parsed, body) = post_json(
         port,
@@ -410,7 +410,7 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     assert_eq!(parsed["code"], "upgrade.state");
 
     // 暂存包被篡改 → 解包前重验摘要失败，事务保持 package-staged。
-    let staged_path = site.join("updates/staging/0.4.0/package.zip");
+    let staged_path = site.join("updates/staging/0.5.0/package.zip");
     let mut tampered = fs::read(&staged_path).unwrap();
     tampered.push(0);
     fs::write(&staged_path, &tampered).unwrap();
@@ -428,8 +428,8 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     assert_eq!(tx["unpacked"]["entries"], 6);
     assert!(tx["unpacked"]["bytes"].as_u64().unwrap() > 0);
     assert_eq!(
-        fs::read_to_string(site.join("updates/unpacked/0.4.0/VERSION")).unwrap(),
-        format!("hivepost-server 0.4.0 test-target\n")
+        fs::read_to_string(site.join("updates/unpacked/0.5.0/VERSION")).unwrap(),
+        format!("hivepost-server 0.5.0 test-target\n")
     );
 
     let (status, parsed, body) =
@@ -444,10 +444,10 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     assert!(fs::read_to_string(site.join("VERSION"))
         .unwrap()
-        .contains("0.4.0"));
+        .contains("0.5.0"));
     assert_eq!(
         fs::read_to_string(site.join("README.txt")).unwrap(),
-        "readme-0.4.0"
+        "readme-0.5.0"
     );
     assert!(site.join("hivepost-server.exe").is_file());
     assert!(site.join("config/hivepost.example.json").is_file());
@@ -458,22 +458,22 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         "用户配置不得被覆盖删除"
     );
     assert!(
-        !site.join("updates/staging/0.4.0").exists(),
+        !site.join("updates/staging/0.5.0").exists(),
         "应用后清理暂存包"
     );
     assert!(
-        !site.join("updates/unpacked/0.4.0").exists(),
+        !site.join("updates/unpacked/0.5.0").exists(),
         "应用后清理解包目录"
     );
-    // 4D-1：应用同时安装发布目录 releases/0.4.0/，current 尚未切换。
-    assert!(site.join("releases/0.4.0/hivepost-server.exe").is_file());
+    // 4D-1：应用同时安装发布目录 releases/0.5.0/，current 尚未切换。
+    assert!(site.join("releases/0.5.0/hivepost-server.exe").is_file());
     assert!(site
-        .join("releases/0.4.0/plugins/demo/plugin.json")
+        .join("releases/0.5.0/plugins/demo/plugin.json")
         .is_file());
     assert!(!site.join("current").exists(), "切换前 current 不应存在");
     assert_eq!(
         parsed["upgrade"]["transaction"]["release"]["dir"],
-        "releases/0.4.0"
+        "releases/0.5.0"
     );
     assert!(
         parsed["upgrade"]["transaction"]["release"]["files"]
@@ -493,7 +493,7 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     assert_eq!(view["deployment"]["form"], "site");
     assert_eq!(view["deployment"]["inPlaceUpgrade"], true);
     assert_eq!(view["deployment"]["currentRelease"], Value::Null);
-    assert_eq!(view["deployment"]["releases"], json!(["0.4.0"]));
+    assert_eq!(view["deployment"]["releases"], json!(["0.5.0"]));
     // 更新徽标：应用成功进入 applied（待切换发布），非管理员路由不可读。
     let (status, body) = http(
         port,
@@ -508,7 +508,7 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     assert_eq!(badge["pendingRestart"], false, "{body}");
     assert_eq!(badge["upgradeInProgress"], true, "{body}");
     assert_eq!(badge["transactionStage"], "applied", "{body}");
-    assert_eq!(badge["transactionToVersion"], "0.4.0", "{body}");
+    assert_eq!(badge["transactionToVersion"], "0.5.0", "{body}");
     assert_eq!(badge["tone"], "danger", "{body}");
     assert!(badge["count"].as_u64().unwrap() >= 1, "{body}");
     let tx_raw = fs::read_to_string(site.join("data/ops/upgrade-transaction.json")).unwrap();
@@ -534,9 +534,9 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     let _ = point_id;
 
     // B) 解包内容校验失败：内置插件清单非法 → 409 upgrade.package，事务保持 package-staged，可取消。
-    let bad_plugin_pkg = release_package("0.4.2", "readme-0.4.2", b"{not-json".to_vec());
+    let bad_plugin_pkg = release_package("0.5.2", "readme-0.5.2", b"{not-json".to_vec());
     pkg_server.set(bad_plugin_pkg.clone());
-    let manifest_bad = signed_manifest(&signer, "0.4.2", &bad_plugin_pkg, &pkg_url);
+    let manifest_bad = signed_manifest(&signer, "0.5.2", &bad_plugin_pkg, &pkg_url);
     let payload_bad = json!({ "manifest": manifest_bad }).to_string();
     let (status, _, body) = post_json(
         port,
@@ -551,7 +551,7 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         post_json(port, "/api/console/updates/upgrade/unpack", "{}", &headers);
     assert_eq!(status, 409, "{body}");
     assert_eq!(parsed["code"], "upgrade.package");
-    assert!(!site.join("updates/unpacked/0.4.2").exists());
+    assert!(!site.join("updates/unpacked/0.5.2").exists());
     let (status, body) = http(
         port,
         "GET",
@@ -566,12 +566,12 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     let (status, _, body) = post_json(port, "/api/console/updates/upgrade/abort", "{}", &headers);
     assert_eq!(status, 200, "{body}");
-    assert!(!site.join("updates/staging/0.4.2").exists());
+    assert!(!site.join("updates/staging/0.5.2").exists());
 
     // C) 应用阶段健康检查失败 → 自动回滚到升级回滚点（文件与数据库恢复、事务清除、审计）。
-    let pkg_v041 = release_package("0.4.1", "readme-0.4.1", plugin_manifest("demo"));
+    let pkg_v041 = release_package("0.5.1", "readme-0.5.1", plugin_manifest("demo"));
     pkg_server.set(pkg_v041.clone());
-    let manifest_v041 = signed_manifest(&signer, "0.4.1", &pkg_v041, &pkg_url);
+    let manifest_v041 = signed_manifest(&signer, "0.5.1", &pkg_v041, &pkg_url);
     let payload_041 = json!({ "manifest": manifest_v041 }).to_string();
     let (status, parsed, body) = post_json(
         port,
@@ -601,21 +601,21 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         parsed["error"].as_str().unwrap().contains(&point_v041),
         "错误应指明自动回滚点：{body}"
     );
-    // 站点文件回滚：0.4.1 被撤回，恢复为 0.4.0 的 README/VERSION；非法插件被清理。
+    // 站点文件回滚：0.5.1 被撤回，恢复为 0.5.0 的 README/VERSION；非法插件被清理。
     assert!(fs::read_to_string(site.join("VERSION"))
         .unwrap()
-        .contains("0.4.0"));
+        .contains("0.5.0"));
     assert_eq!(
         fs::read_to_string(site.join("README.txt")).unwrap(),
-        "readme-0.4.0"
+        "readme-0.5.0"
     );
     assert!(!broken_plugin.exists(), "回滚应清除快照外的新增文件");
     assert!(
-        !site.join("releases/0.4.1").exists(),
+        !site.join("releases/0.5.1").exists(),
         "回滚应移除失败版本的发布目录"
     );
     assert!(
-        site.join("releases/0.4.0/VERSION").is_file(),
+        site.join("releases/0.5.0/VERSION").is_file(),
         "既有发布目录不受回滚影响"
     );
     assert!(
@@ -655,7 +655,7 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"stage\":\"applied\""), "{body}");
     assert!(body.contains("\"restartPending\":true"), "{body}");
-    assert!(body.contains("\"release\":\"releases/0.4.0\""), "{body}");
+    assert!(body.contains("\"release\":\"releases/0.5.0\""), "{body}");
     let (status, body) = http(
         port,
         "GET",
@@ -794,9 +794,9 @@ async fn deployment_forms_block_in_place_upgrade_and_report_guidance() {
         .contains("容器"));
 
     // 准备/暂存/解包允许（只写 updates/ 暂存区），应用必须拒绝且不原地改文件。
-    let pkg = release_package("0.4.0", "readme-container", plugin_manifest("demo"));
+    let pkg = release_package("0.5.0", "readme-container", plugin_manifest("demo"));
     pkg_server.set(pkg.clone());
-    let manifest = signed_manifest(&signer, "0.4.0", &pkg, &pkg_url);
+    let manifest = signed_manifest(&signer, "0.5.0", &pkg, &pkg_url);
     let payload = json!({ "manifest": manifest }).to_string();
     let (status, _, body) = post_json(
         port,

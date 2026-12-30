@@ -169,7 +169,7 @@ fn write_pinned_plugin(site: &Path) {
         "name": "锁定宿主的演示插件",
         "version": "0.1.0",
         "runs": "local",
-        "hostVersion": "^0.3.0",
+        "hostVersion": "^0.4.0",
         "needs": {},
         "data": { "where": "local-vault", "operator": null },
         "permissions": [],
@@ -266,7 +266,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     );
 
     // 2) 错签名清单：预检拒绝，不产生事务/回滚点/维护模式，审计 system.upgrade.start 失败。
-    let forged = signed_manifest(&attacker, "0.4.0", Some("0.3.0"));
+    let forged = signed_manifest(&attacker, "0.5.0", Some("0.3.0"));
     let (status, parsed, body) = prepare(port, &admin_headers, Some(&forged));
     assert_eq!(status, 400, "{body}");
     assert_eq!(parsed["code"], "update.signature");
@@ -285,7 +285,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
         false
     );
 
-    // 3) 已安装锁定宿主插件（hostVersion ^0.3.0）：兼容门控阻断（409 update.incompatible 带 blockers）。
+    // 3) 已安装锁定宿主插件（hostVersion ^0.4.0）：兼容门控阻断（409 update.incompatible 带 blockers）。
     let (status, _, body) = http(
         port,
         "POST",
@@ -294,7 +294,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
         &admin_headers,
     );
     assert_eq!(status, 200, "安装插件失败：{body}");
-    let available = signed_manifest(&official, "0.4.0", Some("0.3.0"));
+    let available = signed_manifest(&official, "0.5.0", Some("0.3.0"));
     let (status, parsed, body) = prepare(port, &admin_headers, Some(&available));
     assert_eq!(status, 409, "{body}");
     assert_eq!(parsed["code"], "update.incompatible");
@@ -330,7 +330,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     assert_eq!(parsed["upgrade"]["inProgress"], true);
     assert_eq!(tx["stage"], "rollback-point-ready");
     assert_eq!(tx["fromVersion"], current);
-    assert_eq!(tx["toVersion"], "0.4.0");
+    assert_eq!(tx["toVersion"], "0.5.0");
     assert_eq!(tx["channel"], "stable");
     assert_eq!(tx["sha256"], PACKAGE_SHA);
     let point_id = tx["rollbackPointId"].as_str().unwrap().to_string();
@@ -352,7 +352,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     let badge = json_body(&body);
     assert_eq!(badge["upgradeInProgress"], true, "{body}");
     assert_eq!(badge["transactionStage"], "rollback-point-ready", "{body}");
-    assert_eq!(badge["transactionToVersion"], "0.4.0", "{body}");
+    assert_eq!(badge["transactionToVersion"], "0.5.0", "{body}");
     assert_eq!(badge["pendingSwitch"], false, "{body}");
     assert_eq!(badge["pendingRestart"], false, "{body}");
 
@@ -404,7 +404,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     assert_eq!(json_body(&body)["ok"], true);
 
     // 6) 准备进行中再次准备：409 upgrade.in-progress，不产生第二个回滚点。
-    let newer = signed_manifest(&official, "0.4.1", Some("0.3.0"));
+    let newer = signed_manifest(&official, "0.5.1", Some("0.3.0"));
     let (status, parsed, body) = prepare(port, &admin_headers, Some(&newer));
     assert_eq!(status, 409, "{body}");
     assert_eq!(parsed["code"], "upgrade.in-progress");
@@ -476,7 +476,7 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     assert_eq!(status, 200, "{body}");
     let (status, parsed, body) = prepare(port, &admin_headers, Some(&newer));
     assert_eq!(status, 200, "{body}");
-    assert_eq!(parsed["upgrade"]["transaction"]["toVersion"], "0.4.1");
+    assert_eq!(parsed["upgrade"]["transaction"]["toVersion"], "0.5.1");
     assert_eq!(parsed["rollback"]["count"], 2);
     assert_eq!(parsed["rollback"]["latest"]["trigger"], "upgrade");
     let during = settings(port, &admin_cookie)["maintenance"].clone();

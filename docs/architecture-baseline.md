@@ -1,6 +1,6 @@
 # HivePost 架构基线（参考系、升级与完成判据）
 
-> 状态：2026-12-30 基线 v1。用途：内部对照表，所有架构切片以此为准；不是对外宣传文案。
+> 状态：2026-12-31 基线 v1（随 0.4.0 发版同步）。用途：内部对照表，所有架构切片以此为准；不是对外宣传文案。
 > 参考系：WordPress（20 年验证的公开应用服务器 + 扩展生态）、Halo（现代 Console 与克制的核心边界）。
 
 ## 1. 定位
@@ -31,21 +31,21 @@ HivePost 是**双面服务器**：
 
 | 领域 | 基线决定 | 现状 / 代码位置 |
 |---|---|---|
-| 安装与站点生命周期 | 站点目录 + 版本化迁移 + 超前 fail-closed + 覆盖升级；升级另见 §4 | `entry.rs` `site_host.rs` `packages/host/site*`；更新发现/验签/兼容门控与回滚点已落地（`host/update_manifest.rs` `platform/updates.rs` `platform/rollback_points.rs` 控制台「系统 → 更新」，见 §4.4 进度）；缺更新引擎（staging/应用/重启切换） |
+| 安装与站点生命周期 | 站点目录 + 版本化迁移 + 超前 fail-closed + 覆盖升级；升级另见 §4 | `entry.rs` `site_host.rs` `packages/host/site*`；升级系统 4A–4G 已全部落地：更新发现/验签/兼容门控、回滚点、升级事务/暂存/解包/应用/健康检查与失败自动回滚、`releases/<version>/` 与 `current` 切换、Unix 自重启/Windows updater helper、自动安全更新闭环、扩展更新管道、更新通知/站内提醒/导航红点、回滚入口强化（`host/update_manifest.rs` `platform/updates.rs` `platform/rollback_points.rs` `platform/deployment.rs` `platform/extension_updates.rs`，控制台「系统 → 更新」，见 §4.4 进度） |
 | 控制台交互 | Halo 式：命令面板、批量操作、设置可搜索、骨架屏、设计令牌 | `web_app/console.*`：已有侧栏/命令面板/亮暗/设置分类；缺批量、设置搜索、骨架屏、设计令牌 |
 | 内容模型 | 类型化内容契约（PG 表/JSONB，不建 EAV/options 垃圾场），服务端可读 | 已落地 C1-A：迁移 12（`content_types` 字段契约 JSONB + 种子 `post`/`page`、`content_entries` 结构化正文块 + `fields` + 状态、`content_terms`/`content_entry_terms`）；`platform/content.rs` 控制台条目/类型/分类法 CRUD、严格校验与 `content.*` 审计；控制台「管理 → 内容」管理页；平台备份 schema v12（29 表） |
 | 媒体/附件 | 内容寻址、MIME 校验、尺寸变体、alt、配额、孤儿清理、纳入备份 | 已落地 C1-B：迁移 13（`media_assets` + `content_entries.featured_media_id`）；`platform/media.rs` 内容寻址对象存储 `data/media/objects/`、魔数嗅探（图片/PDF/纯文本，拒绝活动内容）、480w/960w 变体、alt/标题、单文件 8MiB 与 200MiB/2000 资产配额、引用中禁止删除与孤儿清理、审计 `content.media.*`、公开 `/media/{sha}` 不可变缓存与 304；控制台「管理 → 媒体」；备份清单 `media` 闭包 + `restore-site` / 回滚点覆盖媒体对象 |
 | 公开渲染与主题 | 服务端渲染公开层 + 主题隔离 + 缓存 + 严格 CSP；与后台隔离 | 已有 `/p/*` 插件公开页（no-store）+ `/c/{type}` 分页列表与 `/c/{type}/{slug}` 详情（正文块/图片变体/封面/分类标签/自定义字段），主题 `publicLayout` 服务端渲染、严格 CSP/转义、维护 503；公开契约支持 quote/code/definitions/links/card href/ordered list/image（srcset/sizes/alt/caption/宽高）；C1-B 缓存与 SEO：ETag/304 + `Cache-Control: public, max-age=0, must-revalidate`、canonical/robots/OG/Twitter、`/robots.txt`、`/sitemap.xml`（仅已发布） |
 | 用户与权限 | 操作者/外部用户两身份；实例管理员 + 工作区角色 + 插件权限分级；Agent 代表操作者 | 操作者侧完整（`auth.rs` `console.rs` `admin_plugins.rs`）；外部用户契约 v1 预留收口（`platform/external_users.rs`：`ExternalUserProvider` 注入、`ExternalPrincipal` 仅 public scope / 不签发操作者会话 / 不可被 Agent 代表、`/api/external/v1/*` 默认 503 fail-closed、响应 no-store；不落业务表） |
-| 扩展契约 | Manifest v2：页面 + 公开路由 + 工具 + 事件；签名 + 能力沙箱 + 审计 | 现有插件/应用生命周期与权限后端；已有工具（actions + 工具注册表/MCP）、`publicPages` 公开路由/页面契约、`events` 事件订阅契约（白名单宿主事件 → 只读动作投递）；缺插件/Agent 事件发布与统一页面契约 |
-| 主题 | 列表/启用/设置；补预览/截图/包校验；负责公开层渲染 | `theme`（host）已有基础；缺预览与公开契约 |
-| 备份与恢复 | 加密 zip、校验、恢复计划、定时 runner + retention、版本超前 fail-closed | `backup.rs` `site_backup.rs` `backup_schedule.rs` `backup_status.rs` `ops.rs`；schema v13（30 表）与媒体对象 `media` 闭包随整站备份/校验/恢复（缺失/篡改 fail-closed）；回滚点包含 `data/media/`；补手动备份删除/保留、失败通知 |
-| 邮件/通知 | SMTP 为宿主基础服务 + 测试发送 + 邀请/重置/备份失败/升级通知 | **缺** |
-| 调度与事件 | 通用任务调度 + 事件总线（不只备份）；仍允许系统定时器触发 | 已有外部定时驱动的任务调度（含 `agent.scheduled` 到期执行 Agent 定时任务）、宿主事件总线与插件事件订阅投递（`tasks.rs` `events.rs` `event_api.rs`）；Agent 运行事件（`agent.run.waiting_approval/completed/failed/cancelled`）已发布；缺插件事件发布 |
+| 扩展契约 | Manifest v2：页面 + 公开路由 + 工具 + 事件；签名 + 能力沙箱 + 审计 | 现有插件/应用生命周期与权限后端；工具（actions + 工具注册表/MCP）、`publicPages` 公开路由/页面契约、`events` 事件订阅契约（白名单宿主事件 → 只读动作投递）与宿主事件发布（Agent 运行、升级/扩展更新、任务/备份事件）均已落地；缺插件自定义事件发布 |
+| 主题 | 列表/启用/设置；补预览/截图/包校验；负责公开层渲染 | `theme`（host）已有基础与 `publicLayout` 公开页契约（节点校验/服务端渲染/严格 CSP）；缺主题预览与截图 |
+| 备份与恢复 | 加密 zip、校验、恢复计划、定时 runner + retention、版本超前 fail-closed | `backup.rs` `site_backup.rs` `backup_schedule.rs` `backup_status.rs` `ops.rs`；schema v13（30 表）与媒体对象 `media` 闭包随整站备份/校验/恢复（缺失/篡改 fail-closed）；回滚点包含 `data/media/`；定时备份失败邮件通知已落地（`notify.rs` + 事件总线）；缺手动备份删除/保留策略 UI |
+| 邮件/通知 | SMTP 为宿主基础服务 + 测试发送 + 邀请/重置/备份失败/升级通知 | 已落地：`platform/smtp.rs`（配置校验/口令只写不回显、STARTTLS/SSL-TLS、测试发送）、`platform/notify.rs`（通知接收邮箱、最近通知记录、失败事件发信）；账号邀请/口令重置、定时备份失败、升级与扩展更新事件均复用同一 SMTP/事件通知通道；控制台「设置 → 邮件」与「更新通知」卡 |
+| 调度与事件 | 通用任务调度 + 事件总线（不只备份）；仍允许系统定时器触发 | 已有外部定时驱动的任务调度（含 `agent.scheduled` 到期执行 Agent 定时任务、`update.auto` 自动安全更新）、宿主事件总线与插件事件订阅投递（`tasks.rs` `events.rs` `event_api.rs`）；Agent 运行事件（`agent.run.waiting_approval/completed/failed/cancelled`）、升级/扩展更新事件与任务/备份事件均已发布；缺插件自定义事件发布 |
 | API/集成 | 作用域 Token、Webhook、**MCP 兼容工具协议**；复用设备密钥/MCP token | 部分 |
 | Agent 层 | 模型网关、工具注册表、任务/运行/调度、上下文检索、审批/审计、桌面桥 | 第一方系统应用最小闭环已落地：模型网关（`model_gateway.rs`：OpenAI 兼容 `/chat/completions`、密钥只写不回显、固定错误码）、对话+运行与工具调用闭环（`agent.rs`：模型工具调用经统一能力面登记待确认 → 控制台批准执行 → 结果回填模型继续，未知/非法工具即时回填错误）、运行生命周期（取消：拒绝待确认调用/补齐工具占位/发布 `agent.run.cancelled`；重试失败或已取消运行：`retriedFrom` + 补齐缺失工具结果）、工具审批策略（`toolPolicy`：默认 `manual` 全人工；`auto-read-host` 仅宿主内置只读工具登记后自动批准执行，插件动作永不自动，审计 `agent.tool.auto_approved`）、Agent 事件发布（`agent.run.waiting_approval/completed/failed/cancelled` 入白名单可被插件只读订阅）、Agent 定时任务（定义/启停/立即执行 + 宿主任务 `agent.scheduled` 接入 `tasks.rs`，ops 进程按间隔到期执行并共享 `agent.json` 状态）、桌面桥契约 v1（`agent_bridge.rs`：节点令牌只回显一次/仅存哈希、节点 register/poll/result Bearer 契约、本地能力暴露为 `desktop__<nodeId>__<capId>` 工具、桥任务始终人工批准、保险柜能力仅回传脱敏摘要对象、审计与状态只留元信息/哈希且结果回填后清理）、控制台「工作台 → Agent」页（网关配置/测试、策略切换、定时任务管理、桌面桥配对与任务审批、对话列表、消息/审批/运行历史与取消重试）；缺上下文检索与界面完善（流式输出等）；`agent-workbench` 仍为可选插件壳 |
-| i18n | UI 先中/英；内容多语言插件化 | 仅中文 |
-| 数据安全 | 三数据平面 + E2EE + 审计 + 限速 + 可选 TOTP + strict CSP/CSRF | `auth.rs` `totp.rs` `workspace_e2ee*.rs` `web.rs`；缺审计查看、自助隐私导出 |
+| i18n | UI 先中/英；内容多语言插件化 | UI 中英双语已落地：`web_app/i18n.js` 精确词典 + `{name}` 占位模板 + DOM 观察器，控制台/登录/安装/工作区可切换且覆盖长尾文案与原生确认框；内容多语言保持插件化（未做） |
+| 数据安全 | 三数据平面 + E2EE + 审计 + 限速 + 可选 TOTP + strict CSP/CSRF | `auth.rs` `totp.rs` `workspace_e2ee*.rs` `web.rs`；审计查看已落地（控制台「审计」页 `GET /api/console/audit`，实例 + 当前工作区管理操作、动作前缀筛选与游标分页，仅实例管理员）；缺自助隐私导出 |
 | 分发与生态 | 先本地/官方签名源 + 发布者信任根，市场后置；不开放任意来源 | `admin_plugins.rs` `apps/*` + 发布者注册表 |
 
 ## 4. 升级系统（WordPress 式，已定策略）

@@ -455,12 +455,12 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
     assert_eq!(json_body(&body)["code"], "upgrade.none");
 
     // 2) 准备升级（含 package.url），事务处于 rollback-point-ready，尚未暂存。
-    let pkg_v040 = valid_package("0.4.0");
+    let pkg_v040 = valid_package("0.5.0");
     let (view, point_id) = prepare_and_stage_setup(
         port,
         &admin_headers,
         &signer,
-        "0.4.0",
+        "0.5.0",
         &pkg_v040,
         Some(&pkg_url),
     );
@@ -473,7 +473,7 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
         pkg_v040.len()
     );
     assert!(view["upgrade"]["transaction"]["staged"].is_null());
-    let staged_dir = site.join("updates/staging/0.4.0");
+    let staged_dir = site.join("updates/staging/0.5.0");
     let staged_file = staged_dir.join("package.zip");
 
     // 3) 源返回同长度但内容不一致的更新包：409 upgrade.package-hash，事务保持可重试。
@@ -594,11 +594,11 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
     // 9) 离线包上传：清单无 package.url；非法 ZIP（路径穿越）与缺程序 ZIP 被拒绝，合法包暂存成功。
     let traversal_zip = make_zip(&[
         ("hivepost-server", b"bin"),
-        ("VERSION", b"0.4.1"),
+        ("VERSION", b"0.5.1"),
         ("../evil.txt", b"escape"),
     ]);
     let (_, _) =
-        prepare_and_stage_setup(port, &admin_headers, &signer, "0.4.1", &traversal_zip, None);
+        prepare_and_stage_setup(port, &admin_headers, &signer, "0.5.1", &traversal_zip, None);
     let (status, body) = http_json(
         port,
         "POST",
@@ -619,7 +619,7 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
     let body = String::from_utf8_lossy(&body).to_string();
     assert_eq!(status, 409, "{body}");
     assert_eq!(json_body(&body)["code"], "upgrade.package");
-    assert!(!site.join("updates/staging/0.4.1/package.zip").exists());
+    assert!(!site.join("updates/staging/0.5.1/package.zip").exists());
     // 截断上传：大小不符。
     let (status, _, body) = http(
         port,
@@ -641,8 +641,8 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
     );
     assert_eq!(status, 200, "{body}");
 
-    let no_binary_zip = make_zip(&[("VERSION", b"0.4.2"), ("README.txt", b"x")]);
-    prepare_and_stage_setup(port, &admin_headers, &signer, "0.4.2", &no_binary_zip, None);
+    let no_binary_zip = make_zip(&[("VERSION", b"0.5.2"), ("README.txt", b"x")]);
+    prepare_and_stage_setup(port, &admin_headers, &signer, "0.5.2", &no_binary_zip, None);
     let (status, _, body) = http(
         port,
         "POST",
@@ -663,9 +663,9 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
     );
     assert_eq!(status, 200, "{body}");
 
-    let pkg_v043 = valid_package("0.4.3");
+    let pkg_v043 = valid_package("0.5.3");
     let (_, point_v043) =
-        prepare_and_stage_setup(port, &admin_headers, &signer, "0.4.3", &pkg_v043, None);
+        prepare_and_stage_setup(port, &admin_headers, &signer, "0.5.3", &pkg_v043, None);
     let (status, _, body) = http(
         port,
         "POST",
@@ -690,7 +690,7 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
         pkg_v043.len()
     );
     assert_eq!(
-        fs::read(site.join("updates/staging/0.4.3/package.zip")).unwrap(),
+        fs::read(site.join("updates/staging/0.5.3/package.zip")).unwrap(),
         pkg_v043
     );
     assert_eq!(uploaded["rollback"]["count"], 4);
@@ -702,7 +702,7 @@ async fn upgrade_package_staging_verifies_and_advances_transaction() {
         &admin_headers,
     );
     assert_eq!(status, 200, "{body}");
-    assert!(!site.join("updates/staging/0.4.3").exists());
+    assert!(!site.join("updates/staging/0.5.3").exists());
     let _ = point_v043;
 
     // 10) 审计：system.upgrade.start 含 staging 成功（package-staged）与失败记录，不含包正文。

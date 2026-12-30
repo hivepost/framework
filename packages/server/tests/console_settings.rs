@@ -2042,7 +2042,7 @@ async fn console_health_reports_checks_and_guards_admin() {
     let health = json_body(&body);
     assert_eq!(health["status"], "warning");
     assert!(health["checkedAtMs"].as_i64().unwrap() > 0);
-    assert_eq!(health["version"], "0.3.2");
+    assert_eq!(health["version"], env!("CARGO_PKG_VERSION"));
     assert_eq!(check_status(&health, "database"), "ok");
     assert_eq!(check_status(&health, "disk"), "ok");
     assert_eq!(check_status(&health, "smtp"), "warning");

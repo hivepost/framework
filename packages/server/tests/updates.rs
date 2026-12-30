@@ -257,7 +257,7 @@ fn write_pinned_plugin(site: &Path) {
         "name": "锁定宿主的演示插件",
         "version": "0.1.0",
         "runs": "local",
-        "hostVersion": "^0.3.0",
+        "hostVersion": "^0.4.0",
         "needs": {},
         "data": { "where": "local-vault", "operator": null },
         "permissions": [],
@@ -524,7 +524,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     // 2) 非信任密钥签名 → 400 update.signature；篡改已签名字段同样拒绝。
     let forged = signed_manifest(
         &attacker,
-        manifest_body("0.4.0", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
+        manifest_body("0.5.0", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
     );
     let (status, parsed, body) = check_offline(port, &admin_headers, &forged);
     assert_eq!(status, 400, "{body}");
@@ -532,9 +532,9 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
 
     let mut tampered = signed_manifest(
         &official,
-        manifest_body("0.4.0", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
+        manifest_body("0.5.0", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
     );
-    tampered["version"] = json!("0.4.1");
+    tampered["version"] = json!("0.5.1");
     let (status, parsed, body) = check_offline(port, &admin_headers, &tampered);
     assert_eq!(status, 400, "{body}");
     assert_eq!(parsed["code"], "update.signature");
@@ -568,7 +568,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
 
     let too_old = signed_manifest(
         &official,
-        manifest_body("0.4.0", "stable", Some("0.3.5"), json!({"min":1,"max":1})),
+        manifest_body("0.5.0", "stable", Some("0.4.5"), json!({"min":1,"max":1})),
     );
     let (status, parsed, body) = check_offline(port, &admin_headers, &too_old);
     assert_eq!(status, 409, "{body}");
@@ -576,7 +576,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
 
     let schema_range = signed_manifest(
         &official,
-        manifest_body("0.4.0", "stable", Some("0.3.0"), json!({"min":2,"max":3})),
+        manifest_body("0.5.0", "stable", Some("0.3.0"), json!({"min":2,"max":3})),
     );
     let (status, parsed, body) = check_offline(port, &admin_headers, &schema_range);
     assert_eq!(status, 409, "{body}");
@@ -592,7 +592,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     assert_eq!(parsed["lastCheck"]["status"], "up-to-date");
     assert_eq!(parsed["lastCheck"]["blockers"], json!([]));
 
-    // 5) 安装锁定宿主插件的扩展（hostVersion ^0.3.0）→ 目标 0.4.0 被阻断。
+    // 5) 安装锁定宿主插件的扩展（hostVersion ^0.4.0）→ 目标 0.5.0 被阻断。
     let (status, _, body) = http(
         port,
         "POST",
@@ -603,7 +603,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     assert_eq!(status, 200, "安装插件失败：{body}");
     let available = signed_manifest(
         &official,
-        manifest_body("0.4.0", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
+        manifest_body("0.5.0", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
     );
     let (status, parsed, body) = check_offline(port, &admin_headers, &available);
     assert_eq!(status, 200, "{body}");
@@ -613,7 +613,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     assert_eq!(blockers.len(), 1, "{blockers:?}");
     assert_eq!(blockers[0]["kind"], "plugin");
     assert_eq!(blockers[0]["id"], PLUGIN_ID);
-    assert_eq!(blockers[0]["requirement"], "^0.3.0");
+    assert_eq!(blockers[0]["requirement"], "^0.4.0");
     let checks = parsed["lastCheck"]["checks"].as_array().unwrap();
     let extension_check = checks
         .iter()
@@ -658,7 +658,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     assert_eq!(parsed["lastCheck"]["status"], "available");
     assert_eq!(parsed["lastCheck"]["compatible"], true);
     assert_eq!(parsed["lastCheck"]["blockers"], json!([]));
-    assert_eq!(parsed["lastCheck"]["manifest"]["version"], "0.4.0");
+    assert_eq!(parsed["lastCheck"]["manifest"]["version"], "0.5.0");
     assert_eq!(
         parsed["lastCheck"]["manifest"]["package"]["sha256"],
         PACKAGE_SHA
@@ -673,7 +673,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     assert_eq!(status, 200, "{body}");
     let badge = json_body(&body);
     assert_eq!(badge["available"], true, "{body}");
-    assert_eq!(badge["availableVersion"], "0.4.0", "{body}");
+    assert_eq!(badge["availableVersion"], "0.5.0", "{body}");
     assert_eq!(badge["blocked"], false, "{body}");
     assert_eq!(badge["count"], 1, "{body}");
     assert_eq!(badge["tone"], "danger", "{body}");
@@ -683,7 +683,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         .filter(|line| line.contains("\"kind\":\"system.upgrade.available\""))
         .count();
     assert_eq!(available_events, 1, "{events_log}");
-    assert!(events_log.contains("\"version\":\"0.4.0\""), "{events_log}");
+    assert!(events_log.contains("\"version\":\"0.5.0\""), "{events_log}");
     // 再次检查同版本：不重复公告。
     let (status, parsed, body) = check_offline(port, &admin_headers, &available);
     assert_eq!(status, 200, "{body}");
@@ -703,7 +703,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         "{notices_raw}"
     );
     assert!(notices_raw.contains("有可用更新"), "{notices_raw}");
-    assert!(notices_raw.contains("v0.4.0"), "{notices_raw}");
+    assert!(notices_raw.contains("v0.5.0"), "{notices_raw}");
     let (status, _, body) = http(
         port,
         "GET",
@@ -780,7 +780,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     // 7) 官方源拉取（chunked 响应）与通道门控：通道不一致 409；切换到 security 后可用并持久化。
     let feed_manifest = signed_manifest(
         &official,
-        manifest_body("0.4.1", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
+        manifest_body("0.5.1", "stable", Some("0.3.0"), json!({"min":1,"max":1})),
     );
     feed.set(200, &feed_manifest, true);
     let (status, _, body) = http(
@@ -794,12 +794,12 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     let parsed = json_body(&body);
     assert_eq!(parsed["lastCheck"]["source"], "feed");
     assert_eq!(parsed["lastCheck"]["status"], "available");
-    assert_eq!(parsed["lastCheck"]["manifest"]["version"], "0.4.1");
+    assert_eq!(parsed["lastCheck"]["manifest"]["version"], "0.5.1");
     assert_eq!(feed.requests(), 1);
 
     let security_manifest = signed_manifest(
         &official,
-        manifest_body("0.4.2", "security", Some("0.3.0"), json!({"min":1,"max":1})),
+        manifest_body("0.5.2", "security", Some("0.3.0"), json!({"min":1,"max":1})),
     );
     let (status, parsed, body) = check_offline(port, &admin_headers, &security_manifest);
     assert_eq!(status, 409, "{body}");
@@ -839,7 +839,7 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     // 当前通道已切到 security：用 security 通道清单触发 schema 超前门控。
     let ahead_manifest = signed_manifest(
         &official,
-        manifest_body("0.4.3", "security", Some("0.3.0"), json!({"min":1,"max":1})),
+        manifest_body("0.5.3", "security", Some("0.3.0"), json!({"min":1,"max":1})),
     );
     let (status, parsed, body) = check_offline(port, &admin_headers, &ahead_manifest);
     assert_eq!(status, 409, "{body}");

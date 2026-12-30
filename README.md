@@ -128,8 +128,8 @@ non-instance-admins.
   (plugin `hostVersion`, platform app `platformVersion`) block or reject the update (`blocked`
   status with a blocker list). Each check is audited as `system.update.check` (metadata only,
   never the release-notes body or key material); a newly available version publishes
-  `system.upgrade.available` once per version. This stage only discovers and validates updates:
-  download, staging, install and restart switching arrive in later stages.
+  `system.upgrade.available` once per version. This stage discovers and validates updates;
+  download, staging, install and restart switching are covered by stages 4C–4G below.
 
 - Host rollback points (upgrade system stage 4B): Console → System → Updates also manages host-local
   rollback points (instance admins only, CSRF protected) stored under
@@ -153,8 +153,8 @@ non-instance-admins.
   pre-restore site files are put back and the request returns `rollback.restore`. Restarting the
   server after a restore is recommended. All operations are audited as `system.upgrade.rollback`
   (`detail.op = create|verify|restore|delete`, metadata only). The update check view embeds a
-  `rollback` summary (capability, host key readiness, count, latest point) that the upcoming
-  upgrade engine will use for automatic pre-upgrade rollback points.
+  `rollback` summary (capability, host key readiness, count, latest point); the upgrade engine
+  uses it to create automatic pre-upgrade rollback points (see 4C-1).
 
 - Upgrade preparation with automatic rollback point (upgrade system stage 4C-1):
   `POST /api/console/updates/upgrade/prepare` re-runs the full 4A manifest
@@ -179,7 +179,7 @@ non-instance-admins.
   exposed). Console → System → Updates shows an "Upgrade preparation" card with the
   target version, rollback point id and a cancel button, and an available update offers
   "Start upgrade preparation (auto rollback point)". Download, staging, apply, restart
-  switching and health checks arrive in the next 4C stage.
+  switching and health checks are covered by stages 4C-2/4C-3/4D below.
 
 - Update package staging (upgrade system stage 4C-2):
   `POST /api/console/updates/upgrade/stage` downloads the package from `package.url`
@@ -201,7 +201,7 @@ non-instance-admins.
   point. Audits record `system.upgrade.start` with `stage: package-staged` on success and
   `stage: staging` with the failure code (metadata only). Console → System → Updates adds
   "Download and stage package", an offline package file picker and staged package details;
-  unpacking, replacement, restart switching and health checks arrive in 4C-3.
+  unpacking, replacement, restart switching and health checks are implemented in 4C-3/4D below.
 
 - Update unpack, apply and auto-rollback (upgrade system stage 4C-3):
   `POST /api/console/updates/upgrade/unpack` extracts the staged package (stored and
@@ -224,7 +224,7 @@ non-instance-admins.
   transaction rejects abort (`409 upgrade.state`) and is finalized automatically when the
   next upgrade preparation starts. Console → System → Updates adds "Unpack and verify",
   "Apply to site" and an applied/restart-pending notice. Release switching and restart
-  arrive in 4D.
+  are implemented in 4D below.
 
 - Release directory and switch protocol (upgrade system stage 4D-1):
   `packages/server/src/platform/deployment.rs` detects the deployment form
@@ -355,7 +355,7 @@ non-instance-admins.
   windowEnabled, windowAllowsNow }`. Console → System → Updates adds an
   "Automatic security updates & maintenance window" card (explicit-enable
   confirmation dialog, switch, UTC weekday/start/duration form, live window
-  state and next window). The execution task arrives in stage 4F-3.
+  state and next window). The execution task is implemented in stage 4F-3 below.
 
 - Automatic security update task (upgrade system stage 4F-3): built-in host
   task `update.auto` (checked hourly, enabled only when
@@ -379,11 +379,11 @@ non-instance-admins.
   `system.upgrade.succeeded` and writes an in-system notice.
   `data/ops/update-state.json` records `autoLastAttempt` (failed versions are
   retried after a 6-hour cooldown). The transaction stops at `applied` (files
-  and `releases/<version>/` installed and verified); switching the release and
-  restarting remain an explicit administrator action in the Updates page
-  because the ops process does not self-restart the running server. The
-  Updates page shows the latest automatic attempt and an automatic-update
-  badge on the transaction; `GET /api/console/tasks` lists `update.auto`.
+  and `releases/<version>/` installed and verified); stage 4G-1 below adds the
+  automatic switch-request hand-off that drives release switch/restart from the
+  running server. The Updates page shows the latest automatic attempt and an
+  automatic-update badge on the transaction; `GET /api/console/tasks` lists
+  `update.auto`.
   Integration test `tests/upgrade_auto.rs` covers default-off, security-only
   enforcement, bad-signature rejection, outside-window skipping, the full
   in-window automatic apply to `applied` (rollback point, system audits,
@@ -527,6 +527,62 @@ non-instance-admins.
   success events (`backup.scheduled.succeeded`) are recorded for future subscribers.
   Console → System → Tasks lists built-in tasks, due state, last run, the copy-ready timer
   command and recent events. The legacy `backup-scheduled` command remains supported.
+### Media library, caching/SEO, backup integration and external-user contract (C1-B)
+
+- Media library (migration 13): `media_assets` stores metadata (unique `sha256`, `filename`,
+  `mime`, `size_bytes`, `width`/`height`, `alt`/`title`, `variants` JSONB, `created_by`); object
+  files live under the site's `data/media/objects/<sha[..2]>/<sha256>` content-addressed store
+  (originals and size variants deduplicate at the same path). Uploads sniff MIME from magic bytes:
+  only PNG / JPEG / WebP / GIF, PDF and plain text / Markdown are accepted; SVG / HTML / JS and
+  other active content are rejected. Image dimensions are bounded (at most 12000 px per side and
+  60 million pixels total); PNG / JPEG / WebP get 480w (small) / 960w (medium) downscaled variants
+  (never upscaled), GIF keeps the original.
+- Quotas and management: 8 MiB per file, 200 MiB / 2000 assets per library. Console
+  "Manage → Media" supports upload (file + alt), preview, alt editing, copy `/media/<sha256>`,
+  delete and "Clean up unused media". APIs: `GET /api/console/content/media`,
+  `POST /api/console/content/media/upload` (raw bytes, `Content-Type: application/octet-stream`,
+  route-level 8 MiB limit), `POST/DELETE /api/console/content/media/{id}`,
+  `POST /api/console/content/media/cleanup`; instance admin + CSRF only, audited as
+  `content.media.upload/update/delete/cleanup`. Deleting media referenced by an entry cover
+  (`featured_media_id`) or body image block returns `409 content.media-in-use`; orphan cleanup
+  removes only unreferenced assets and object files.
+- Public media: `GET /media/{sha256}` (original or any variant digest) returns raw bytes with
+  `Cache-Control: public, max-age=31536000, immutable`, `ETag` / conditional 304,
+  `X-Content-Type-Options: nosniff` and `Content-Security-Policy: default-src 'none'; sandbox`;
+  images are `inline`, non-image attachments force `Content-Disposition: attachment` (UTF-8
+  filename). Entries support a cover image `featuredMediaId` and body image blocks
+  `![alt](/media/<sha256>)` (validated as an existing image on save); detail pages render
+  `<figure class="hp-figure">` with `srcset` / `sizes`, `loading="lazy"`, `decoding="async"` and
+  dimensions, and the cover feeds `og:image`.
+- Caching and SEO: public content pages emit `canonical`, `meta robots` (`index,follow` normally,
+  `noindex,nofollow` on error pages), Open Graph (`og:title` / `og:description` / `og:type` /
+  `og:url` / `og:site_name` / `og:image`) and Twitter cards; responses carry `ETag` (SHA-256 of
+  rendered HTML) and `Cache-Control: public, max-age=0, must-revalidate`, with `If-None-Match`
+  returning 304 (no body, keeping ETag / Cache-Control / CSP). `GET /robots.txt` outputs the
+  absolute Sitemap URL; `GET /sitemap.xml` lists published entries `/c/{type}/{slug}` with
+  `lastmod` (up to 5000 entries); both return 503 in maintenance mode. `/p/*` plugin public pages
+  keep `Cache-Control: no-store`.
+- Backup integration: platform schema v13 (30 tables = v12 + `media_assets`); new backup
+  manifests add a `media` component (`{ file: "media", files, bytes, sha256 }` closure digest +
+  `includes.mediaFiles`) and backup directories carry `media/objects/...`. Verify / restore
+  check every file's SHA-256 and compare the set with `media_assets` (including variants);
+  missing, tampered or mismatched files fail closed (`server-backup.closure` /
+  `server-backup.media`); older schema ≤ 12 backups without the media component stay compatible.
+  Rollback-point file snapshots include `data/media/`; full-site backup zips and `restore-site`
+  carry media objects automatically.
+- External-user contract v1 (reserved, no business tables): `packages/server/src/platform/external_users.rs`
+  defines `ExternalUserProvider` (`provider_id` / `authenticate`) and
+  `register_external_user_provider` injection. The host returns only `ExternalPrincipal`
+  (`subject` / `displayName` / `provider` / `roles` / `scope: "public"` /
+  `operatorSessionIssued: false` / `agentRepresentable: false` / `contract: "external-user/v1"`):
+  it never issues operator sessions and the Agent never represents external users. Public
+  endpoints `GET /api/external/v1/status` and `POST /api/external/v1/authenticate`
+  (`{ "credential": "..." }`): no provider returns `503 external-user.unavailable`, invalid
+  credentials `401 external-user.unauthorized`, provider failure `502 external-user.provider`,
+  all responses `Cache-Control: no-store`; no external-user business tables are created.
+
+### Scheduled tasks and events
+
 - Plugin event subscriptions: a plugin manifest may declare `events[]` entries
   `{ "id": "...", "event": "<kind>", "action": "<action-id>", "title": "...", "purpose": "..." }`
   (up to 16 per plugin, unique lowercase-hyphen ids) to subscribe to host event-bus kinds from a
@@ -610,8 +666,11 @@ non-instance-admins.
   PostgreSQL 17 service (the real-PG integration tests run instead of being skipped), and
   `xtask verify-template`.
 - `.github/workflows/release.yml`: builds the server zip on Linux, Windows and macOS. Manual
-  dispatch uploads the artifacts; pushing a tag such as `v0.3.0` additionally publishes a GitHub
-  Release with `hivepost-server-<version>-<platform>.zip` and its `.sha256` for every platform.
+  dispatch uploads the artifacts; pushing a tag such as `v0.4.0` additionally publishes a GitHub
+  Release with `hivepost-server-<version>-<platform>.zip` and its `.sha256` for every platform
+  (the macOS arm64 leg is optional so runner capacity outages do not block publishing the other
+  platforms). Release `v0.4.0` ships the complete upgrade system (stages 4A–4G), typed content,
+  the media library with public caching/SEO, backup integration and the external-user contract.
 
 ## License
 
@@ -683,17 +742,17 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 在解压目录里直接运行 `hivepost-server`（无需参数）：exe 所在目录含 `config/` 与 `plugins/` 时自动作为站点根。覆盖升级：停服 → 把新 zip 解压覆盖到同一目录（覆盖程序、`VERSION`、`README.txt`、`config/hivepost.example.json`、内置 `plugins/` 与示例主题/应用）→ 重新启动。`config/hivepost.json`、`data/`、`backups/`、`logs/` 与用户新增的主题/插件/应用不在 zip 里，原样保留。启动自动迁移：站点状态（`data/site-state.json`，`hivepost_host::site_upgrade` 版本化站点迁移；降级启动 `site.version-ahead` 与数据超前 `site.state-ahead` 均 fail-closed）、数据库 schema（连接时自动应用待执行迁移，带校验和与锁）、内核状态（`align_state`）。
 
-**更新检查（升级系统 4A）**：控制台「系统 → 更新」（仅实例管理员）展示当前版本、站点数据 schema、目标平台、更新通道（`stable` / `security`）、更新签名信任根与官方更新源配置状态，以及最近一次检查结果（存 `data/ops/update-state.json`，0600、原子写）。`POST /api/console/updates/check` 先校验签名更新清单 `update-manifest` v1（渠道、版本、`minFromVersion`、`schemaRange`、目标平台、包 SHA-256/大小、更新日志、`publishedAt`，以及对去掉 `signature` 后的清单做 JCS 规范化后的 Ed25519 签名）；清单来源为粘贴的离线清单或从 `HIVEPOST_UPDATE_FEED_URL` 拉取，受信任的官方更新公钥来自 `HIVEPOST_UPDATE_PUBLIC_KEY`（SPKI base64url，逗号分隔可配多把）。错签名/缺签名一律拒绝（`update.signature`）；降级（`update.downgrade`）、最低来源版本不足（`update.source-too-old`）、站点 schema 不在区间（`update.schema-range`）、站点数据超前（`update.state-ahead`）、通道/平台不符、以及已安装扩展不兼容（插件 `hostVersion`、平台应用 `platformVersion`）会阻断或拒绝更新（阻断时状态 `blocked` 并列出阻断项）。每次检查写审计 `system.update.check`（只记元信息，不记更新日志正文与密钥）；新版本首次可用时只公告一次 `system.upgrade.available`。本切片只做发现与校验：下载、暂存、安装与重启切换在后续切片落地。
+**更新检查（升级系统 4A）**：控制台「系统 → 更新」（仅实例管理员）展示当前版本、站点数据 schema、目标平台、更新通道（`stable` / `security`）、更新签名信任根与官方更新源配置状态，以及最近一次检查结果（存 `data/ops/update-state.json`，0600、原子写）。`POST /api/console/updates/check` 先校验签名更新清单 `update-manifest` v1（渠道、版本、`minFromVersion`、`schemaRange`、目标平台、包 SHA-256/大小、更新日志、`publishedAt`，以及对去掉 `signature` 后的清单做 JCS 规范化后的 Ed25519 签名）；清单来源为粘贴的离线清单或从 `HIVEPOST_UPDATE_FEED_URL` 拉取，受信任的官方更新公钥来自 `HIVEPOST_UPDATE_PUBLIC_KEY`（SPKI base64url，逗号分隔可配多把）。错签名/缺签名一律拒绝（`update.signature`）；降级（`update.downgrade`）、最低来源版本不足（`update.source-too-old`）、站点 schema 不在区间（`update.schema-range`）、站点数据超前（`update.state-ahead`）、通道/平台不符、以及已安装扩展不兼容（插件 `hostVersion`、平台应用 `platformVersion`）会阻断或拒绝更新（阻断时状态 `blocked` 并列出阻断项）。每次检查写审计 `system.update.check`（只记元信息，不记更新日志正文与密钥）；新版本首次可用时只公告一次 `system.upgrade.available`。本切片负责发现与校验；下载、暂存、应用、重启切换与自动更新闭环已在 4C–4G 落地（见下文）。
 
-**回滚点（升级系统 4B）**：控制台「系统 → 更新」同时管理宿主内部回滚点（仅实例管理员 + CSRF），存于 `data/ops/rollback-points/<pointId>/`（0600、原子写、最多保留 5 个，超出淘汰最旧）：每个回滚点 = 数据库逻辑快照（`database.bin`，复用备份引擎的平台表 + 应用数据闭包导出）+ 站点文件快照（`files.bin`：`VERSION`、`config/`、`themes/`、`plugins/`、`apps/`、`data/` 本机状态；排除 `backups/`、`logs/`、`updates/`、`data/ops/rollback-points/` 与宿主密钥）+ 带 MAC 的 `manifest.json`。快照先 gzip 再用 AES-256-GCM 加密，密钥经 HKDF 从宿主本机临时密钥 `data/ops/rollback-key` 派生（32 字节随机 hex、0600、首次使用生成；仅宿主进程持有，API/审计/状态永不回显，也不进入用户备份 zip）；清单用同源 HMAC-SHA256 MAC 防篡改。接口：`GET/POST /api/console/updates/rollback-points`、`GET/DELETE .../{id}`、`POST .../{id}/verify`（解密 + 清单 MAC + 快照摘要 + 结构 + 文件路径校验；篡改返回 `rollback.corrupt`，宿主密钥缺失返回 `rollback.key`）、`POST .../{id}/restore`。恢复先完整校验快照，再自动开启维护模式并在结束后还原恢复前维护状态；文件替换按快照覆盖并移除快照外的新增文件（排除目录保持不动），数据库在单事务内清空现有平台/应用 schema 并按快照重建（失败整事务回滚）；任一阶段失败会回退已替换的站点文件并返回 `rollback.restore`；恢复完成后建议重启服务。所有操作审计 `system.upgrade.rollback`（`detail.op = create|verify|restore|delete`，仅元信息）。更新检查视图内嵌 `rollback` 摘要（能力、宿主密钥就绪、数量与最近回滚点），供后续升级引擎在应用更新前自动创建回滚点。
+**回滚点（升级系统 4B）**：控制台「系统 → 更新」同时管理宿主内部回滚点（仅实例管理员 + CSRF），存于 `data/ops/rollback-points/<pointId>/`（0600、原子写、最多保留 5 个，超出淘汰最旧）：每个回滚点 = 数据库逻辑快照（`database.bin`，复用备份引擎的平台表 + 应用数据闭包导出）+ 站点文件快照（`files.bin`：`VERSION`、`config/`、`themes/`、`plugins/`、`apps/`、`data/` 本机状态；排除 `backups/`、`logs/`、`updates/`、`data/ops/rollback-points/` 与宿主密钥）+ 带 MAC 的 `manifest.json`。快照先 gzip 再用 AES-256-GCM 加密，密钥经 HKDF 从宿主本机临时密钥 `data/ops/rollback-key` 派生（32 字节随机 hex、0600、首次使用生成；仅宿主进程持有，API/审计/状态永不回显，也不进入用户备份 zip）；清单用同源 HMAC-SHA256 MAC 防篡改。接口：`GET/POST /api/console/updates/rollback-points`、`GET/DELETE .../{id}`、`POST .../{id}/verify`（解密 + 清单 MAC + 快照摘要 + 结构 + 文件路径校验；篡改返回 `rollback.corrupt`，宿主密钥缺失返回 `rollback.key`）、`POST .../{id}/restore`。恢复先完整校验快照，再自动开启维护模式并在结束后还原恢复前维护状态；文件替换按快照覆盖并移除快照外的新增文件（排除目录保持不动），数据库在单事务内清空现有平台/应用 schema 并按快照重建（失败整事务回滚）；任一阶段失败会回退已替换的站点文件并返回 `rollback.restore`；恢复完成后建议重启服务。所有操作审计 `system.upgrade.rollback`（`detail.op = create|verify|restore|delete`，仅元信息）。更新检查视图内嵌 `rollback` 摘要（能力、宿主密钥就绪、数量与最近回滚点），升级引擎据此在应用更新前自动创建回滚点（见 4C-1）。
 
-**升级准备与自动升级回滚点（升级系统 4C-1）**：`POST /api/console/updates/upgrade/prepare` 先重新执行 4A 全量门控（验签、通道/平台、降级、`minFromVersion`、站点 schema 区间/超前、已安装扩展兼容），再原子占位升级锁与事务文件 `data/ops/upgrade-transaction.json`（`create_new`、0600；schema 1：令牌、阶段、版本、包哈希、密钥指纹、准备前维护状态），自动开启维护模式（`站点正在升级，请稍候。`）并在下载/应用任何内容之前自动创建 `trigger: "upgrade"` 回滚点。已有升级事务返回 `409 upgrade.in-progress`；扩展不兼容返回 `409 update.incompatible` 并附 `blockers`；已是最新返回 `409 upgrade.not-available`；创建回滚点或切换维护模式失败会完整撤销准备（删除事务文件、恢复维护状态）。审计 `system.upgrade.start`（成功/失败，含阶段与元信息）与 `system.upgrade.rollback`（`op: create`、`trigger: upgrade`）。`POST /api/console/updates/upgrade/abort` 恢复准备前的维护状态（开关与自定义文案）、清除事务文件并保留已创建的升级回滚点；审计 `system.upgrade.fail`（`reason: aborted`，无进行中事务时返回 `409 upgrade.none`）。`GET /api/console/updates` 内嵌 `upgrade: { inProgress, transaction }`（不回显令牌）。控制台「系统 → 更新」新增「升级准备」卡（目标版本、升级回滚点、取消按钮），可用更新时提供「开始升级准备（自动创建回滚点）」；下载、暂存、应用、重启切换与健康检查留待 4C 下一切片。
+**升级准备与自动升级回滚点（升级系统 4C-1）**：`POST /api/console/updates/upgrade/prepare` 先重新执行 4A 全量门控（验签、通道/平台、降级、`minFromVersion`、站点 schema 区间/超前、已安装扩展兼容），再原子占位升级锁与事务文件 `data/ops/upgrade-transaction.json`（`create_new`、0600；schema 1：令牌、阶段、版本、包哈希、密钥指纹、准备前维护状态），自动开启维护模式（`站点正在升级，请稍候。`）并在下载/应用任何内容之前自动创建 `trigger: "upgrade"` 回滚点。已有升级事务返回 `409 upgrade.in-progress`；扩展不兼容返回 `409 update.incompatible` 并附 `blockers`；已是最新返回 `409 upgrade.not-available`；创建回滚点或切换维护模式失败会完整撤销准备（删除事务文件、恢复维护状态）。审计 `system.upgrade.start`（成功/失败，含阶段与元信息）与 `system.upgrade.rollback`（`op: create`、`trigger: upgrade`）。`POST /api/console/updates/upgrade/abort` 恢复准备前的维护状态（开关与自定义文案）、清除事务文件并保留已创建的升级回滚点；审计 `system.upgrade.fail`（`reason: aborted`，无进行中事务时返回 `409 upgrade.none`）。`GET /api/console/updates` 内嵌 `upgrade: { inProgress, transaction }`（不回显令牌）。控制台「系统 → 更新」新增「升级准备」卡（目标版本、升级回滚点、取消按钮），可用更新时提供「开始升级准备（自动创建回滚点）」；下载、暂存、应用、重启切换与健康检查已在 4C-2/4C-3/4D 落地（见下文）。
 
-**更新包 staging（升级系统 4C-2）**：`POST /api/console/updates/upgrade/stage` 从升级事务记录的 `package.url` 下载更新包，`POST /api/console/updates/upgrade/stage/upload` 上传离线更新包（`Content-Type: application/zip`，该路由与备份导入是仅有的两个 zip 例外）；两者要求事务处于 `rollback-point-ready`，严格校验包大小（`409 upgrade.package-size`）、SHA-256（`409 upgrade.package-hash`，必须与验签清单一致）与 ZIP 结构（`409 upgrade.package`：拒绝路径穿越/绝对路径/重复条目/不支持的压缩方式/ZIP64/压缩炸弹/缺少 `VERSION` 或 `hivepost-server` 程序、禁止携带 `config/hivepost.json` 与 `data/`、`backups/`、`logs/` 内容），通过后原子写入 `updates/staging/<版本>/package.zip` 并把事务推进到 `package-staged`（记录来源 `feed`/`offline`、字节数、摘要、条目数、解压总大小、暂存时间）；失败不改变事务阶段，可重试；已有暂存返回 `409 upgrade.state`；无清单地址时 `409 upgrade.source`；源错误 `502 upgrade.fetch`。取消升级准备会同时清理 `updates/staging/<版本>` 并保留升级回滚点。审计 `system.upgrade.start` 记录 `stage: package-staged` 成功与 `stage: staging` 失败（仅元信息）。控制台「升级准备」卡新增「下载并暂存更新包」「离线更新包」上传与暂存结果展示；解包替换、重启切换与健康检查留待 4C-3。
+**更新包 staging（升级系统 4C-2）**：`POST /api/console/updates/upgrade/stage` 从升级事务记录的 `package.url` 下载更新包，`POST /api/console/updates/upgrade/stage/upload` 上传离线更新包（`Content-Type: application/zip`，该路由与备份导入是仅有的两个 zip 例外）；两者要求事务处于 `rollback-point-ready`，严格校验包大小（`409 upgrade.package-size`）、SHA-256（`409 upgrade.package-hash`，必须与验签清单一致）与 ZIP 结构（`409 upgrade.package`：拒绝路径穿越/绝对路径/重复条目/不支持的压缩方式/ZIP64/压缩炸弹/缺少 `VERSION` 或 `hivepost-server` 程序、禁止携带 `config/hivepost.json` 与 `data/`、`backups/`、`logs/` 内容），通过后原子写入 `updates/staging/<版本>/package.zip` 并把事务推进到 `package-staged`（记录来源 `feed`/`offline`、字节数、摘要、条目数、解压总大小、暂存时间）；失败不改变事务阶段，可重试；已有暂存返回 `409 upgrade.state`；无清单地址时 `409 upgrade.source`；源错误 `502 upgrade.fetch`。取消升级准备会同时清理 `updates/staging/<版本>` 并保留升级回滚点。审计 `system.upgrade.start` 记录 `stage: package-staged` 成功与 `stage: staging` 失败（仅元信息）。控制台「升级准备」卡新增「下载并暂存更新包」「离线更新包」上传与暂存结果展示；解包替换、重启切换与健康检查已在 4C-3/4D 落地（见下文）。
 
-**解包校验、应用与失败自动回滚（升级系统 4C-3）**：`POST /api/console/updates/upgrade/unpack` 对暂存包重验 SHA-256 后解出 stored/deflate 条目（校验解压大小与 CRC-32），原子解包到 `updates/unpacked/<版本>/` 并校验资产（`VERSION` 含目标版本、内置插件清单可解析、示例配置与主题 JSON 合法、不得含 `updates/` 等受保护路径）；`POST /api/console/updates/upgrade/apply` 把解包文件覆盖到站点（`config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/` 跳过；程序文件带改名回退以支持运行中替换），随后执行健康检查（站点配置/状态可读、已装插件清单与主题 JSON 合法、宿主健康检查无 error）；成功则事务进入 `applied`（待重启）、还原维护状态、清理暂存与解包目录并审计 `system.upgrade.success`；失败则自动回滚到升级回滚点、清除事务、审计 `system.upgrade.fail`（`reason: apply-failed`）与 `system.upgrade.rollback`（`op: restore`、`auto: true`）并返回 `upgrade.apply-failed`；`applied` 事务禁止取消（409 `upgrade.state`），下次开始升级准备时自动收尾。控制台新增「解包并校验」「应用到站点」与已应用待重启提示；发布切换与重启留待 4D。
+**解包校验、应用与失败自动回滚（升级系统 4C-3）**：`POST /api/console/updates/upgrade/unpack` 对暂存包重验 SHA-256 后解出 stored/deflate 条目（校验解压大小与 CRC-32），原子解包到 `updates/unpacked/<版本>/` 并校验资产（`VERSION` 含目标版本、内置插件清单可解析、示例配置与主题 JSON 合法、不得含 `updates/` 等受保护路径）；`POST /api/console/updates/upgrade/apply` 把解包文件覆盖到站点（`config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/` 跳过；程序文件带改名回退以支持运行中替换），随后执行健康检查（站点配置/状态可读、已装插件清单与主题 JSON 合法、宿主健康检查无 error）；成功则事务进入 `applied`（待重启）、还原维护状态、清理暂存与解包目录并审计 `system.upgrade.success`；失败则自动回滚到升级回滚点、清除事务、审计 `system.upgrade.fail`（`reason: apply-failed`）与 `system.upgrade.rollback`（`op: restore`、`auto: true`）并返回 `upgrade.apply-failed`；`applied` 事务禁止取消（409 `upgrade.state`），下次开始升级准备时自动收尾。控制台新增「解包并校验」「应用到站点」与已应用待重启提示；发布切换与重启已在 4D 落地（见下文）。
 
-**发布目录与切换协议（升级系统 4D-1）**：新增 `packages/server/src/platform/deployment.rs` 识别部署形态（站点目录 / systemd / 容器；`HIVEPOST_DEPLOYMENT=site|systemd|container` 可显式覆盖，自动识别容器标记与 systemd `INVOCATION_ID`/`JOURNAL_STREAM`），把校验通过的更新包安装到不可变发布目录 `releases/<版本>/`（先写临时目录再替换、跳过受保护用户路径、Unix 上恢复 `hivepost-server*` 可执行位），并维护 `current` 指针（Unix 为相对符号链接、原子 rename 切换；Windows 为目录联接）。`POST /api/console/updates/upgrade/apply` 在应用站点文件并通过健康检查后安装 `releases/<目标版本>/`（写入事务 `release` 字段，自动回滚时清理）。`POST /api/console/updates/upgrade/switch` 要求事务处于 `applied`，把 `current` 切换至 `releases/<目标版本>/`、事务进入 `switched`、清理超过 5 个的旧发布（永不删除 current 指向的发布）并审计 `system.upgrade.success`（`stage: switched`）。容器与 systemd 形态不原地修改文件：`apply`/`switch` 返回 `409 upgrade.manual-deploy` 并给出重建镜像或部署后 `systemctl restart` 的提示；`GET /api/console/updates` 新增 `deployment: { form, inPlaceUpgrade, restartMode, currentRelease, releases, guidance }`。回滚点文件快照排除 `releases/` 与 `current`，恢复后按恢复出的 `VERSION` 重新对齐 `current`。控制台「系统 → 更新」新增「部署形态」卡与「切换到新发布」按钮；Unix 自重启与 Windows updater helper 留待 4D-2。
+**发布目录与切换协议（升级系统 4D-1）**：新增 `packages/server/src/platform/deployment.rs` 识别部署形态（站点目录 / systemd / 容器；`HIVEPOST_DEPLOYMENT=site|systemd|container` 可显式覆盖，自动识别容器标记与 systemd `INVOCATION_ID`/`JOURNAL_STREAM`），把校验通过的更新包安装到不可变发布目录 `releases/<版本>/`（先写临时目录再替换、跳过受保护用户路径、Unix 上恢复 `hivepost-server*` 可执行位），并维护 `current` 指针（Unix 为相对符号链接、原子 rename 切换；Windows 为目录联接）。`POST /api/console/updates/upgrade/apply` 在应用站点文件并通过健康检查后安装 `releases/<目标版本>/`（写入事务 `release` 字段，自动回滚时清理）。`POST /api/console/updates/upgrade/switch` 要求事务处于 `applied`，把 `current` 切换至 `releases/<目标版本>/`、事务进入 `switched`、清理超过 5 个的旧发布（永不删除 current 指向的发布）并审计 `system.upgrade.success`（`stage: switched`）。容器与 systemd 形态不原地修改文件：`apply`/`switch` 返回 `409 upgrade.manual-deploy` 并给出重建镜像或部署后 `systemctl restart` 的提示；`GET /api/console/updates` 新增 `deployment: { form, inPlaceUpgrade, restartMode, currentRelease, releases, guidance }`。回滚点文件快照排除 `releases/` 与 `current`，恢复后按恢复出的 `VERSION` 重新对齐 `current`。控制台「系统 → 更新」新增「部署形态」卡与「切换到新发布」按钮；Unix 自重启与 Windows updater helper 已在 4D-2 落地（见下文）。
 
 **跨平台重启协议（升级系统 4D-2）**：`POST /api/console/updates/upgrade/switch` 同时负责重启服务。Unix 上先原子切换 `current` 符号链接，再以原参数加 `--site-dir` 拉起新发布目录中的服务端程序并注入 `HIVEPOST_RESTART_GRACE_MS`（新进程在旧进程退出期间重试绑定监听地址），事务记录 `restart: { mode: "self", launchedPid }`，旧进程写完响应后优雅退出（1.5 秒兜底强制退出）。Windows 上先写 `data/ops/upgrade-restart-plan.json`（0600）并独占持有 `data/ops/upgrade-restart.lock`，再启动分离的 updater helper（`hivepost-server __hivepost-upgrade-helper --plan <文件>`）后退出；helper 等待重启锁释放（即旧进程退出）后把 `current` 目录联接切到 `releases/<版本>/`，以日志重定向拉起新程序并写 `data/ops/upgrade-restart-result.json`（失败时把事务由 `switched` 回退为 `applied`）。新进程启动时 `finalize_restart_on_boot` 识别 `switched` 事务且 `current` 指向目标发布，清理事务、裁剪旧发布、标记重启结果并审计 `system.upgrade.success`（`stage: restarted`，系统身份）；`upgrade.lastRestart` 暴露最近重启结果。控制台「系统 → 更新」展示重启进度/结果并在重启后自动刷新。集成测试 `tests/upgrade_restart.rs` 覆盖 helper 等待锁/切换/拉起/失败回退与完整切换-重启-收尾链路。
 
@@ -701,7 +760,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 **更新通知与站内提醒（升级系统 4F-1）**：升级与扩展更新生命周期统一经宿主事件总线通知：应用更新成功发布 `system.upgrade.succeeded`，应用失败发布 `system.upgrade.failed`，自动回滚成功再发布 `system.upgrade.rollback`；扩展更新逐项发布 `extension.update.succeeded` / `extension.update.failed`（已加入 `HOST_EVENT_KINDS` 白名单，插件可只读订阅）。既有订阅者按事件发送 SMTP 通知（未配置 SMTP/通知邮箱时记为 `skipped`）。新增 `packages/server/src/platform/notices.rs`：站内系统提醒落盘 `data/ops/system-notices.json`（schema 1、0600、原子写、最多 50 条），事件总线为上述更新事件自动追加脱敏提醒（版本号、阶段、扩展 id、错误码，不含令牌/正文）；`GET /api/console/updates` 新增 `notifications`（最近更新发信记录）与 `notices`（未读数 + 最近提醒），`GET /api/console/agent` 新增 `notices`。新增保护接口 `POST /api/console/notices/{notice_id}/read` 与 `POST /api/console/notices/read-all`（仅实例管理员 + CSRF，不存在的提醒返回 404 `notice.not-found`，审计 `system.notice.read`）。控制台更新页新增「更新通知」卡（站内提醒、全部/单条标记已读、最近发信记录），Agent 页新增「系统提醒」卡；中英词条同步。
 
-**维护窗口与自动安全更新开关（升级系统 4F-2）**：`console/settings.json` 的 `updates` 扩展为 `{ channel, autoSecurityEnabled, maintenanceWindow }`：自动安全更新默认关闭，只有实例管理员可通过新增保护接口 `POST /api/console/updates/settings`（仅实例管理员 + CSRF）显式开启；`maintenanceWindow` 为 UTC 周计划（`enabled`、`weekdays` 1=周一…7=周日、`startMinute` 0–1439、`durationMinutes` 15–720，可跨午夜），默认未启用（未启用时不限制时间，启用后自动安全更新只在窗口内运行）。非法通道返回 `400 update.channel`、非法窗口返回 `400 update.window`；保存写入 `console/settings.json`（0600）并审计 `system.update.settings`（不记敏感值）；更新通道切换保留自动安全更新开关与维护窗口设置；旧设置或损坏值安全归一化为稳定版/关闭/默认窗口。`GET /api/console/updates` 新增 `settings`、`window: { enabled, allowedNow, inWindow, timezone: "UTC", nextStartAtMs, windowEndsAtMs }`，`autoUpdate` 变为 `{ supported: true, enabled, channel: "security", onlySecurity: true, windowEnabled, windowAllowsNow }`；控制台「系统 → 更新」新增「自动安全更新与维护窗口」卡（显式开启确认对话框、开关、UTC 星期/开始时间/持续时长表单、窗口运行态与下次窗口展示）并同步中英词条；自动安装执行任务留待 4F-3。
+**维护窗口与自动安全更新开关（升级系统 4F-2）**：`console/settings.json` 的 `updates` 扩展为 `{ channel, autoSecurityEnabled, maintenanceWindow }`：自动安全更新默认关闭，只有实例管理员可通过新增保护接口 `POST /api/console/updates/settings`（仅实例管理员 + CSRF）显式开启；`maintenanceWindow` 为 UTC 周计划（`enabled`、`weekdays` 1=周一…7=周日、`startMinute` 0–1439、`durationMinutes` 15–720，可跨午夜），默认未启用（未启用时不限制时间，启用后自动安全更新只在窗口内运行）。非法通道返回 `400 update.channel`、非法窗口返回 `400 update.window`；保存写入 `console/settings.json`（0600）并审计 `system.update.settings`（不记敏感值）；更新通道切换保留自动安全更新开关与维护窗口设置；旧设置或损坏值安全归一化为稳定版/关闭/默认窗口。`GET /api/console/updates` 新增 `settings`、`window: { enabled, allowedNow, inWindow, timezone: "UTC", nextStartAtMs, windowEndsAtMs }`，`autoUpdate` 变为 `{ supported: true, enabled, channel: "security", onlySecurity: true, windowEnabled, windowAllowsNow }`；控制台「系统 → 更新」新增「自动安全更新与维护窗口」卡（显式开启确认对话框、开关、UTC 星期/开始时间/持续时长表单、窗口运行态与下次窗口展示）并同步中英词条；自动安装执行任务已在 4F-3 落地（见下文）。
 
 **自动安全更新任务（升级系统 4F-3）**：新增内置任务 `update.auto`（每小时检查一次，仅当 `updates.autoSecurityEnabled = true` 时启用；默认关闭、仅实例管理员可显式开启）；维护窗口启用时仅在窗口内允许执行，窗口外 `task-run` 跳过（`skippedReason: outside-maintenance-window`），显式 `--task update.auto` 同样受窗口约束。任务实现 `updates::run_auto_security_in_ops`：在 ops 进程构造最小平台状态，只从官方源 `HIVEPOST_UPDATE_FEED_URL` 拉取签名清单并强制 `security` 通道（`stable` 清单跳过且不落任何副作用），执行完整 4A 门控（验签/平台/降级/最低来源版本/站点 schema/扩展兼容；阻断记 `update.incompatible` 并失败）；通过后复用升级准备（升级锁事务 `trigger: "auto"`、维护模式、自动创建 `trigger: upgrade` 回滚点）、暂存（官方源下载）、解包校验与应用（含发布目录安装、健康检查与失败自动回滚），审计为 `system` 身份（`system.update.check`、`system.upgrade.start`、`system.upgrade.rollback`、`system.upgrade.success/fail`，阶段记录带 `auto: true`，请求 id 固定 `auto-security-update`）；应用成功发布 `system.upgrade.succeeded` 并写站内提醒；状态记录 `data/ops/update-state.json` 的 `autoLastAttempt`（失败后同版本 6 小时冷却）。应用后事务进入 `applied`（文件与 `releases/<version>/` 已安装、健康检查通过），并写入切换重启请求交由服务端自动收尾到 `switched`/`restarted`（见 4G-1）。更新页展示最近自动安全更新结果与「自动安全更新」触发标记；`GET /api/console/tasks` 含 `update.auto` 描述与「最近自动安全更新」状态；集成测试 `tests/upgrade_auto.rs` 覆盖默认关闭、仅 security 通道、错签名拒绝、维护窗口外跳过、窗口内全链路自动应用到 `applied`（回滚点/系统审计/事件/提醒）与已有事务跳过。
 
@@ -714,7 +773,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 ### CI 与发布
 
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
-- `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip；手动触发只上传产物，推 `v*` tag（如 `v0.3.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。
+- `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip（macOS arm64 臂为可选，runner 容量不足时不阻塞其余平台发布）；手动触发只上传产物，推 `v*` tag（如 `v0.4.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。`v0.4.0` 包含完整升级系统（4A–4G）、类型化内容、媒体库与公开缓存/SEO、备份衔接及外部用户契约。
 
 只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回 `/`），普通成员登录后进入工作区应用 `/`（管理员也可从控制台侧栏「打开工作区」进入）。控制台左栏 总览 / 内容 / 媒体 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；「扩展」页对已安装插件展示来源（官方内置/市场/侧载/自建）、验签状态与判定、发布者、产物 SHA-256 摘要、自动更新开关、下架/安全公告与降级标记，提供权限与授权面板（逐项授予/拒绝/撤销，授予时由内核按推荐档位处理）以及带确认对话框的卸载（撤销所有工作区启用/授权、保留数据）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、邮件（SMTP 服务器/端口/加密方式/用户名与密码/发件人，密码只写不回显，可发送纯文本测试邮件）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；系统另有「站点健康」页：一键检查 PostgreSQL、数据目录可写性、SMTP 与通知接收邮箱、定时备份状态与维护模式，给出总体状态（正常/需要留意/存在异常）、各检查项摘要与处理建议，响应不泄露连接串/口令/配置细节；「任务」页：展示内置宿主任务、启用/到期状态、最近运行与统一外部定时器命令并列出最近事件；「审计」页：查看实例与当前工作区的管理操作记录（时间、范围、操作者、动作、结果、目标、详情），支持动作前缀筛选与按 id 倒序分页加载，仅实例管理员可见；`Ctrl/⌘ K` 命令面板与亮/暗切换。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
 
