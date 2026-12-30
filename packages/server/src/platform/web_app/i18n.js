@@ -1521,8 +1521,11 @@
     '周三': 'Wed',
     '周四': 'Thu',
     '周五': 'Fri',
-    '周六': 'Sat',
-    '周日': 'Sun',
+    '周六': 'Saturday',
+    '周日': 'Sunday',
+    '最近自动安全更新': 'Latest automatic security update',
+    '保存会写入 system.update.settings 审计；关闭开关或窗口立即生效；外部定时器运行 task-run 时才会执行自动安全更新任务': 'Saving is audited as system.update.settings; turning the switch or window off takes effect immediately; automatic security updates only run when an external timer invokes task-run.',
+    '本次升级由「自动安全更新」任务在维护窗口内自动完成门控、回滚点与应用到站点（仅 security 通道）；切换到新发布并重启仍需管理员确认。': 'This upgrade was automatically prepared, gated, rollback-pointed and applied by the automatic security update task inside the maintenance window (security channel only); switching to the new release and restarting still requires administrator confirmation.',
     /* 系统 · 更新 · 回滚点 */
     '回滚点': 'Rollback points',
     '宿主密钥已就绪': 'Host key ready',

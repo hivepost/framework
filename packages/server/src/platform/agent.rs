@@ -3061,7 +3061,7 @@ async fn trigger_scheduled_task(
 
 /// 在 `hivepost-server-ops task-run` 进程中构造最小平台状态执行 Agent 定时任务：
 /// 连接平台数据库（宿主只读工具需要）、打开内核（插件动作与工具目录）并加载本机状态。
-async fn build_ops_state(
+pub(crate) async fn build_ops_state(
     ctx: &super::tasks::TaskRunContext<'_>,
 ) -> Result<PlatformWebState, PlatformError> {
     let db_config = DatabaseConfig::parse(ctx.database_url)?;

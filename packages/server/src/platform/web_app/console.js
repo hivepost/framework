@@ -1984,6 +1984,7 @@
     if (!up.inProgress) return null;
     var tx = up.transaction || {};
     var stageText = { 'rollback-point-ready': '回滚点已就绪', 'package-staged': '更新包已暂存', 'package-unpacked': '已解包校验', 'applied': '已应用（待切换）', 'switched': '已切换发布（待重启）' }[tx.stage] || '准备中…';
+    var triggerLabel = tx.trigger === 'auto' ? '自动安全更新 · ' : '';
     var abortBtn = h('button', {
       class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '取消升级准备',
       onclick: abortUpgrade
@@ -1992,10 +1993,13 @@
     var card = h('section', { class: 'card' },
       h('div', { class: 'item-title-row' },
         h('h2', { class: 'card-title', text: '升级准备' }),
-        h('span', { class: 'badge accent', text: stageText })
+        h('span', { class: 'badge accent', text: triggerLabel + stageText })
       ),
       h('p', { class: 'card-desc', text: '升级准备已重新校验更新清单；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。' })
     );
+    if (tx.trigger === 'auto') {
+      card.appendChild(h('div', { class: 'notice', text: '本次升级由「自动安全更新」任务在维护窗口内自动完成门控、回滚点与应用到站点（仅 security 通道）；切换到新发布并重启仍需管理员确认。' }));
+    }
     if (up.error) {
       card.appendChild(h('div', { class: 'notice error', text: up.error }));
     } else if (tx.toVersion) {
@@ -2275,6 +2279,21 @@
       }
     });
     saveBtn.disabled = !!state.updatesBusy;
+    var settingsRows = h('dl', { class: 'rows' },
+      kvRow('自动安全更新', settings.autoSecurityEnabled ? '已开启（仅 security 通道）' : '已关闭（默认）', '需前端手动确认 stable 更新'),
+      kvRow('维护窗口（UTC）', win.enabled ? (summary.text) : '未启用', win.enabled ? '周一~周日 ' + UPDATE_WEEKDAY_LABELS.join('/') + ' · 开始 ' + updateStartTimeText(win.startMinute) + ' · 持续 ' + (win.durationMinutes || 120) + ' 分钟' : '未启用时自动安全更新不受时间窗口限制')
+    );
+    var lastAuto = (data.autoUpdate && data.autoUpdate.lastAttempt) || null;
+    if (lastAuto) {
+      var autoOk = lastAuto.outcome === 'applied';
+      settingsRows.appendChild(h('div', { class: 'row' },
+        h('dt', { text: '最近自动安全更新' }),
+        h('dd', null,
+          h('span', { class: 'badge ' + (autoOk ? 'ok' : 'warn'), text: autoOk ? '已应用（待切换）' : '失败' }),
+          ' v' + (lastAuto.version || '—') + (lastAuto.code ? ' · ' + lastAuto.code : '') + ' · ' + formatTimestamp(lastAuto.atMs)
+        )
+      ));
+    }
     var card = h('section', { class: 'card' },
       h('div', { class: 'item-title-row' },
         h('h2', { class: 'card-title', text: '自动安全更新与维护窗口' }),
@@ -2282,10 +2301,7 @@
         h('span', { class: 'badge ' + summary.cls, text: summary.text })
       ),
       h('p', { class: 'card-desc', text: '自动安全更新默认关闭，只有实例管理员可以显式开启；开启后永远只自动安装 security 通道的安全更新，且仍执行完整前置门控（验签/平台/降级/最低来源版本/schema/扩展兼容）、升级锁、维护模式与升级前自动回滚点；功能与 stable 更新永远手动确认。' }),
-      h('dl', { class: 'rows' },
-        kvRow('自动安全更新', settings.autoSecurityEnabled ? '已开启（仅 security 通道）' : '已关闭（默认）', '需前端手动确认 stable 更新'),
-        kvRow('维护窗口（UTC）', win.enabled ? (summary.text) : '未启用', win.enabled ? '周一~周日 ' + UPDATE_WEEKDAY_LABELS.join('/') + ' · 开始 ' + updateStartTimeText(win.startMinute) + ' · 持续 ' + (win.durationMinutes || 120) + ' 分钟' : '未启用时自动安全更新不受时间窗口限制')
-      ),
+      settingsRows,
       h('div', { class: 'field' },
         h('label', { class: 'check', for: 'updates-auto-security' }, autoInput,
           h('span', { text: '显式开启「安全更新自动安装」（仅 security 通道）' })),
@@ -2317,7 +2333,7 @@
         )
       ),
       h('div', { class: 'card-foot' },
-        h('span', { class: 'saved-note', text: '保存会写入 system.update.settings 审计；关闭开关或窗口立即生效' }),
+        h('span', { class: 'saved-note', text: '保存会写入 system.update.settings 审计；关闭开关或窗口立即生效；外部定时器运行 task-run 时才会执行自动安全更新任务' }),
         h('span', { class: 'spacer' }),
         saveBtn
       )

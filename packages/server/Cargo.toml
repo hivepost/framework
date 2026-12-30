@@ -196,3 +196,8 @@ required-features = ["platform"]
 name = "extension_updates"
 path = "tests/extension_updates.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "upgrade_auto"
+path = "tests/upgrade_auto.rs"
+required-features = ["platform"]

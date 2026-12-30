@@ -21,6 +21,7 @@ const TASK_RUNS_SCHEMA: u32 = 1;
 pub const TASK_BACKUP_SCHEDULED: &str = "backup.scheduled";
 pub const TASK_NOTIFICATIONS_COMPACT: &str = "notifications.compact";
 pub const TASK_AGENT_SCHEDULED: &str = "agent.scheduled";
+pub const TASK_UPDATE_AUTO: &str = "update.auto";
 const COMPACT_INTERVAL_HOURS: u32 = 24;
 
 struct TaskDescriptor {
@@ -47,6 +48,12 @@ const TASKS: &[TaskDescriptor] = &[
         id: TASK_AGENT_SCHEDULED,
         title: "Agent 定时任务",
         description: "执行到期的 Agent 定时任务定义：在各自专属对话中运行模型与工具调用闭环（受工具审批策略约束），运行与事件统一记录。",
+        needs_password: false,
+    },
+    TaskDescriptor {
+        id: TASK_UPDATE_AUTO,
+        title: "自动安全更新",
+        description: "实例管理员显式开启自动安全更新且处于维护窗口时，检查 security 通道官方签名清单，复用全量门控、升级锁、升级前回滚点、暂存/解包/应用与健康检查，只自动安装 security 通道安全更新；应用后等待管理员切换发布并重启。",
         needs_password: false,
     },
 ];
@@ -167,6 +174,13 @@ fn task_schedule(data_dir: &Path, task_id: &str) -> TaskScheduleInfo {
             retention: None,
             last_attempt_from_status: None,
         },
+        TASK_UPDATE_AUTO => TaskScheduleInfo {
+            enabled: console::saved_update_settings(data_dir).auto_security_enabled,
+            // 每小时检查一次；是否处于维护窗口在 task_due / run_task 内单独判断。
+            interval_hours: Some(1),
+            retention: None,
+            last_attempt_from_status: None,
+        },
         _ => TaskScheduleInfo {
             enabled: false,
             interval_hours: None,
@@ -188,9 +202,17 @@ fn effective_last_attempt(data_dir: &Path, task_id: &str, runs: &TaskRunsFile) -
     }
 }
 
+fn update_auto_window_allows(data_dir: &Path, now_ms: u64) -> bool {
+    let settings = console::saved_update_settings(data_dir);
+    super::updates::maintenance_window_allows(&settings.maintenance_window, now_ms)
+}
+
 fn task_due(data_dir: &Path, task_id: &str, runs: &TaskRunsFile, now_ms: u64) -> bool {
     let info = task_schedule(data_dir, task_id);
     if !info.enabled {
+        return false;
+    }
+    if task_id == TASK_UPDATE_AUTO && !update_auto_window_allows(data_dir, now_ms) {
         return false;
     }
     let Some(hours) = info.interval_hours else {
@@ -199,6 +221,25 @@ fn task_due(data_dir: &Path, task_id: &str, runs: &TaskRunsFile, now_ms: u64) ->
     match effective_last_attempt(data_dir, task_id, runs) {
         None => true,
         Some(last) => now_ms >= last.saturating_add(u64::from(hours) * 3_600_000),
+    }
+}
+
+fn task_skip_reason(
+    data_dir: &Path,
+    task_id: &str,
+    _runs: &TaskRunsFile,
+    _now_ms: u64,
+) -> &'static str {
+    if !task_schedule(data_dir, task_id).enabled {
+        "disabled"
+    } else if task_id == TASK_UPDATE_AUTO {
+        let settings = console::saved_update_settings(data_dir);
+        if !super::updates::maintenance_window_allows(&settings.maintenance_window, _now_ms) {
+            return "outside-maintenance-window";
+        }
+        "not_due"
+    } else {
+        "not_due"
     }
 }
 
@@ -290,12 +331,17 @@ pub async fn run_task(ctx: &TaskRunContext<'_>, task_id: &str) -> TaskRunReport 
         return TaskRunReport::failed_before_run(
             task_id,
             "task.not-found",
-            "未知任务 id（可用任务：backup.scheduled、notifications.compact、agent.scheduled）",
+            "未知任务 id（可用任务：backup.scheduled、notifications.compact、agent.scheduled、update.auto）",
         );
     };
     let schedule = task_schedule(ctx.data_dir, task_id);
     if !schedule.enabled {
         return TaskRunReport::skipped(task_id, "disabled");
+    }
+    if task_id == TASK_UPDATE_AUTO
+        && !update_auto_window_allows(ctx.data_dir, site_backup::now_unix_ms())
+    {
+        return TaskRunReport::skipped(task_id, "outside-maintenance-window");
     }
     if descriptor.needs_password && ctx.password.map(str::is_empty).unwrap_or(true) {
         return TaskRunReport::failed_before_run(
@@ -334,6 +380,7 @@ pub async fn run_task(ctx: &TaskRunContext<'_>, task_id: &str) -> TaskRunReport 
             })
             .map_err(|message| PlatformError::new("task.notifications-compact", message)),
         TASK_AGENT_SCHEDULED => super::agent::run_scheduled_in_ops(ctx).await,
+        TASK_UPDATE_AUTO => super::updates::run_auto_security_in_ops(ctx).await,
         _ => Err(PlatformError::new("task.not-found", "未知任务")),
     };
 
@@ -409,16 +456,12 @@ pub async fn run_tasks(
         if !TASKS.iter().any(|task| task.id == task_id) {
             return Err(PlatformError::new(
                 "task.not-found",
-                format!("未知任务：{task_id}（可用：backup.scheduled、notifications.compact、agent.scheduled）"),
+                format!("未知任务：{task_id}（可用：backup.scheduled、notifications.compact、agent.scheduled、update.auto）"),
             ));
         }
         if due_only {
             if !task_due(ctx.data_dir, task_id, &runs, now_ms) {
-                let reason = if task_schedule(ctx.data_dir, task_id).enabled {
-                    "not_due"
-                } else {
-                    "disabled"
-                };
+                let reason = task_skip_reason(ctx.data_dir, task_id, &runs, now_ms);
                 reports.push(TaskRunReport::skipped(task_id, reason));
             } else {
                 reports.push(run_task(ctx, task_id).await);
@@ -434,7 +477,8 @@ pub async fn run_tasks(
             } else if task_due(ctx.data_dir, descriptor.id, &runs, now_ms) {
                 reports.push(run_task(ctx, descriptor.id).await);
             } else {
-                reports.push(TaskRunReport::skipped(descriptor.id, "not_due"));
+                let reason = task_skip_reason(ctx.data_dir, descriptor.id, &runs, now_ms);
+                reports.push(TaskRunReport::skipped(descriptor.id, reason));
             }
         }
     }
@@ -528,7 +572,8 @@ pub fn tasks_view(data_dir: &Path, now_ms: u64) -> Value {
                 "外部系统定时器（systemd timer / cron / Windows 任务计划）每小时或按需调用一次 task-run --due-only 即可，到期判断由宿主完成。",
                 "口令文件只保存在服务器本机（建议权限 600），不要写入控制台、脚本或版本库。",
                 "修改控制台「设置 → 备份」的间隔或保留份数后无需改写定时器命令。",
-                "Agent 定时任务（agent.scheduled）由同一 task-run 每小时检查：有启用的定时任务时按各自间隔判断到期并在专属对话中运行；模型需已配置，工具调用受 Agent 工具审批策略约束（等待审批的运行会让该任务在下次检查时跳过直到处理完成）。"
+                "Agent 定时任务（agent.scheduled）由同一 task-run 每小时检查：有启用的定时任务时按各自间隔判断到期并在专属对话中运行；模型需已配置，工具调用受 Agent 工具审批策略约束（等待审批的运行会让该任务在下次检查时跳过直到处理完成）。",
+                "自动安全更新（update.auto）仅当实例管理员显式开启后启用：只检查 security 通道官方签名清单，且仅在维护窗口内执行（窗口未启用时不限时间）；复用全量门控、升级锁、升级前自动回滚点、暂存/解包/应用与健康检查，应用后仍需管理员在更新页切换到新发布并重启。"
             ]
         },
         "recentEvents": events::recent_events(data_dir, 10),
@@ -708,7 +753,7 @@ mod tests {
         let data = tmp.path();
         let view = tasks_view(data, 1000);
         let tasks = view["tasks"].as_array().unwrap();
-        assert_eq!(tasks.len(), 3);
+        assert_eq!(tasks.len(), 4);
         for task in tasks {
             assert!(task["id"].is_string());
             assert!(task["title"].is_string());
@@ -737,6 +782,12 @@ mod tests {
             .find(|task| task["id"] == TASK_AGENT_SCHEDULED)
             .unwrap();
         assert_eq!(agent_task["enabled"], false);
+        let update_task = tasks
+            .iter()
+            .find(|task| task["id"] == TASK_UPDATE_AUTO)
+            .unwrap();
+        assert_eq!(update_task["enabled"], false, "自动安全更新默认关闭");
+        assert_eq!(update_task["intervalHours"], 1);
         assert_eq!(agent_task["due"], false);
         assert_eq!(agent_task["needsPassword"], false);
         assert_eq!(agent_task["intervalHours"], 1);

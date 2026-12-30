@@ -495,7 +495,15 @@ async fn scheduled_backup_cli_creates_verifies_records_prunes_and_locks() {
     assert_eq!(status, 200, "{body}");
     let tasks_view = json_body(&body);
     let tasks = tasks_view["tasks"].as_array().unwrap();
-    assert_eq!(tasks.len(), 3, "{tasks:?}");
+    assert_eq!(tasks.len(), 4, "{tasks:?}");
+    let update_auto_task = tasks
+        .iter()
+        .find(|task| task["id"] == "update.auto")
+        .unwrap();
+    assert_eq!(
+        update_auto_task["enabled"], false,
+        "自动安全更新默认关闭，未显式开启时不启用"
+    );
     let agent_task = tasks
         .iter()
         .find(|task| task["id"] == "agent.scheduled")

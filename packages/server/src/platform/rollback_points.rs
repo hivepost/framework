@@ -980,14 +980,36 @@ pub(crate) async fn audit_rollback(
     outcome: &str,
     detail: Value,
 ) {
+    let is_system = session.account_id.is_empty();
     state
         .auth
         .record_instance_audit(
-            Some(&session.account_id),
-            "account",
+            if is_system {
+                None
+            } else {
+                Some(&session.account_id)
+            },
+            if is_system { "system" } else { "account" },
             AUDIT_ACTION,
             outcome,
             Some(request_ctx.request_id.as_str()),
+            Some("site"),
+            Some("rollback"),
+            detail,
+        )
+        .await;
+}
+
+/// 系统身份（自动安全更新任务）写回滚点审计：不记具体账号与请求 id。
+pub(crate) async fn audit_rollback_system(state: &PlatformWebState, outcome: &str, detail: Value) {
+    state
+        .auth
+        .record_instance_audit(
+            None,
+            "system",
+            AUDIT_ACTION,
+            outcome,
+            None,
             Some("site"),
             Some("rollback"),
             detail,

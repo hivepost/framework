@@ -362,6 +362,7 @@ struct UpdateStateFile {
     last_check: Option<Value>,
     last_error: Option<Value>,
     announced_version: Option<String>,
+    auto_last_attempt: Option<Value>,
 }
 
 fn state_path(data_dir: &Path) -> PathBuf {
@@ -392,6 +393,10 @@ fn load_state(data_dir: &Path) -> UpdateStateFile {
             .get("announcedVersion")
             .and_then(Value::as_str)
             .map(str::to_string),
+        auto_last_attempt: value
+            .get("autoLastAttempt")
+            .cloned()
+            .filter(Value::is_object),
     }
 }
 
@@ -411,6 +416,9 @@ fn save_state(data_dir: &Path, state: &UpdateStateFile) -> Result<(), String> {
     }
     if let Some(version) = &state.announced_version {
         object.insert("announcedVersion".to_string(), json!(version));
+    }
+    if let Some(attempt) = &state.auto_last_attempt {
+        object.insert("autoLastAttempt".to_string(), attempt.clone());
     }
     let body = serde_json::to_vec(&Value::Object(object))
         .map_err(|e| format!("序列化更新状态失败：{e}"))?;
@@ -541,6 +549,7 @@ fn build_view(
             "onlySecurity": true,
             "windowEnabled": settings.maintenance_window.enabled,
             "windowAllowsNow": window_state["allowedNow"].clone(),
+            "lastAttempt": state.auto_last_attempt.clone(),
         },
         "rollback": super::rollback_points::summary(data_dir),
         "deployment": deployment::deployment_view(data_dir),
@@ -1126,6 +1135,7 @@ struct UpgradeTransaction {
     sha256: String,
     key_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    trigger: Option<String>,
     rollback_point_id: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     package_url: Option<String>,
@@ -1300,6 +1310,7 @@ fn upgrade_transaction_view(tx: &UpgradeTransaction) -> Value {
         "fromVersion": tx.from_version,
         "toVersion": tx.to_version,
         "channel": tx.channel,
+        "trigger": tx.trigger,
         "sha256": tx.sha256,
         "keyFingerprint": tx.key_fingerprint,
         "rollbackPointId": tx.rollback_point_id,
@@ -1360,6 +1371,41 @@ fn upgrade_view(data_dir: &Path) -> Value {
     }
 }
 
+async fn record_upgrade_audit(
+    state: &PlatformWebState,
+    session: Option<&PlatformSession>,
+    request_ctx: Option<&RequestContext>,
+    action: &str,
+    outcome: &str,
+    mut detail: Value,
+) {
+    let is_system = session
+        .map(|value| value.account_id.is_empty())
+        .unwrap_or(true);
+    if is_system {
+        if let Some(object) = detail.as_object_mut() {
+            object.insert("auto".to_string(), json!(true));
+        }
+    }
+    state
+        .auth
+        .record_instance_audit(
+            if is_system {
+                None
+            } else {
+                session.map(|value| value.account_id.as_str())
+            },
+            if is_system { "system" } else { "account" },
+            action,
+            outcome,
+            request_ctx.map(|value| value.request_id.as_str()),
+            Some("site"),
+            Some("upgrade"),
+            detail,
+        )
+        .await;
+}
+
 async fn audit_upgrade(
     state: &PlatformWebState,
     session: &PlatformSession,
@@ -1368,19 +1414,24 @@ async fn audit_upgrade(
     outcome: &str,
     detail: Value,
 ) {
-    state
-        .auth
-        .record_instance_audit(
-            Some(&session.account_id),
-            "account",
-            action,
-            outcome,
-            Some(request_ctx.request_id.as_str()),
-            Some("site"),
-            Some("upgrade"),
-            detail,
-        )
-        .await;
+    record_upgrade_audit(
+        state,
+        Some(session),
+        Some(request_ctx),
+        action,
+        outcome,
+        detail,
+    )
+    .await;
+}
+
+async fn audit_upgrade_system(
+    state: &PlatformWebState,
+    action: &str,
+    outcome: &str,
+    detail: Value,
+) {
+    record_upgrade_audit(state, None, None, action, outcome, detail).await;
 }
 
 fn parse_prepare_request(body: &Bytes) -> Result<CheckRequest, Response> {
@@ -1559,6 +1610,19 @@ async fn prepare_upgrade_inner(
     let evaluated = evaluate_update(state, channel, source, raw_value, keys, now_ms)
         .await
         .map_err(PrepareFailure::plain)?;
+    let tx = prepare_upgrade_from_evaluated(state, channel, &evaluated, now_ms, None).await?;
+    Ok((evaluated, tx))
+}
+
+/// 已通过全量门控的升级准备：占位升级事务 → 自动开启维护模式 → 创建升级回滚点 → 事务推进
+/// `rollback-point-ready`。供控制台准备接口与自动安全更新任务共用（`trigger` 标记 `auto`）。
+async fn prepare_upgrade_from_evaluated(
+    state: &PlatformWebState,
+    channel: &str,
+    evaluated: &ExecutedCheck,
+    now_ms: u64,
+    trigger: Option<&str>,
+) -> Result<UpgradeTransaction, PrepareFailure> {
     match evaluated.status {
         "available" => {}
         "up-to-date" => {
@@ -1590,6 +1654,7 @@ async fn prepare_upgrade_inner(
         from_version: env!("CARGO_PKG_VERSION").to_string(),
         to_version: evaluated.manifest.version.clone(),
         channel: channel.to_string(),
+        trigger: trigger.map(str::to_string),
         sha256: evaluated.manifest.package.sha256.clone(),
         key_fingerprint: evaluated.key_fingerprint.clone(),
         rollback_point_id: None,
@@ -1663,7 +1728,7 @@ async fn prepare_upgrade_inner(
             "写入升级事务文件失败，已中止升级准备",
         )));
     }
-    Ok((evaluated, tx))
+    Ok(tx)
 }
 
 async fn upgrade_abort(
@@ -3984,6 +4049,571 @@ pub(crate) async fn finalize_restart_on_boot(data_dir: &Path, auth: &PlatformAut
         }),
     )
     .await;
+}
+
+/* -------------------- 自动安全更新（4F-3 · update.auto 内置任务） -------------------- */
+
+const AUTO_RETRY_COOLDOWN_MS: u64 = 6 * 3_600_000;
+const AUTO_UPGRADE_REQUEST_ID: &str = "auto-security-update";
+
+fn auto_system_session() -> PlatformSession {
+    PlatformSession {
+        session_id: "system-auto-update".to_string(),
+        account_id: String::new(),
+        username: "system".to_string(),
+        display_name: "自动安全更新".to_string(),
+        status: "active".to_string(),
+        workspace_id: None,
+        workspace_role: None,
+        workspace_slug: None,
+        workspace_name: None,
+        instance_admin: true,
+        csrf_token: String::new(),
+        expires_at_ms: u64::MAX,
+        password_change_required: false,
+        totp_enabled: false,
+    }
+}
+
+fn auto_code_static(code: &str) -> &'static str {
+    match code {
+        "update.source" => "update.source",
+        "update.fetch" => "update.fetch",
+        "update.channel" => "update.channel",
+        "update.manifest" => "update.manifest",
+        "update.signature" => "update.signature",
+        "update.trust-root" => "update.trust-root",
+        "update.platform" => "update.platform",
+        "update.downgrade" => "update.downgrade",
+        "update.source-too-old" => "update.source-too-old",
+        "update.state" => "update.state",
+        "update.state-ahead" => "update.state-ahead",
+        "update.schema-range" => "update.schema-range",
+        "update.incompatible" => "update.incompatible",
+        "upgrade.not-available" => "upgrade.not-available",
+        "upgrade.in-progress" => "upgrade.in-progress",
+        "upgrade.none" => "upgrade.none",
+        "upgrade.state" => "upgrade.state",
+        "upgrade.source" => "upgrade.source",
+        "upgrade.fetch" => "upgrade.fetch",
+        "upgrade.package-size" => "upgrade.package-size",
+        "upgrade.package-hash" => "upgrade.package-hash",
+        "upgrade.package" => "upgrade.package",
+        "upgrade.config" => "upgrade.config",
+        "upgrade.transaction" => "upgrade.transaction",
+        "upgrade.io" => "upgrade.io",
+        "upgrade.unpack" => "upgrade.unpack",
+        "upgrade.apply-failed" => "upgrade.apply-failed",
+        "upgrade.rollback-point" => "upgrade.rollback-point",
+        "upgrade.manual-deploy" => "upgrade.manual-deploy",
+        _ => "upgrade.auto-failed",
+    }
+}
+
+async fn response_parts(response: Response) -> (StatusCode, Value) {
+    let status = response.status();
+    let bytes = axum::body::to_bytes(response.into_body(), 8 * 1024 * 1024)
+        .await
+        .unwrap_or_else(|_| Bytes::new());
+    let value = serde_json::from_slice::<Value>(&bytes).unwrap_or(Value::Null);
+    (status, value)
+}
+
+fn record_auto_attempt(
+    data_dir: &Path,
+    version: &str,
+    outcome: &str,
+    code: Option<&str>,
+    now_ms: u64,
+) {
+    let mut stored = load_state(data_dir);
+    stored.auto_last_attempt = Some(json!({
+        "version": version,
+        "outcome": outcome,
+        "code": code,
+        "atMs": now_ms,
+    }));
+    let _ = save_state(data_dir, &stored);
+}
+
+fn save_auto_error(data_dir: &Path, failure: &CheckFailure, now_ms: u64) {
+    let mut stored = load_state(data_dir);
+    stored.last_error = Some(json!({
+        "atMs": now_ms,
+        "code": failure.code,
+        "message": failure.message,
+        "channel": "security",
+        "source": "feed",
+        "auto": true,
+    }));
+    let _ = save_state(data_dir, &stored);
+}
+
+/// 自动安全更新在暂存/解包/应用前置阶段失败时清理现场：还原准备前维护状态、清理暂存与解包目录、
+/// 删除事务并审计 `system.upgrade.fail` 与失败事件（保留已创建的升级回滚点）。
+async fn cleanup_auto_failed_upgrade(
+    state: &PlatformWebState,
+    tx: &UpgradeTransaction,
+    stage: &str,
+    code: &str,
+    message: &str,
+    now_ms: u64,
+) {
+    if !upgrade_tx_path(&state.data_dir).exists() {
+        return;
+    }
+    let _ = super::console::set_maintenance_status(
+        &state.data_dir,
+        tx.maintenance_prev_enabled,
+        tx.maintenance_prev_message.clone(),
+    );
+    let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
+    let removed_unpacked = remove_unpacked_package(&state.data_dir, &tx.to_version);
+    remove_upgrade_tx(&state.data_dir);
+    audit_upgrade_system(
+        state,
+        AUDIT_UPGRADE_FAIL,
+        "success",
+        json!({
+            "reason": "auto-failed",
+            "stage": stage,
+            "code": code,
+            "trigger": "auto",
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "rollbackPointId": tx.rollback_point_id,
+            "maintenanceRestored": true,
+            "stagedRemoved": removed_staged,
+            "unpackedRemoved": removed_unpacked,
+            "message": message,
+        }),
+    )
+    .await;
+    let _ = events::publish_event(
+        &state.data_dir,
+        "system.upgrade.failed",
+        json!({
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "channel": "security",
+            "trigger": "auto",
+            "stage": stage,
+            "reason": "auto-failed",
+            "code": code,
+        }),
+        now_ms,
+    );
+}
+
+/// `tasks.rs` 的 `update.auto` 任务实现：仅当实例管理员显式开启、处于维护窗口（或窗口未启用）、
+/// 站点目录部署且无进行中升级事务时，只检查 `security` 通道官方签名清单；通过 4A 全量门控后复用
+/// 升级事务（升级锁、维护模式、自动回滚点）、暂存、解包、应用与健康检查；只自动应用到 `applied`
+/// （文件与发布目录已安装、健康检查通过），发布切换与重启重启仍由管理员在更新页确认。
+pub(crate) async fn run_auto_security_in_ops(
+    ctx: &super::tasks::TaskRunContext<'_>,
+) -> Result<(String, Option<Value>), super::PlatformError> {
+    use super::PlatformError;
+    let settings = super::console::saved_update_settings(ctx.data_dir);
+    if !settings.auto_security_enabled {
+        return Err(PlatformError::new(
+            "update.auto-disabled",
+            "自动安全更新未开启（仅实例管理员可显式开启）",
+        ));
+    }
+    let now_ms = site_backup::now_unix_ms();
+    if !maintenance_window_allows(&settings.maintenance_window, now_ms) {
+        return Ok((
+            "不在维护窗口内，跳过自动安全更新".to_string(),
+            Some(json!({ "status": "outside-window" })),
+        ));
+    }
+    let form = deployment::detect_deployment_form();
+    if form != DeploymentForm::Site {
+        return Ok((
+            "当前部署形态不支持原地自动安装，跳过自动安全更新".to_string(),
+            Some(json!({
+                "status": "manual-deploy",
+                "deployment": form.as_str(),
+                "guidance": deployment::manual_guidance(form, None),
+            })),
+        ));
+    }
+    if upgrade_tx_path(ctx.data_dir).exists() {
+        return Ok((
+            "已有进行中的升级事务，跳过自动安全更新".to_string(),
+            Some(json!({ "status": "upgrade-in-progress" })),
+        ));
+    }
+    if update_feed_url().is_none() {
+        let failure = fail_code(
+            "update.source",
+            StatusCode::CONFLICT,
+            format!("未配置更新源（{UPDATE_FEED_URL_ENV}），无法自动检查安全更新"),
+        );
+        save_auto_error(ctx.data_dir, &failure, now_ms);
+        return Err(PlatformError::new("update.source", failure.message));
+    }
+    let state = super::agent::build_ops_state(ctx).await?;
+    let keys = update_trust_keys();
+    let raw_value = match resolve_manifest_value(None).await {
+        Ok(value) => value,
+        Err(failure) => {
+            save_auto_error(&state.data_dir, &failure, now_ms);
+            state
+                .auth
+                .record_instance_audit(
+                    None,
+                    "system",
+                    AUDIT_ACTION,
+                    "failure",
+                    None,
+                    Some("site"),
+                    Some("update"),
+                    json!({
+                        "channel": "security",
+                        "source": "feed",
+                        "code": failure.code,
+                        "fromVersion": env!("CARGO_PKG_VERSION"),
+                        "auto": true,
+                    }),
+                )
+                .await;
+            return Err(PlatformError::new(failure.code, failure.message));
+        }
+    };
+    let evaluated =
+        match evaluate_update(&state, "security", "feed", raw_value, &keys, now_ms).await {
+            Ok(value) => value,
+            Err(failure) => {
+                if failure.code == "update.channel" {
+                    state
+                        .auth
+                        .record_instance_audit(
+                            None,
+                            "system",
+                            AUDIT_ACTION,
+                            "failure",
+                            None,
+                            Some("site"),
+                            Some("update"),
+                            json!({
+                                "channel": "security",
+                                "source": "feed",
+                                "code": failure.code,
+                                "fromVersion": env!("CARGO_PKG_VERSION"),
+                                "auto": true,
+                            }),
+                        )
+                        .await;
+                    return Ok((
+                        "更新源当前清单不是 security 通道，跳过自动安装".to_string(),
+                        Some(json!({ "status": "channel-mismatch", "code": "update.channel" })),
+                    ));
+                }
+                save_auto_error(&state.data_dir, &failure, now_ms);
+                state
+                    .auth
+                    .record_instance_audit(
+                        None,
+                        "system",
+                        AUDIT_ACTION,
+                        "failure",
+                        None,
+                        Some("site"),
+                        Some("update"),
+                        json!({
+                            "channel": "security",
+                            "source": "feed",
+                            "code": failure.code,
+                            "fromVersion": env!("CARGO_PKG_VERSION"),
+                            "auto": true,
+                        }),
+                    )
+                    .await;
+                return Err(PlatformError::new(failure.code, failure.message));
+            }
+        };
+    let mut stored = load_state(&state.data_dir);
+    let prior_attempt = stored.auto_last_attempt.clone();
+    stored.last_check = Some(evaluated.check.clone());
+    stored.last_error = None;
+    let mut announce = false;
+    if evaluated.status == "available"
+        && stored.announced_version.as_deref() != Some(evaluated.version.as_str())
+    {
+        stored.announced_version = Some(evaluated.version.clone());
+        announce = true;
+    }
+    if let Err(error) = save_state(&state.data_dir, &stored) {
+        return Err(PlatformError::new("console.io", error));
+    }
+    if announce {
+        let _ = events::publish_event(
+            &state.data_dir,
+            "system.upgrade.available",
+            json!({
+                "version": evaluated.version,
+                "fromVersion": env!("CARGO_PKG_VERSION"),
+                "channel": "security",
+                "sha256": evaluated.package_sha256,
+                "auto": true,
+            }),
+            now_ms,
+        );
+    }
+    state
+        .auth
+        .record_instance_audit(
+            None,
+            "system",
+            AUDIT_ACTION,
+            "success",
+            None,
+            Some("site"),
+            Some("update"),
+            json!({
+                "channel": "security",
+                "source": "feed",
+                "status": evaluated.status,
+                "version": evaluated.version,
+                "fromVersion": env!("CARGO_PKG_VERSION"),
+                "sha256": evaluated.package_sha256,
+                "keyFingerprint": evaluated.key_fingerprint,
+                "blockerCount": evaluated.blocker_count,
+                "auto": true,
+            }),
+        )
+        .await;
+
+    if evaluated.status == "up-to-date" {
+        return Ok((
+            format!("当前已是最新版本 v{}，无需自动更新", evaluated.version),
+            Some(json!({ "status": "up-to-date", "version": evaluated.version })),
+        ));
+    }
+    if evaluated.status != "available" {
+        audit_upgrade_system(
+            &state,
+            AUDIT_UPGRADE_START,
+            "failure",
+            json!({
+                "stage": "preflight",
+                "code": "update.incompatible",
+                "channel": "security",
+                "source": "feed",
+                "fromVersion": env!("CARGO_PKG_VERSION"),
+                "toVersion": evaluated.version,
+                "blockerCount": evaluated.blocker_count,
+                "auto": true,
+            }),
+        )
+        .await;
+        record_auto_attempt(
+            &state.data_dir,
+            &evaluated.version,
+            "failed",
+            Some("update.incompatible"),
+            now_ms,
+        );
+        return Err(PlatformError::new(
+            "update.incompatible",
+            "存在与目标版本不兼容的已安装扩展，自动安全更新已被阻断",
+        ));
+    }
+    if let Some(last) = prior_attempt.as_ref() {
+        let same_failed = last.get("version").and_then(Value::as_str)
+            == Some(evaluated.version.as_str())
+            && last.get("outcome").and_then(Value::as_str) == Some("failed");
+        let last_at = last.get("atMs").and_then(Value::as_u64).unwrap_or(0);
+        if same_failed && now_ms.saturating_sub(last_at) < AUTO_RETRY_COOLDOWN_MS {
+            return Ok((
+                format!(
+                    "安全更新 v{} 上次自动更新失败，冷却中，稍后重试",
+                    evaluated.version
+                ),
+                Some(json!({
+                    "status": "cooldown",
+                    "version": evaluated.version,
+                    "lastAttempt": last,
+                })),
+            ));
+        }
+    }
+
+    let tx =
+        match prepare_upgrade_from_evaluated(&state, "security", &evaluated, now_ms, Some("auto"))
+            .await
+        {
+            Ok(tx) => tx,
+            Err(prepare_failure) => {
+                let failure = prepare_failure.failure;
+                audit_upgrade_system(
+                    &state,
+                    AUDIT_UPGRADE_START,
+                    "failure",
+                    json!({
+                        "stage": "preflight",
+                        "code": failure.code,
+                        "channel": "security",
+                        "source": "feed",
+                        "fromVersion": env!("CARGO_PKG_VERSION"),
+                        "toVersion": evaluated.version,
+                        "blockerCount": prepare_failure
+                            .blockers
+                            .as_ref()
+                            .map(Vec::len)
+                            .unwrap_or(0),
+                        "auto": true,
+                    }),
+                )
+                .await;
+                record_auto_attempt(
+                    &state.data_dir,
+                    &evaluated.version,
+                    "failed",
+                    Some(failure.code),
+                    now_ms,
+                );
+                return Err(PlatformError::new(failure.code, failure.message));
+            }
+        };
+    super::rollback_points::audit_rollback_system(
+        &state,
+        "success",
+        json!({
+            "op": "create",
+            "trigger": "upgrade",
+            "auto": true,
+            "pointId": tx.rollback_point_id,
+            "toVersion": tx.to_version,
+            "sha256": tx.sha256,
+        }),
+    )
+    .await;
+    audit_upgrade_system(
+        &state,
+        AUDIT_UPGRADE_START,
+        "success",
+        json!({
+            "stage": tx.stage,
+            "trigger": "auto",
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "channel": tx.channel,
+            "sha256": tx.sha256,
+            "keyFingerprint": tx.key_fingerprint,
+            "rollbackPointId": tx.rollback_point_id,
+            "maintenanceEnabled": true,
+            "auto": true,
+        }),
+    )
+    .await;
+
+    let session = auto_system_session();
+    let request_ctx = RequestContext {
+        request_id: AUTO_UPGRADE_REQUEST_ID.to_string(),
+    };
+    // 暂存（官方源下载）、解包校验、应用到站点（含健康检查与失败自动回滚）复用控制台同一实现；
+    // 合成系统会话（account_id 为空）使审计记录为 system 身份且请求 id 固定为 auto-security-update。
+    let stage_response =
+        stage_upgrade_package(&state, &session, &request_ctx, StageInput::Feed).await;
+    let (stage_status, stage_body) = response_parts(stage_response).await;
+    if !stage_status.is_success() {
+        let code = stage_body
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("upgrade.auto-failed");
+        let message = stage_body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("自动暂存更新包失败");
+        let failed_at = site_backup::now_unix_ms();
+        cleanup_auto_failed_upgrade(&state, &tx, "staging", code, message, failed_at).await;
+        record_auto_attempt(
+            &state.data_dir,
+            &tx.to_version,
+            "failed",
+            Some(code),
+            failed_at,
+        );
+        return Err(PlatformError::new(auto_code_static(code), message));
+    }
+    let unpack_response = upgrade_unpack(
+        State(state.clone()),
+        Extension(session.clone()),
+        Extension(request_ctx.clone()),
+        Bytes::new(),
+    )
+    .await;
+    let (unpack_status, unpack_body) = response_parts(unpack_response).await;
+    if !unpack_status.is_success() {
+        let code = unpack_body
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("upgrade.auto-failed");
+        let message = unpack_body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("自动解包校验更新包失败");
+        let failed_at = site_backup::now_unix_ms();
+        cleanup_auto_failed_upgrade(&state, &tx, "unpacking", code, message, failed_at).await;
+        record_auto_attempt(
+            &state.data_dir,
+            &tx.to_version,
+            "failed",
+            Some(code),
+            failed_at,
+        );
+        return Err(PlatformError::new(auto_code_static(code), message));
+    }
+    let apply_response = upgrade_apply(
+        State(state.clone()),
+        Extension(session.clone()),
+        Extension(request_ctx.clone()),
+        Bytes::new(),
+    )
+    .await;
+    let (apply_status, apply_body) = response_parts(apply_response).await;
+    if !apply_status.is_success() {
+        let code = apply_body
+            .get("code")
+            .and_then(Value::as_str)
+            .unwrap_or("upgrade.auto-failed");
+        let message = apply_body
+            .get("error")
+            .and_then(Value::as_str)
+            .unwrap_or("自动应用更新包失败");
+        let failed_at = site_backup::now_unix_ms();
+        if upgrade_tx_path(&state.data_dir).exists() {
+            cleanup_auto_failed_upgrade(&state, &tx, "apply", code, message, failed_at).await;
+        }
+        record_auto_attempt(
+            &state.data_dir,
+            &tx.to_version,
+            "failed",
+            Some(code),
+            failed_at,
+        );
+        return Err(PlatformError::new(auto_code_static(code), message));
+    }
+    let applied_at = site_backup::now_unix_ms();
+    record_auto_attempt(&state.data_dir, &tx.to_version, "applied", None, applied_at);
+    Ok((
+        format!(
+            "已自动安装安全更新 v{}（当前运行 v{}），等待管理员在更新页切换到新发布并重启",
+            tx.to_version, tx.from_version
+        ),
+        Some(json!({
+            "status": "applied",
+            "trigger": "auto",
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "channel": "security",
+            "rollbackPointId": tx.rollback_point_id,
+            "release": format!("releases/{}", tx.to_version),
+            "restartPending": true,
+        })),
+    ))
 }
 
 #[cfg(test)]
