@@ -115,8 +115,12 @@ non-instance-admins.
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
-  bar; static labels, form placeholders, titles and aria labels are translated, with untranslated
-  fallback text kept in Chinese. Content localization stays a plugin concern.
+  bar; static labels, form placeholders, titles and aria labels are translated.
+  The dictionary also covers console/workspace long-tail copy and supports `{name}` templates
+  (e.g. `Every {n} hours`, `Latest {shown} of {total}`) for composed sentences such as counts,
+  status badges, error messages and confirm dialogs; native `confirm`/`alert` prompts are
+  localized as well. Untranslated fallback text is kept in Chinese. Content localization stays
+  a plugin concern.
 
 ### Scheduled tasks and events
 
@@ -283,7 +287,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回 `/`），普通成员登录后进入工作区应用 `/`（管理员也可从控制台侧栏「打开工作区」进入）。控制台左栏 总览 / 内容 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；「扩展」页对已安装插件展示来源（官方内置/市场/侧载/自建）、验签状态与判定、发布者、产物 SHA-256 摘要、自动更新开关、下架/安全公告与降级标记，提供权限与授权面板（逐项授予/拒绝/撤销，授予时由内核按推荐档位处理）以及带确认对话框的卸载（撤销所有工作区启用/授权、保留数据）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、邮件（SMTP 服务器/端口/加密方式/用户名与密码/发件人，密码只写不回显，可发送纯文本测试邮件）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；系统另有「站点健康」页：一键检查 PostgreSQL、数据目录可写性、SMTP 与通知接收邮箱、定时备份状态与维护模式，给出总体状态（正常/需要留意/存在异常）、各检查项摘要与处理建议，响应不泄露连接串/口令/配置细节；「任务」页：展示内置宿主任务、启用/到期状态、最近运行与统一外部定时器命令并列出最近事件；「审计」页：查看实例与当前工作区的管理操作记录（时间、范围、操作者、动作、结果、目标、详情），支持动作前缀筛选与按 id 倒序分页加载，仅实例管理员可见；`Ctrl/⌘ K` 命令面板与亮/暗切换。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
 
-- 界面中英：内置 `web_app/i18n.js` 双语层（安装页以 `/i18n.js` 提供），语言偏好存 `localStorage`（`hivepost.lang`），控制台顶栏、登录页、安装向导与工作区状态栏均可切换中/英；静态文案、表单占位、标题与 aria 标签自动翻译，未收录文案回退中文。内容多语言仍由插件负责。
+- 界面中英：内置 `web_app/i18n.js` 双语层（安装页以 `/i18n.js` 提供），语言偏好存 `localStorage`（`hivepost.lang`），控制台顶栏、登录页、安装向导与工作区状态栏均可切换中/英；静态文案、表单占位、标题与 aria 标签自动翻译，词典已覆盖控制台/登录/安装/工作区的长尾文案与错误提示，并支持 `{name}` 占位模板（如「每 {n} 小时」「最近 {shown} 条（共 {total} 条）」）翻译拼接句、计数、状态徽标与确认对话框，原生 `confirm`/`alert` 也会本地化；未收录文案回退中文。内容多语言仍由插件负责。
 
 ### 计划任务与事件
 

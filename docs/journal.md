@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-3a 双语词典长尾补齐 + 动态文案模板
+- 做了什么：`web_app/i18n.js` 词典由 307 条扩到约 1150 条：补齐控制台（总览/设置/邮件/任务/健康/审计/扩展/主题/维护/备份恢复/两步验证/账号与安全）、工作区（普通工作区、保险柜 E2E、成员与治理、设备/邀请/恢复向导、插件配置、账号安全与 TOTP 全流程）、登录/忘记密码、安装向导与服务端常见 API 错误提示的英译；翻译引擎新增 `{name}` 占位模板匹配（精确词条优先、模板按长度倒序，如「每 {n} 小时」「最近 {shown} 条（共 {total} 条）」「权限与授权（已授予 {a} / 共 {b} 项）」），捕获片段会再做一次词典/模板翻译以支持嵌套（如角色、历史范围、到期时间拼接）；文本节点先按原文再按去空白文本匹配；原生 `confirm`/`alert` 文案同样走词典与模板。README 中英同步。
+- 验证：Node 桩环境验证 25 条典型词典/模板/嵌套捕获用例全通过；源码扫描剩余未覆盖字面量均为拼接片段（对应模板已覆盖整句）；`node --check i18n.js` 等全部前端脚本、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`xtask verify-template`、模块边界门禁、`git diff --check` 通过。
+- 提交：hivepost（main）。
+- 下一步：P1 扩展契约 v2（页面/公开路由/工具/事件契约 + 工具注册表 + MCP 兼容 `tools/list` / `tools/call`）。
+
 ## 2026-12-30 · 1D-2z 界面中英双语层（控制台 / 登录 / 安装 / 工作区外壳）
 - 做了什么：新增 `web_app/i18n.js`（中→英精确词典 + DOM 文本/placeholder/title/aria-label 遍历 + MutationObserver 处理动态渲染；语言存 `localStorage.hivepost.lang`，切换后重载；未收录文案回退中文）；`web.rs` 嵌入并按内容寻址分发 `/assets/i18n.*.js`，登录/控制台/工作区页面注入双语脚本，控制台顶栏、登录页、安装向导与工作区状态栏新增中/英切换按钮；安装页新增 `/i18n.js` 路由与样式；词典覆盖登录/忘记密码重置/安装向导/控制台导航与主要页面（总览/设置分类/邮件/任务/健康/审计/扩展/维护/关于）及工作区基础外壳词条；README 中英同步。
 - 验证：`node --check i18n.js/login.js/install.js/console.js/app.js`、`cargo fmt --all`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`xtask verify-template`、模块边界门禁、`git diff --check` 通过；`web_app_assets_are_content_addressed_and_whitelisted` 断言 i18n 资产可访问且三类页面注入脚本。
