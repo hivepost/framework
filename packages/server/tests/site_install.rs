@@ -501,8 +501,8 @@ async fn install_wizard_runs_against_real_postgres_and_switches_to_installed_sit
         .expect("query schema version")
         .get(0);
     assert_eq!(
-        schema_version, 12,
-        "安装应迁移到最新平台 schema（v12 含类型化内容模型）"
+        schema_version, 13,
+        "安装应迁移到最新平台 schema（v13 含媒体库）"
     );
 
     // 5) 用同一个（已初始化的）数据库重新安装会被拒绝，且不会覆盖站点配置。

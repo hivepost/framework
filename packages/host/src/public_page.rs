@@ -59,6 +59,15 @@ pub enum PublicBlock {
     Links {
         items: Vec<PublicLink>,
     },
+    Image {
+        src: String,
+        alt: String,
+        caption: Option<String>,
+        width: Option<u32>,
+        height: Option<u32>,
+        srcset: Option<String>,
+        sizes: Option<String>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -236,6 +245,79 @@ fn href_field(
     }
 }
 
+fn image_alt_field(obj: &Map<String, Value>, label: &str) -> Result<String, String> {
+    let Some(value) = obj.get("alt") else {
+        return Err(format!("{label} 缺少 alt（无 alt 请显式传空串）"));
+    };
+    let Some(raw) = value.as_str() else {
+        return Err(format!("{label}.alt 必须是字符串"));
+    };
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 200 || trimmed.chars().any(char::is_control) {
+        return Err(format!("{label}.alt 最多 200 字符且不能包含控制字符"));
+    }
+    Ok(trimmed.to_string())
+}
+
+fn image_dimension_field(
+    obj: &Map<String, Value>,
+    key: &str,
+    label: &str,
+) -> Result<Option<u32>, String> {
+    match obj.get(key) {
+        None => Ok(None),
+        Some(value) => {
+            let number = value
+                .as_u64()
+                .ok_or_else(|| format!("{label}.{key} 必须是正整数"))?;
+            if !(1..=20_000).contains(&number) {
+                return Err(format!("{label}.{key} 需在 1–20000 之间"));
+            }
+            Ok(Some(number as u32))
+        }
+    }
+}
+
+fn validate_srcset(raw: &str, label: &str) -> Result<String, String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.chars().count() > 1_000 {
+        return Err(format!("{label}.srcset 需为 1–1000 字符"));
+    }
+    let candidates: Vec<&str> = trimmed.split(',').map(str::trim).collect();
+    if candidates.is_empty() || candidates.len() > 8 {
+        return Err(format!("{label}.srcset 候选数量需在 1–8 之间"));
+    }
+    let mut out = Vec::with_capacity(candidates.len());
+    for candidate in candidates {
+        let parts: Vec<&str> = candidate.split_whitespace().collect();
+        if parts.len() != 2 {
+            return Err(format!("{label}.srcset 每项需为「地址 描述符」"));
+        }
+        let href = validate_public_href(parts[0])
+            .map_err(|message| format!("{label}.srcset 地址非法：{message}"))?;
+        let descriptor = parts[1];
+        let valid_descriptor = if let Some(width) = descriptor.strip_suffix('w') {
+            !width.is_empty()
+                && width.len() <= 5
+                && width.chars().all(|ch| ch.is_ascii_digit())
+                && width
+                    .parse::<u32>()
+                    .is_ok_and(|width| (1..=20_000).contains(&width))
+        } else if let Some(density) = descriptor.strip_suffix('x') {
+            density
+                .parse::<f64>()
+                .is_ok_and(|value| value.is_finite() && value > 0.0 && value <= 10.0)
+        } else {
+            false
+        };
+        if !valid_descriptor {
+            return Err(format!("{label}.srcset 描述符非法：{descriptor}"));
+        }
+        out.push(format!("{href} {descriptor}"));
+    }
+    Ok(out.join(", "))
+}
+
 fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
     let label = format!("blocks[{index}]");
     let Some(obj) = value.as_object() else {
@@ -407,6 +489,48 @@ fn parse_block(value: &Value, index: usize) -> Result<PublicBlock, String> {
                 });
             }
             Ok(PublicBlock::Links { items: out })
+        }
+        "image" => {
+            reject_unknown_keys(
+                obj,
+                &[
+                    "type", "src", "alt", "caption", "width", "height", "srcset", "sizes",
+                ],
+                &label,
+            )?;
+            let src =
+                href_field(obj, "src", &label, true)?.ok_or_else(|| format!("{label} 缺少 src"))?;
+            let alt = image_alt_field(obj, &label)?;
+            let caption = optional_string_field(obj, "caption", &label, 300, false)?;
+            let width = image_dimension_field(obj, "width", &label)?;
+            let height = image_dimension_field(obj, "height", &label)?;
+            let srcset = match obj.get("srcset") {
+                None => None,
+                Some(value) => {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("{label}.srcset 必须是字符串"))?;
+                    Some(validate_srcset(raw, &label)?)
+                }
+            };
+            let sizes = match obj.get("sizes") {
+                None => None,
+                Some(value) => {
+                    let raw = value
+                        .as_str()
+                        .ok_or_else(|| format!("{label}.sizes 必须是字符串"))?;
+                    Some(clean_text(raw, &format!("{label}.sizes"), 1, 120, false)?)
+                }
+            };
+            Ok(PublicBlock::Image {
+                src,
+                alt,
+                caption,
+                width,
+                height,
+                srcset,
+                sizes,
+            })
         }
         other => Err(format!("{label}.type 不受支持：{other}")),
     }
@@ -661,6 +785,10 @@ pub struct PublicRenderContext<'a> {
     pub layout: Option<&'a PublicLayout>,
     pub page: &'a PublicPageDocument,
     pub stylesheet: &'a str,
+    pub canonical: Option<&'a str>,
+    pub robots: Option<&'a str>,
+    pub og_type: Option<&'a str>,
+    pub og_image: Option<&'a str>,
 }
 
 pub fn escape_html(raw: &str) -> String {
@@ -845,6 +973,41 @@ fn render_page_document(page: &PublicPageDocument) -> String {
                 }
                 out.push_str("</nav>");
             }
+            PublicBlock::Image {
+                src,
+                alt,
+                caption,
+                width,
+                height,
+                srcset,
+                sizes,
+            } => {
+                out.push_str("<figure class=\"hp-figure\"><img class=\"hp-image\" src=\"");
+                out.push_str(&escape_html(src));
+                out.push_str("\" alt=\"");
+                out.push_str(&escape_html(alt));
+                out.push('"');
+                if let Some(width) = width {
+                    out.push_str(&format!(" width=\"{width}\""));
+                }
+                if let Some(height) = height {
+                    out.push_str(&format!(" height=\"{height}\""));
+                }
+                if let Some(srcset) = srcset {
+                    out.push_str(&format!(" srcset=\"{}\"", escape_html(srcset)));
+                }
+                if let Some(sizes) = sizes {
+                    out.push_str(&format!(" sizes=\"{}\"", escape_html(sizes)));
+                }
+                out.push_str(" loading=\"lazy\" decoding=\"async\">");
+                if let Some(caption) = caption {
+                    out.push_str(&format!(
+                        "<figcaption class=\"hp-caption\">{}</figcaption>",
+                        escape_html(caption)
+                    ));
+                }
+                out.push_str("</figure>");
+            }
         }
     }
     out.push_str("</main>");
@@ -871,9 +1034,56 @@ pub fn render_public_page(ctx: &PublicRenderContext<'_>) -> String {
     };
     let body = render_template_node(&layout.root, &vars, ctx.page);
     let description = ctx.page.description.as_deref().unwrap_or("");
+    let robots = ctx.robots.unwrap_or("index,follow");
+    let og_type = ctx.og_type.unwrap_or("website");
+    let mut seo = String::new();
+    seo.push_str(&format!(
+        "<meta name=\"robots\" content=\"{}\">\n",
+        escape_html(robots)
+    ));
+    if let Some(canonical) = ctx.canonical {
+        seo.push_str(&format!(
+            "<link rel=\"canonical\" href=\"{}\">\n",
+            escape_html(canonical)
+        ));
+    }
+    seo.push_str(&format!(
+        "<meta property=\"og:title\" content=\"{}\">\n<meta property=\"og:type\" content=\"{}\">\n<meta property=\"og:site_name\" content=\"{}\">\n",
+        escape_html(&ctx.page.title),
+        escape_html(og_type),
+        escape_html(ctx.site_name),
+    ));
+    if let Some(canonical) = ctx.canonical {
+        seo.push_str(&format!(
+            "<meta property=\"og:url\" content=\"{}\">\n",
+            escape_html(canonical)
+        ));
+    }
+    if !description.is_empty() {
+        seo.push_str(&format!(
+            "<meta property=\"og:description\" content=\"{}\">\n",
+            escape_html(description)
+        ));
+    }
+    if let Some(og_image) = ctx.og_image {
+        seo.push_str(&format!(
+            "<meta property=\"og:image\" content=\"{}\">\n",
+            escape_html(og_image)
+        ));
+    }
+    let twitter_card = if ctx.og_image.is_some() {
+        "summary_large_image"
+    } else {
+        "summary"
+    };
+    seo.push_str(&format!(
+        "<meta name=\"twitter:card\" content=\"{twitter_card}\">\n<meta name=\"twitter:title\" content=\"{}\">\n",
+        escape_html(&ctx.page.title)
+    ));
     format!(
-        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"description\" content=\"{}\">\n<title>{} · {}</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body class=\"hp-public\" data-theme=\"{}\">\n<div class=\"hp-shell\">\n{}\n</div>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"description\" content=\"{}\">\n{}<title>{} · {}</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body class=\"hp-public\" data-theme=\"{}\">\n<div class=\"hp-shell\">\n{}\n</div>\n</body>\n</html>\n",
         escape_html(description),
+        seo,
         escape_html(&ctx.page.title),
         escape_html(ctx.site_name),
         escape_html(ctx.stylesheet),
@@ -1027,6 +1237,10 @@ mod tests {
             layout: None,
             page: &page,
             stylesheet: "/assets/public.abc.css",
+            canonical: None,
+            robots: None,
+            og_type: None,
+            og_image: None,
         });
         assert!(html.starts_with("<!doctype html>"));
         assert!(
@@ -1094,6 +1308,10 @@ mod tests {
             layout: Some(&custom),
             page: &page,
             stylesheet: "/assets/public.css",
+            canonical: None,
+            robots: None,
+            og_type: None,
+            og_image: None,
         });
         assert!(
             html.contains("<h2 class=\"hp-heading\">&lt;b&gt;横幅&lt;/b&gt; / 站点</h2>"),
@@ -1131,6 +1349,10 @@ mod tests {
             layout: None,
             page: &page,
             stylesheet: "/assets/public.css",
+            canonical: None,
+            robots: None,
+            og_type: None,
+            og_image: None,
         });
         assert!(
             html.contains("<ol class=\"hp-list\"><li>第一</li><li>第二</li></ol>"),

@@ -11,8 +11,9 @@
 
 use super::console;
 use super::web::{maintenance_response, PlatformWebState};
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
-use axum::http::{header, StatusCode};
+use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
@@ -21,6 +22,7 @@ use hivepost_host::public_page::{
     PUBLIC_PAGE_CSP,
 };
 use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
 use std::path::Path;
 
 const TITLE_NOT_FOUND: &str = "页面不存在";
@@ -36,6 +38,98 @@ pub fn routes() -> Router<PlatformWebState> {
         .route("/c/{type_key}/", get(public_page_missing))
         .route("/c/{type_key}", get(content_list))
         .route("/c/{type_key}/{slug}", get(content_detail))
+        .route("/robots.txt", get(robots_txt))
+        .route("/sitemap.xml", get(sitemap_xml))
+}
+
+fn request_origin(state: &PlatformWebState, headers: &HeaderMap) -> Option<String> {
+    let host = headers
+        .get(header::HOST)
+        .and_then(|value| value.to_str().ok())?
+        .trim();
+    if host.is_empty()
+        || host
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\'))
+    {
+        return None;
+    }
+    let scheme = if state.cookie_secure { "https" } else { "http" };
+    Some(format!("{scheme}://{host}"))
+}
+
+fn xml_escape(raw: &str) -> String {
+    raw.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&apos;")
+}
+
+async fn robots_txt(State(state): State<PlatformWebState>, headers: HeaderMap) -> Response {
+    if console::maintenance_status(&state.data_dir).0 {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from("Service Unavailable\n"))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let origin = request_origin(&state, &headers);
+    let sitemap = origin
+        .map(|value| format!("{value}/sitemap.xml"))
+        .unwrap_or_else(|| "/sitemap.xml".to_string());
+    let body = format!("User-agent: *\nAllow: /\nSitemap: {sitemap}\n");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=3600")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn sitemap_xml(State(state): State<PlatformWebState>, headers: HeaderMap) -> Response {
+    if console::maintenance_status(&state.data_dir).0 {
+        return Response::builder()
+            .status(StatusCode::SERVICE_UNAVAILABLE)
+            .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .body(Body::from("Service Unavailable\n"))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    let entries = match super::content::public_sitemap(&state).await {
+        Ok(entries) => entries,
+        Err(_) => {
+            return Response::builder()
+                .status(StatusCode::INTERNAL_SERVER_ERROR)
+                .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::from("Service Unavailable\n"))
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+        }
+    };
+    let origin = request_origin(&state, &headers);
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
+    );
+    for (path, lastmod) in entries {
+        let loc = match &origin {
+            Some(value) => format!("{value}{path}"),
+            None => path,
+        };
+        xml.push_str(&format!(
+            "<url><loc>{}</loc><lastmod>{}</lastmod></url>\n",
+            xml_escape(&loc),
+            xml_escape(&lastmod)
+        ));
+    }
+    xml.push_str("</urlset>\n");
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/xml; charset=utf-8")
+        .header(header::CACHE_CONTROL, "public, max-age=300")
+        .body(Body::from(xml))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 #[derive(serde::Deserialize, Default)]
@@ -66,13 +160,26 @@ fn content_maintenance_or_none(state: &PlatformWebState) -> Option<Response> {
     ))
 }
 
-fn render_document_response(
+fn render_content_document_response(
     state: &PlatformWebState,
     status: StatusCode,
     document: &Value,
+    canonical: Option<String>,
+    og_type: Option<&'static str>,
+    og_image: Option<String>,
+    if_none_match: Option<&str>,
 ) -> Response {
     match PublicPageDocument::parse(document) {
-        Ok(page) => render_page_response(state, status, &page),
+        Ok(page) => {
+            let seo = PublicSeo {
+                canonical,
+                robots: "index,follow",
+                og_type,
+                og_image,
+                cacheable: true,
+            };
+            render_public_response(state, status, &page, &seo, if_none_match)
+        }
         Err(_) => error_page_response(
             state,
             StatusCode::INTERNAL_SERVER_ERROR,
@@ -86,6 +193,7 @@ async fn content_list(
     State(state): State<PlatformWebState>,
     AxumPath(type_key): AxumPath<String>,
     Query(query): Query<ContentPageQuery>,
+    headers: HeaderMap,
 ) -> Response {
     if let Some(response) = content_maintenance_or_none(&state) {
         return response;
@@ -183,7 +291,25 @@ async fn content_list(
         "description": truncate_chars(&description, 300),
         "blocks": blocks,
     });
-    render_document_response(&state, StatusCode::OK, &document)
+    let mut canonical_path = format!("/c/{}", list.type_key);
+    if list.page > 1 {
+        canonical_path.push_str(&format!("?page={}", list.page));
+    }
+    let canonical = request_origin(&state, &headers)
+        .map(|origin| format!("{origin}{canonical_path}"))
+        .unwrap_or(canonical_path);
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    render_content_document_response(
+        &state,
+        StatusCode::OK,
+        &document,
+        Some(canonical),
+        Some("website"),
+        None,
+        if_none_match,
+    )
 }
 
 fn display_field_value(def: &super::content::ContentFieldDef, value: &Value) -> Option<String> {
@@ -208,6 +334,7 @@ fn display_field_value(def: &super::content::ContentFieldDef, value: &Value) -> 
 async fn content_detail(
     State(state): State<PlatformWebState>,
     AxumPath((type_key, slug)): AxumPath<(String, String)>,
+    headers: HeaderMap,
 ) -> Response {
     if let Some(response) = content_maintenance_or_none(&state) {
         return response;
@@ -286,7 +413,28 @@ async fn content_detail(
         document.insert("description".into(), description);
     }
     document.insert("blocks".into(), Value::Array(blocks));
-    render_document_response(&state, StatusCode::OK, &Value::Object(document))
+    let origin = request_origin(&state, &headers);
+    let canonical_path = format!("/c/{}/{}", detail.type_key, detail.slug);
+    let canonical = origin
+        .as_ref()
+        .map(|value| format!("{value}{canonical_path}"))
+        .unwrap_or(canonical_path);
+    let og_image = detail.og_image_sha.as_ref().map(|sha| match &origin {
+        Some(value) => format!("{value}/media/{sha}"),
+        None => format!("/media/{sha}"),
+    });
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    render_content_document_response(
+        &state,
+        StatusCode::OK,
+        &Value::Object(document),
+        Some(canonical),
+        Some("article"),
+        og_image,
+        if_none_match,
+    )
 }
 
 struct ActiveThemeRender {
@@ -344,10 +492,20 @@ fn active_theme_render(data_dir: &Path) -> ActiveThemeRender {
     }
 }
 
-fn render_page_response(
+struct PublicSeo {
+    canonical: Option<String>,
+    robots: &'static str,
+    og_type: Option<&'static str>,
+    og_image: Option<String>,
+    cacheable: bool,
+}
+
+fn render_public_response(
     state: &PlatformWebState,
     status: StatusCode,
     page: &PublicPageDocument,
+    seo: &PublicSeo,
+    if_none_match: Option<&str>,
 ) -> Response {
     let site_name = console::effective_site_name(&state.data_dir);
     let theme = active_theme_render(&state.data_dir);
@@ -360,7 +518,35 @@ fn render_page_response(
         layout: theme.layout.as_ref(),
         page,
         stylesheet: &stylesheet,
+        canonical: seo.canonical.as_deref(),
+        robots: Some(seo.robots),
+        og_type: seo.og_type,
+        og_image: seo.og_image.as_deref(),
     });
+    if seo.cacheable {
+        let etag = format!("\"{}\"", hex::encode(Sha256::digest(html.as_bytes())));
+        let cache = "public, max-age=0, must-revalidate";
+        let matches_etag = if_none_match
+            .map(|value| value.split(',').any(|item| item.trim() == etag))
+            .unwrap_or(false);
+        if matches_etag {
+            return Response::builder()
+                .status(StatusCode::NOT_MODIFIED)
+                .header(header::ETAG, etag)
+                .header(header::CACHE_CONTROL, cache)
+                .header(header::CONTENT_SECURITY_POLICY, PUBLIC_PAGE_CSP)
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        return Response::builder()
+            .status(status)
+            .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+            .header(header::CACHE_CONTROL, cache)
+            .header(header::ETAG, etag)
+            .header(header::CONTENT_SECURITY_POLICY, PUBLIC_PAGE_CSP)
+            .body(Body::from(html))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
     (
         status,
         [
@@ -371,6 +557,25 @@ fn render_page_response(
         html,
     )
         .into_response()
+}
+
+fn render_page_response(
+    state: &PlatformWebState,
+    status: StatusCode,
+    page: &PublicPageDocument,
+) -> Response {
+    let seo = PublicSeo {
+        canonical: None,
+        robots: if status == StatusCode::OK {
+            "index,follow"
+        } else {
+            "noindex,nofollow"
+        },
+        og_type: None,
+        og_image: None,
+        cacheable: false,
+    };
+    render_public_response(state, status, page, &seo, None)
 }
 
 fn error_page_response(

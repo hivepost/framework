@@ -111,6 +111,13 @@ pub fn is_valid_slug(raw: &str) -> bool {
     !previous_hyphen
 }
 
+fn is_valid_sha256_for_body(raw: &str) -> bool {
+    raw.len() == 64
+        && raw
+            .chars()
+            .all(|ch| ch.is_ascii_digit() || ('a'..='f').contains(&ch))
+}
+
 fn is_valid_type_key(raw: &str) -> bool {
     let mut chars = raw.chars();
     let Some(first) = chars.next() else {
@@ -417,6 +424,17 @@ fn is_language_token(raw: &str) -> bool {
             .all(|ch| ch.is_ascii_alphanumeric() || matches!(ch, '+' | '-' | '#' | '_' | '.'))
 }
 
+fn clean_image_alt(raw: &str) -> Result<String, ContentError> {
+    let trimmed = raw.trim();
+    if trimmed.chars().count() > 120 || trimmed.chars().any(char::is_control) {
+        return Err(ContentError::bad_request(
+            "content.body",
+            "图片 alt 文本最多 120 字符且不能包含控制字符",
+        ));
+    }
+    Ok(trimmed.to_string())
+}
+
 fn ordered_list_item(line: &str) -> Option<&str> {
     let index = line.find(". ")?;
     let digits = &line[..index];
@@ -605,6 +623,41 @@ fn parse_body_blocks(raw: &str) -> Result<Vec<Value>, ContentError> {
             )?;
             continue;
         }
+        if line.trim_start().starts_with("![") {
+            flush_paragraph(&mut blocks, &mut paragraph)?;
+            let trimmed_line = line.trim();
+            let parsed = trimmed_line
+                .strip_prefix("![")
+                .and_then(|rest| rest.split_once("]("))
+                .and_then(|(alt, target)| {
+                    target.strip_suffix(')').map(|target| (alt, target.trim()))
+                });
+            let Some((alt_raw, target)) = parsed else {
+                return Err(ContentError::bad_request(
+                    "content.body",
+                    "图片语法应为 ![alt](/media/<sha256>)，且独占一行",
+                ));
+            };
+            let Some(sha) = target.strip_prefix("/media/") else {
+                return Err(ContentError::bad_request(
+                    "content.body",
+                    "正文图片只引用本站媒体库（/media/<sha256>）",
+                ));
+            };
+            if !is_valid_sha256_for_body(sha) {
+                return Err(ContentError::bad_request(
+                    "content.body",
+                    "正文图片地址必须是小写十六进制 64 位 SHA-256",
+                ));
+            }
+            let alt = clean_image_alt(alt_raw)?;
+            push_block(
+                &mut blocks,
+                json!({ "type": "image", "sha256": sha, "alt": alt }),
+            )?;
+            index += 1;
+            continue;
+        }
         paragraph.push(line.trim_end().to_string());
         index += 1;
     }
@@ -661,6 +714,13 @@ pub fn blocks_to_text(blocks: &[Value]) -> String {
                 let language = block.get("language").and_then(Value::as_str).unwrap_or("");
                 parts.push(format!("```{language}\n{text}\n```"));
             }
+            "image" => {
+                let sha = block.get("sha256").and_then(Value::as_str).unwrap_or("");
+                let alt = block.get("alt").and_then(Value::as_str).unwrap_or("");
+                if !sha.is_empty() {
+                    parts.push(format!("![{alt}](/media/{sha})"));
+                }
+            }
             _ => {}
         }
     }
@@ -694,6 +754,8 @@ struct EntryWriteRequest {
     fields: Map<String, Value>,
     #[serde(default)]
     term_ids: Vec<String>,
+    #[serde(default)]
+    featured_media_id: Option<String>,
     #[serde(default = "default_status")]
     status: String,
 }
@@ -812,6 +874,7 @@ fn summary_from_row(row: &tokio_postgres::Row) -> Value {
         "updatedAtMs": row.try_get::<_, i64>("updated_at_ms").unwrap_or(0),
         "terms": terms,
         "publicPath": public_path,
+        "featuredMediaId": row.try_get::<_, Option<String>>("featured_media_id").ok().flatten(),
     })
 }
 
@@ -823,7 +886,7 @@ async fn load_entry_detail(client: &Client, entry_id: &str) -> Result<Option<Val
                     to_char(e.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS published_at,
                     (extract(epoch from e.created_at) * 1000)::bigint AS created_at_ms,
                     (extract(epoch from e.updated_at) * 1000)::bigint AS updated_at_ms,
-                    e.author_id,
+                    e.author_id, e.featured_media_id,
                     COALESCE((SELECT jsonb_agg(jsonb_build_object('id', tm.id, 'taxonomy', tm.taxonomy, 'slug', tm.slug, 'name', tm.name) ORDER BY tm.taxonomy, tm.name, tm.id)
                               FROM hivepost_platform.content_entry_terms et
                               JOIN hivepost_platform.content_terms tm ON tm.id = et.term_id
@@ -870,6 +933,43 @@ async fn load_entry_detail(client: &Client, entry_id: &str) -> Result<Option<Val
             "termIds".into(),
             Value::Array(term_ids.into_iter().map(Value::String).collect()),
         );
+    }
+    let featured_media_id = value
+        .get("featuredMediaId")
+        .and_then(Value::as_str)
+        .map(str::to_string);
+    if let Some(media_id) = featured_media_id {
+        if let Ok(Some(media_row)) = client
+            .query_opt(
+                "SELECT m.id, m.sha256, m.filename, m.mime, m.width, m.height, m.alt, m.variants::text AS variants_text
+                 FROM hivepost_platform.media_assets m WHERE m.id = $1",
+                &[&media_id],
+            )
+            .await
+        {
+            let sha: String = media_row.get("sha256");
+            let variants_text: String = media_row
+                .try_get("variants_text")
+                .unwrap_or_else(|_| "[]".into());
+            let variants: Value =
+                serde_json::from_str(&variants_text).unwrap_or(Value::Array(Vec::new()));
+            if let Some(obj) = value.as_object_mut() {
+                obj.insert(
+                    "featuredMedia".into(),
+                    json!({
+                        "id": media_row.get::<_, String>("id"),
+                        "sha256": sha,
+                        "filename": media_row.get::<_, String>("filename"),
+                        "mime": media_row.get::<_, String>("mime"),
+                        "width": media_row.try_get::<_, Option<i32>>("width").ok().flatten(),
+                        "height": media_row.try_get::<_, Option<i32>>("height").ok().flatten(),
+                        "alt": media_row.try_get::<_, String>("alt").unwrap_or_default(),
+                        "variants": variants,
+                        "url": format!("/media/{sha}"),
+                    }),
+                );
+            }
+        }
     }
     Ok(Some(value))
 }
@@ -948,6 +1048,18 @@ async fn content_overview(
                         &[],
                     )
                     .await?;
+                let media_rows = client
+                    .query(
+                        "SELECT m.id, m.sha256, m.filename, m.mime, m.width, m.height, m.alt,
+                                m.variants::text AS variants_text,
+                                (extract(epoch from m.created_at) * 1000)::bigint AS created_at_ms
+                         FROM hivepost_platform.media_assets m
+                         WHERE m.mime LIKE 'image/%'
+                         ORDER BY m.created_at DESC, m.id DESC
+                         LIMIT 100",
+                        &[],
+                    )
+                    .await?;
                 let term_rows = client
                     .query(
                         "SELECT t.id, t.taxonomy, t.slug, t.name, t.description,
@@ -988,10 +1100,33 @@ async fn content_overview(
                 }
                 let terms: Vec<Value> = term_rows.iter().map(term_view_from_row).collect();
                 let entries: Vec<Value> = entry_rows.iter().map(summary_from_row).collect();
+                let media_images: Vec<Value> = media_rows
+                    .iter()
+                    .map(|row| {
+                        let sha: String = row.get("sha256");
+                        let variants_text: String = row
+                            .try_get("variants_text")
+                            .unwrap_or_else(|_| "[]".into());
+                        let variants: Value = serde_json::from_str(&variants_text)
+                            .unwrap_or(Value::Array(Vec::new()));
+                        json!({
+                            "id": row.get::<_, String>("id"),
+                            "sha256": sha,
+                            "filename": row.get::<_, String>("filename"),
+                            "mime": row.get::<_, String>("mime"),
+                            "width": row.try_get::<_, Option<i32>>("width").ok().flatten(),
+                            "height": row.try_get::<_, Option<i32>>("height").ok().flatten(),
+                            "alt": row.try_get::<_, String>("alt").unwrap_or_default(),
+                            "variants": variants,
+                            "url": format!("/media/{sha}"),
+                        })
+                    })
+                    .collect();
                 Ok(Ok(json!({
                     "types": types,
                     "terms": terms,
                     "entries": { "items": entries, "total": entries.len(), "limit": MAX_CONSOLE_ENTRIES },
+                    "mediaImages": media_images,
                 })))
             })
         })
@@ -1041,6 +1176,7 @@ struct ValidatedEntry {
     fields: Value,
     status: String,
     term_ids: Vec<String>,
+    featured_media_id: Option<String>,
 }
 
 async fn validate_entry_request(
@@ -1129,6 +1265,66 @@ async fn validate_entry_request(
             ));
         }
     }
+    let mut image_shas: Vec<String> = Vec::new();
+    for block in &blocks {
+        if block.get("type").and_then(Value::as_str) == Some("image") {
+            if let Some(sha) = block.get("sha256").and_then(Value::as_str) {
+                if !image_shas.iter().any(|existing| existing == sha) {
+                    image_shas.push(sha.to_string());
+                }
+            }
+        }
+    }
+    if !image_shas.is_empty() {
+        let found: i64 = client
+            .query_one(
+                "SELECT count(*)::bigint FROM hivepost_platform.media_assets
+                 WHERE sha256 = ANY($1) AND mime LIKE 'image/%'",
+                &[&image_shas],
+            )
+            .await
+            .map_err(|_| {
+                ContentError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "content.db",
+                    "校验正文图片失败",
+                )
+            })?
+            .get(0);
+        if found != image_shas.len() as i64 {
+            return Err(ContentError::bad_request(
+                "content.media",
+                "正文引用的图片不存在或不是图片类型",
+            ));
+        }
+    }
+    let featured_media_id = match request.featured_media_id.as_deref().map(str::trim) {
+        None | Some("") => None,
+        Some(id) => {
+            let count: i64 = client
+                .query_one(
+                    "SELECT count(*)::bigint FROM hivepost_platform.media_assets
+                     WHERE id = $1 AND mime LIKE 'image/%'",
+                    &[&id],
+                )
+                .await
+                .map_err(|_| {
+                    ContentError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "content.db",
+                        "校验封面媒体失败",
+                    )
+                })?
+                .get(0);
+            if count == 0 {
+                return Err(ContentError::bad_request(
+                    "content.media",
+                    "封面媒体不存在或不是图片类型",
+                ));
+            }
+            Some(id.to_string())
+        }
+    };
     Ok(ValidatedEntry {
         type_key,
         title,
@@ -1138,6 +1334,7 @@ async fn validate_entry_request(
         fields: Value::Object(fields),
         status,
         term_ids,
+        featured_media_id,
     })
 }
 
@@ -1220,9 +1417,9 @@ async fn entry_create(
                 let insert = tx
                     .execute(
                         "INSERT INTO hivepost_platform.content_entries
-                            (id, type_key, slug, title, excerpt, body, fields, status, author_id, published_at)
+                            (id, type_key, slug, title, excerpt, body, fields, status, author_id, published_at, featured_media_id)
                          VALUES ($1, $2, $3, $4, $5, $6::text::jsonb, $7::text::jsonb, $8, $9,
-                                 CASE WHEN $8 = 'published' THEN now() ELSE NULL END)",
+                                 CASE WHEN $8 = 'published' THEN now() ELSE NULL END, $10)",
                         &[
                             &entry_id,
                             &validated.type_key,
@@ -1233,6 +1430,7 @@ async fn entry_create(
                             &validated.fields.to_string(),
                             &validated.status,
                             &author_id,
+                            &validated.featured_media_id,
                         ],
                     )
                     .await;
@@ -1330,6 +1528,7 @@ async fn entry_update(
                          SET type_key = $2, slug = $3, title = $4, excerpt = $5,
                              body = $6::text::jsonb, fields = $7::text::jsonb, status = $8,
                              published_at = CASE WHEN $8 = 'published' THEN COALESCE(published_at, now()) ELSE NULL END,
+                             featured_media_id = $9,
                              updated_at = now()
                          WHERE id = $1",
                         &[
@@ -1341,6 +1540,7 @@ async fn entry_update(
                             &validated.body.to_string(),
                             &validated.fields.to_string(),
                             &validated.status,
+                            &validated.featured_media_id,
                         ],
                     )
                     .await;
@@ -1912,6 +2112,99 @@ pub struct PublicContentDetail {
     pub published_date: String,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
+    pub og_image_sha: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+struct PublicMediaMeta {
+    sha256: String,
+    alt: String,
+    width: Option<u32>,
+    height: Option<u32>,
+    srcset: Option<String>,
+}
+
+fn media_meta_from_row(row: &tokio_postgres::Row) -> PublicMediaMeta {
+    let sha256: String = row.get("sha256");
+    let alt: String = row.try_get("alt").unwrap_or_default();
+    let width = row
+        .try_get::<_, Option<i32>>("width")
+        .ok()
+        .flatten()
+        .and_then(|value| u32::try_from(value).ok());
+    let height = row
+        .try_get::<_, Option<i32>>("height")
+        .ok()
+        .flatten()
+        .and_then(|value| u32::try_from(value).ok());
+    let variants_text: String = row.try_get("variants_text").unwrap_or_else(|_| "[]".into());
+    let mut candidates: Vec<(u32, String)> = Vec::new();
+    if let Ok(Value::Array(variants)) = serde_json::from_str::<Value>(&variants_text) {
+        for variant in variants {
+            let v_sha = variant
+                .get("sha256")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let v_width = variant.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+            if is_valid_sha256_for_body(&v_sha)
+                && v_width > 0
+                && width.is_none_or(|original| v_width < original)
+            {
+                candidates.push((v_width, v_sha));
+            }
+        }
+    }
+    candidates.sort_by_key(|(width, _)| *width);
+    let mut srcset_parts: Vec<String> = candidates
+        .iter()
+        .map(|(v_width, v_sha)| format!("/media/{v_sha} {v_width}w"))
+        .collect();
+    if let Some(original_width) = width {
+        if !srcset_parts.is_empty() && original_width > 0 {
+            srcset_parts.push(format!("/media/{sha256} {original_width}w"));
+        }
+    }
+    let srcset = if srcset_parts.is_empty() {
+        None
+    } else {
+        Some(srcset_parts.join(", "))
+    };
+    PublicMediaMeta {
+        sha256,
+        alt,
+        width,
+        height,
+        srcset,
+    }
+}
+
+fn media_meta_to_image_block(meta: &PublicMediaMeta, alt_override: Option<&str>) -> Value {
+    let mut block = Map::new();
+    block.insert("type".into(), Value::String("image".into()));
+    block.insert(
+        "src".into(),
+        Value::String(format!("/media/{}", meta.sha256)),
+    );
+    let alt = alt_override
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+        .unwrap_or(meta.alt.as_str());
+    block.insert("alt".into(), Value::String(alt.to_string()));
+    if let Some(width) = meta.width {
+        block.insert("width".into(), Value::from(width));
+    }
+    if let Some(height) = meta.height {
+        block.insert("height".into(), Value::from(height));
+    }
+    if let Some(srcset) = &meta.srcset {
+        block.insert("srcset".into(), Value::String(srcset.clone()));
+        block.insert(
+            "sizes".into(),
+            Value::String("(max-width: 720px) 100vw, 720px".into()),
+        );
+    }
+    Value::Object(block)
 }
 
 fn split_terms(terms_text: &str) -> (Vec<String>, Vec<String>) {
@@ -2028,6 +2321,7 @@ pub async fn public_detail(
                     .query_opt(
                         "SELECT e.id, e.type_key, t.label AS type_label, t.fields::text AS type_fields,
                                 e.slug, e.title, e.excerpt, e.body::text AS body_text, e.fields::text AS fields_text,
+                                e.featured_media_id,
                                 to_char(e.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS published_date,
                                 COALESCE(jsonb_agg(DISTINCT jsonb_build_object('taxonomy', tm.taxonomy, 'name', tm.name)) FILTER (WHERE tm.id IS NOT NULL), '[]'::jsonb)::text AS terms_text
                          FROM hivepost_platform.content_entries e
@@ -2051,10 +2345,73 @@ pub async fn public_detail(
                     Err(_) => return Ok(Some(Err(()))),
                 };
                 let body_text: String = row.get("body_text");
-                let body_blocks: Vec<Value> = serde_json::from_str::<Value>(&body_text)
+                let raw_blocks: Vec<Value> = serde_json::from_str::<Value>(&body_text)
                     .ok()
                     .and_then(|value| value.as_array().cloned())
                     .unwrap_or_default();
+                let mut image_shas: Vec<String> = Vec::new();
+                for block in &raw_blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("image") {
+                        if let Some(sha) = block.get("sha256").and_then(Value::as_str) {
+                            if !image_shas.iter().any(|existing| existing == sha) {
+                                image_shas.push(sha.to_string());
+                            }
+                        }
+                    }
+                }
+                let mut media_map: std::collections::BTreeMap<String, PublicMediaMeta> =
+                    std::collections::BTreeMap::new();
+                if !image_shas.is_empty() {
+                    if let Ok(rows) = client
+                        .query(
+                            "SELECT sha256, mime, alt, width, height, variants::text AS variants_text
+                             FROM hivepost_platform.media_assets
+                             WHERE sha256 = ANY($1) AND mime LIKE 'image/%'",
+                            &[&image_shas],
+                        )
+                        .await
+                    {
+                        for media_row in rows {
+                            let meta = media_meta_from_row(&media_row);
+                            media_map.insert(meta.sha256.clone(), meta);
+                        }
+                    }
+                }
+                let mut body_blocks: Vec<Value> = Vec::new();
+                let featured_media_id = row
+                    .try_get::<_, Option<String>>("featured_media_id")
+                    .ok()
+                    .flatten();
+                let mut og_image_sha: Option<String> = None;
+                if let Some(media_id) = featured_media_id {
+                    if let Ok(Some(media_row)) = client
+                        .query_opt(
+                            "SELECT sha256, mime, alt, width, height, variants::text AS variants_text
+                             FROM hivepost_platform.media_assets
+                             WHERE id = $1 AND mime LIKE 'image/%'",
+                            &[&media_id],
+                        )
+                        .await
+                    {
+                        let meta = media_meta_from_row(&media_row);
+                        og_image_sha = Some(meta.sha256.clone());
+                        body_blocks.push(media_meta_to_image_block(&meta, None));
+                    }
+                }
+                for block in &raw_blocks {
+                    if block.get("type").and_then(Value::as_str) == Some("image") {
+                        let sha = block
+                            .get("sha256")
+                            .and_then(Value::as_str)
+                            .unwrap_or("");
+                        if let Some(meta) = media_map.get(sha) {
+                            let alt = block.get("alt").and_then(Value::as_str).unwrap_or("");
+                            body_blocks.push(media_meta_to_image_block(meta, Some(alt)));
+                        }
+                        continue;
+                    }
+                    body_blocks.push(block.clone());
+                }
                 let fields: Map<String, Value> =
                     serde_json::from_str::<Value>(row.get::<_, String>("fields_text").as_str())
                         .ok()
@@ -2074,6 +2431,7 @@ pub async fn public_detail(
                     published_date: row.get("published_date"),
                     categories,
                     tags,
+                    og_image_sha,
                 })))
             })
         })
@@ -2084,6 +2442,42 @@ pub async fn public_detail(
         Some(Ok(detail)) => Ok(Some(detail)),
         Some(Err(())) => Err("内容类型字段契约损坏".to_string()),
     }
+}
+
+/// 公开站点地图条目（`(path, lastmod)`，仅已发布内容）。
+pub async fn public_sitemap(state: &PlatformWebState) -> Result<Vec<(String, String)>, String> {
+    let rows = state
+        .db
+        .run(|client| {
+            Box::pin(async move {
+                client
+                    .query(
+                        "SELECT e.type_key, e.slug,
+                                to_char(COALESCE(e.updated_at, e.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS lastmod
+                         FROM hivepost_platform.content_entries e
+                         WHERE e.status = 'published'
+                         ORDER BY e.published_at DESC, e.id DESC
+                         LIMIT 5000",
+                        &[],
+                    )
+                    .await
+            })
+        })
+        .await
+        .map_err(|_| "读取站点地图失败".to_string())?;
+    Ok(rows
+        .into_iter()
+        .map(|row| {
+            (
+                format!(
+                    "/c/{}/{}",
+                    row.get::<_, String>("type_key"),
+                    row.get::<_, String>("slug")
+                ),
+                row.get::<_, String>("lastmod"),
+            )
+        })
+        .collect())
 }
 
 #[cfg(test)]

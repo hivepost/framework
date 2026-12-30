@@ -398,18 +398,25 @@ fn write_synthetic_pre_upgrade_backup(dir: &Path) {
             "file": "platform.enc",
             "bytes": platform.len(),
             "sha256": sha256_hex_bytes(&platform),
-            "schemaVersion": 12
+            "schemaVersion": 13
         },
         "appData": {
             "file": "app-data.enc",
             "bytes": app_data.len(),
             "sha256": sha256_hex_bytes(&app_data)
         },
+        "media": {
+            "file": "media",
+            "files": 0,
+            "bytes": 0,
+            "sha256": sha256_hex_bytes(&[])
+        },
         "includes": {
             "publisherRegistry": false,
             "hostPlatformKey": false,
             "appData": false,
-            "appPackages": true
+            "appPackages": true,
+            "mediaFiles": true
         }
     });
     fs::write(

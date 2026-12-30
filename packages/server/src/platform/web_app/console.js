@@ -14,6 +14,7 @@
     overview: { title: '总览', section: '工作台' },
     agent: { title: 'Agent', section: '工作台' },
     content: { title: '内容', section: '管理' },
+    media: { title: '媒体', section: '管理' },
     appearance: { title: '外观', section: '管理' },
     extensions: { title: '扩展', section: '管理' },
     tools: { title: '工具', section: '管理' },
@@ -26,13 +27,14 @@
   };
   var NAV = [
     { label: '工作台', items: ['overview'] },
-    { label: '管理', items: ['content', 'appearance', 'extensions'] },
+    { label: '管理', items: ['content', 'media', 'appearance', 'extensions'] },
     { label: '系统', items: ['settings'] }
   ];
 
   var ICONS = {
     overview: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="3" width="7" height="7" rx="1.5"/><rect x="14" y="3" width="7" height="7" rx="1.5"/><rect x="3" y="14" width="7" height="7" rx="1.5"/><rect x="14" y="14" width="7" height="7" rx="1.5"/></svg>',
     content: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M6 3h9l4 4v14H6z"/><path d="M15 3v4h4"/><path d="M9 12h7M9 16h5"/></svg>',
+    media: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="3" y="5" width="18" height="14" rx="2"/><circle cx="8.5" cy="10" r="1.5"/><path d="m21 16-5.2-5.2L7 19"/></svg>',
     appearance: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3a9 9 0 1 0 0 18h1.2a2.2 2.2 0 0 0 0-4.4H12a1.6 1.6 0 0 1 0-3.2h3.5A5.5 5.5 0 0 0 21 8 5 5 0 0 0 12 3z"/><circle cx="7.6" cy="10.2" r="1"/><circle cx="10.2" cy="7.2" r="1"/><circle cx="14" cy="6.8" r="1"/></svg>',
     extensions: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M9 3v4H5a2 2 0 0 0-2 2v4h4a2 2 0 1 1 0 4H3v2a2 2 0 0 0 2 2h4v-4a2 2 0 1 1 4 0v4h4a2 2 0 0 0 2-2v-4h-4a2 2 0 1 1 0-4h4V9a2 2 0 0 0-2-2h-4V3z"/></svg>',
     settings: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .34 1.87l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.7 1.7 0 0 0-1.87-.34 1.7 1.7 0 0 0-1 1.55V21a2 2 0 1 1-4 0v-.09a1.7 1.7 0 0 0-1.1-1.55 1.7 1.7 0 0 0-1.87.34l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.7 1.7 0 0 0 .34-1.87 1.7 1.7 0 0 0-1.55-1H3a2 2 0 1 1 0-4h.09a1.7 1.7 0 0 0 1.55-1.1 1.7 1.7 0 0 0-.34-1.87l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.7 1.7 0 0 0 1.87.34h.08a1.7 1.7 0 0 0 .95-1.55V3a2 2 0 1 1 4 0v.09a1.7 1.7 0 0 0 1 1.55 1.7 1.7 0 0 0 1.87-.34l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.7 1.7 0 0 0-.34 1.87v.08a1.7 1.7 0 0 0 1.55.95H21a2 2 0 1 1 0 4h-.09a1.7 1.7 0 0 0-1.51 1z"/></svg>',
@@ -65,6 +67,9 @@
     content: null,
     contentError: '',
     contentFilters: { type: '', status: '', q: '' },
+    media: null,
+    mediaError: '',
+    mediaBusy: false,
     settings: null,
     settingsCat: 'site',
     profile: null,
@@ -382,6 +387,7 @@
         }
       }
       else if (route === 'content') { state.contentError = ''; await loadContent(); }
+      else if (route === 'media') { state.mediaError = ''; await loadMedia(); }
       else if (route === 'settings') {
         await Promise.all([loadSettings(), state.overview ? null : loadOverview()]);
         var settingsAccount = state.overview && state.overview.account;
@@ -520,7 +526,7 @@
       { label: '工作台', items: [{ kind: 'view', id: 'overview' }, { kind: 'view', id: 'agent' }] },
       {
         label: '管理',
-        items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
+        items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'media' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
       },
       { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'updates' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
@@ -631,6 +637,7 @@
   function renderView() {
     if (state.route === 'section') return viewSection();
     if (state.route === 'content') return viewContent();
+    if (state.route === 'media') return viewMedia();
     if (state.route === 'appearance') return viewAppearance();
     if (state.route === 'extensions') return viewExtensions();
     if (state.route === 'tools') return viewTools();
@@ -973,6 +980,193 @@
     }
   });
 
+  /* -------------------- 视图：媒体库 -------------------- */
+
+  function formatBytes(bytes) {
+    var value = Number(bytes || 0);
+    if (value < 1024) return value + ' B';
+    if (value < 1024 * 1024) return (value / 1024).toFixed(1) + ' KB';
+    return (value / 1024 / 1024).toFixed(2) + ' MiB';
+  }
+
+  async function reloadMedia() {
+    state.mediaError = '';
+    try { await loadMedia(); } catch (err) { state.mediaError = (err && err.message) || String(err); }
+    render();
+  }
+
+  async function uploadMediaFile(file, alt) {
+    var params = new URLSearchParams();
+    params.set('filename', file.name || 'upload');
+    if (alt) params.set('alt', alt);
+    var buffer = await file.arrayBuffer();
+    var res = await fetch('/api/console/content/media/upload?' + params.toString(), {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/octet-stream',
+        'X-Hivepost-CSRF': state.csrf
+      },
+      body: buffer
+    });
+    var data = null;
+    try { data = await res.json(); } catch (_) { data = null; }
+    if (res.status === 401) {
+      location.replace('/login?next=' + encodeURIComponent('/console'));
+      throw new Error('未登录');
+    }
+    if (!res.ok) throw new Error((data && data.error) || ('上传失败（' + res.status + '）'));
+    return data;
+  }
+
+  async function saveMediaAlt(asset, alt) {
+    try {
+      await api('POST', '/api/console/content/media/' + encodeURIComponent(asset.id), { alt: alt });
+      toast('媒体信息已保存', 'success');
+      await reloadMedia();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function deleteMediaAsset(asset) {
+    var confirmed = await showConfirmDialog({
+      title: '删除媒体',
+      desc: '删除后不可恢复；仍被内容引用的媒体不能删除（请先在条目中解除引用或使用清理功能）。',
+      rows: [['文件', asset.filename], ['摘要', asset.sha256.slice(0, 16) + '…']],
+      confirmText: '删除媒体',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/content/media/' + encodeURIComponent(asset.id));
+      toast('媒体已删除', 'success');
+      await reloadMedia();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function cleanupUnusedMedia() {
+    var confirmed = await showConfirmDialog({
+      title: '清理未使用媒体',
+      desc: '删除所有未被任何内容引用（封面或正文图片块）的媒体资产与对象文件；已引用媒体保持不变。',
+      confirmText: '清理未使用媒体',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      var result = await api('POST', '/api/console/content/media/cleanup', {});
+      toast('已清理 ' + result.removed + ' 个未使用媒体', 'success');
+      await reloadMedia();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  function viewMedia() {
+    var wrap = h('div', null, pageHead('管理', '媒体', '内容寻址的图片与附件库：上传后生成尺寸变体，内容按 /media/<sha256> 引用。'));
+    if (state.mediaError) wrap.appendChild(h('div', { class: 'notice error', text: state.mediaError }));
+    var data = state.media;
+    if (!data) {
+      wrap.appendChild(loadingCard(state.routeError || '正在读取媒体库…'));
+      return wrap;
+    }
+    var assets = data.assets || [];
+    var usage = data.usage || {};
+    var fileInput = h('input', { class: 'input', type: 'file', id: 'media-file', accept: 'image/png,image/jpeg,image/webp,image/gif,application/pdf,text/plain,text/markdown' });
+    var altInput = h('input', { class: 'input', id: 'media-alt', maxlength: 300, placeholder: 'alt 文本（可选，用于无障碍与图片回退）' });
+    var uploadBtn = h('button', { class: 'btn primary btn-sm', type: 'button', text: '上传媒体' });
+    uploadBtn.addEventListener('click', async function () {
+      var file = fileInput.files && fileInput.files[0];
+      if (!file) { toast('请选择要上传的文件', 'error'); return; }
+      if (state.mediaBusy) return;
+      state.mediaBusy = true;
+      uploadBtn.disabled = true;
+      uploadBtn.textContent = '正在上传…';
+      try {
+        var result = await uploadMediaFile(file, altInput.value.trim());
+        toast(result && result.duplicate ? '相同内容已存在，已复用已有媒体' : '媒体已上传', 'success');
+        state.mediaBusy = false;
+        await reloadMedia();
+      } catch (err) {
+        state.mediaBusy = false;
+        uploadBtn.disabled = false;
+        uploadBtn.textContent = '上传媒体';
+        toast((err && err.message) || String(err), 'error');
+      }
+    });
+    var cleanupBtn = h('button', { class: 'btn btn-sm', type: 'button', text: '清理未使用媒体', onclick: cleanupUnusedMedia });
+    var usageCard = h('section', { class: 'card media-upload-card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '上传与配额' }),
+          h('p', { class: 'card-desc', text: '支持 PNG / JPEG / WebP / GIF 图片（自动生成 480w / 960w 变体）、PDF 与纯文本 / Markdown；单文件最多 8 MiB，拒绝 SVG / HTML 等活动内容。' })),
+        h('span', { class: 'badge muted', text: (usage.count || 0) + ' / ' + (usage.maxAssets || 0) + ' · ' + formatBytes(usage.diskBytes || 0) + ' / ' + formatBytes(usage.quotaBytes || 0) })),
+      h('div', { class: 'media-upload-row' }, fileInput, altInput, uploadBtn),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '对象按内容寻址去重存储于站点 data/media/objects/，并随整站备份与回滚点一起保护。' }),
+        h('span', { class: 'spacer' }),
+        cleanupBtn)
+    );
+    wrap.appendChild(usageCard);
+
+    var listCard = h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '媒体资产' }),
+          h('p', { class: 'card-desc', text: assets.length ? ('共 ' + assets.length + ' 个媒体资产') : '媒体库还是空的，先上传一个文件吧。' })))
+    );
+    if (!assets.length) {
+      listCard.appendChild(h('div', { class: 'empty', text: '暂无媒体' }));
+    } else {
+      var grid = h('div', { class: 'media-grid' });
+      assets.forEach(function (asset) {
+        var isImage = (asset.mime || '').indexOf('image/') === 0;
+        var thumbChildren = [];
+        if (isImage) {
+          thumbChildren.push(h('img', { src: asset.url, alt: asset.alt || asset.filename, loading: 'lazy' }));
+        } else {
+          thumbChildren.push(h('span', { class: 'media-file-kind', text: asset.mime === 'application/pdf' ? 'PDF' : 'TEXT' }));
+        }
+        var metaBadges = h('div', { class: 'item-title-row' },
+          h('span', { class: 'badge accent', text: asset.mime }),
+          asset.width && asset.height ? h('span', { class: 'badge muted', text: asset.width + ' × ' + asset.height }) : null,
+          h('span', { class: 'badge muted', text: formatBytes(asset.sizeBytes) }),
+          h('span', { class: 'badge ' + (asset.usedBy > 0 ? 'ok' : 'muted'), text: asset.usedBy > 0 ? ('已引用 ' + asset.usedBy + ' 处') : '未使用' })
+        );
+        var altEdit = h('input', { class: 'input', maxlength: 300, value: asset.alt || '', placeholder: 'alt 文本' });
+        var copyBtn = h('button', { class: 'btn ghost btn-sm', type: 'button', text: '复制地址' });
+        copyBtn.addEventListener('click', function () { copyText(asset.url, copyBtn); });
+        var deleteBtn = h('button', {
+          class: 'btn ghost btn-sm danger', type: 'button', text: '删除',
+          disabled: asset.usedBy > 0 ? true : null,
+          title: asset.usedBy > 0 ? '仍被内容引用，无法删除' : null,
+          onclick: function () { deleteMediaAsset(asset); }
+        });
+        var variants = (asset.variants || []).map(function (v) { return v.name + ' ' + v.width + 'w'; }).join(' · ');
+        grid.appendChild(h('article', { class: 'media-card' },
+          h('div', { class: 'media-thumb' }, thumbChildren),
+          h('div', { class: 'media-body' },
+            h('div', { class: 'media-title', text: asset.title || asset.filename, title: asset.filename }),
+            h('div', { class: 'item-meta mono', text: asset.sha256.slice(0, 16) + '…' }),
+            metaBadges,
+            variants ? h('div', { class: 'item-meta', text: '变体：' + variants }) : null,
+            h('div', { class: 'media-alt-row' }, altEdit,
+              h('button', { class: 'btn btn-sm', type: 'button', text: '保存 alt', onclick: function () { saveMediaAlt(asset, altEdit.value); } })),
+            h('div', { class: 'media-actions' },
+              copyBtn,
+              h('a', { class: 'btn ghost btn-sm', href: asset.url, target: '_blank', rel: 'noopener', text: '打开' }),
+              deleteBtn)
+          )
+        ));
+      });
+      listCard.appendChild(grid);
+    }
+    wrap.appendChild(listCard);
+    return wrap;
+  }
+
   /* -------------------- 视图：内容（类型化内容管理） -------------------- */
 
   function contentStatusLabel(status) {
@@ -1000,6 +1194,10 @@
     if (!slug) slug = 'untitled-' + Date.now().toString(36);
     slug = slug.slice(0, 80).replace(/-+$/g, '');
     return slug || ('untitled-' + Date.now().toString(36));
+  }
+
+  async function loadMedia() {
+    state.media = await api('GET', '/api/console/content/media');
   }
 
   async function loadContent() {
@@ -1252,6 +1450,7 @@
     var types = data.types || [];
     var terms = data.terms || [];
     if (!types.length) { toast('请先新建内容类型', 'error'); return; }
+    var mediaImages = data.mediaImages || [];
     var loading = !!entryId;
     function mount(entry) {
       var draft = entry ? {
@@ -1262,10 +1461,11 @@
         body: entry.body || '',
         fields: entry.fields || {},
         termIds: entry.termIds || [],
+        featuredMediaId: entry.featuredMediaId || '',
         status: entry.status || 'draft'
       } : {
         typeKey: (state.contentFilters.type && contentTypeByKey(types, state.contentFilters.type)) ? state.contentFilters.type : types[0].key,
-        title: '', slug: '', excerpt: '', body: '', fields: {}, termIds: [], status: 'draft'
+        title: '', slug: '', excerpt: '', body: '', fields: {}, termIds: [], featuredMediaId: '', status: 'draft'
       };
       var slugTouched = !!entry;
       var backdrop = h('div', { class: 'modal-backdrop', role: 'presentation' });
@@ -1403,6 +1603,44 @@
         h('label', { for: 'content-body' }, '正文'),
         bodyInput,
         h('span', { class: 'help', text: '正文支持：## 小标题、### 三级标题、> 引用、- 列表、1. 有序列表、``` 代码块；空行分段。全部按纯文本转义渲染。' })));
+      var featuredSel = h('select', { class: 'select', id: 'content-featured' },
+        h('option', { value: '', text: '无封面图' }),
+        mediaImages.map(function (m) {
+          return h('option', { value: m.id, selected: draft.featuredMediaId === m.id ? true : null, text: m.filename + '（' + m.sha256.slice(0, 8) + '…）' });
+        }));
+      if (draft.featuredMediaId && !mediaImages.some(function (m) { return m.id === draft.featuredMediaId; })) {
+        featuredSel.appendChild(h('option', { value: draft.featuredMediaId, selected: true, text: draft.featuredMediaId }));
+      }
+      featuredSel.value = draft.featuredMediaId || '';
+      dialog.appendChild(h('div', { class: 'field' },
+        h('label', { for: 'content-featured' }, '封面图（可选，用于详情页顶部与 og:image）'),
+        featuredSel));
+      var imageInsertSel = h('select', { class: 'select', 'aria-label': '选择要插入的图片' },
+        mediaImages.map(function (m) {
+          return h('option', { value: m.id, text: m.filename });
+        }));
+      var imageInsertAlt = h('input', { class: 'input', maxlength: 120, placeholder: '图片 alt（可选）' });
+      var insertImageBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: '插入图片',
+        disabled: mediaImages.length ? null : true,
+        onclick: function () {
+          var chosen = null;
+          for (var i = 0; i < mediaImages.length; i++) {
+            if (mediaImages[i].id === imageInsertSel.value) { chosen = mediaImages[i]; break; }
+          }
+          if (!chosen) return;
+          var alt = imageInsertAlt.value.trim();
+          var snippet = '![' + alt + '](/media/' + chosen.sha256 + ')';
+          bodyInput.value = (bodyInput.value.trim() ? bodyInput.value.replace(/\s+$/, '') + '\n\n' : '') + snippet + '\n';
+          imageInsertAlt.value = '';
+          toast('已插入图片到正文末尾', 'success');
+        }
+      });
+      dialog.appendChild(h('div', { class: 'field content-insert-image' },
+        h('label', null, '插入正文图片'),
+        mediaImages.length
+          ? h('div', { class: 'content-slug-row' }, imageInsertSel, imageInsertAlt, insertImageBtn)
+          : h('span', { class: 'help', text: '还没有可用的图片，请先到「媒体」页上传图片。' })));
       dialog.appendChild(h('div', { class: 'content-editor-section' },
         h('h3', { class: 'content-editor-subtitle', text: '自定义字段' }), fieldsBox));
       dialog.appendChild(h('div', { class: 'content-editor-section' },
@@ -1422,6 +1660,7 @@
           body: bodyInput.value,
           fields: {},
           termIds: [],
+          featuredMediaId: featuredSel.value || null,
           status: statusSel.value
         };
         if (!payload.title) { errorLine.textContent = '请输入标题'; return; }

@@ -134,10 +134,6 @@ fn assert_public_security(head: &str, body: &str, label: &str) {
         "{label} CSP 不严格：{head}"
     );
     assert!(
-        lower.contains("cache-control: no-store"),
-        "{label} 应 no-store：{head}"
-    );
-    assert!(
         !lower.contains("script-src"),
         "{label} CSP 不应允许脚本：{head}"
     );
@@ -153,6 +149,24 @@ fn assert_public_security(head: &str, body: &str, label: &str) {
         !lower.contains("\r\nlocation:"),
         "{label} 不得重定向到登录：{head}"
     );
+}
+
+fn assert_content_cacheable(head: &str, body: &str, label: &str) {
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("cache-control: public, max-age=0, must-revalidate"),
+        "{label} 应可条件缓存：{head}"
+    );
+    assert!(lower.contains("etag: \""), "{label} 应带 ETag：{head}");
+    assert!(!body.is_empty(), "{label} 响应体不应为空");
+}
+
+fn header_line(head: &str, name: &str) -> String {
+    head.lines()
+        .find(|line| line.to_ascii_lowercase().starts_with(&format!("{name}:")))
+        .and_then(|line| line.split_once(':'))
+        .map(|(_, value)| value.trim().to_string())
+        .unwrap_or_default()
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -186,11 +200,17 @@ async fn typed_content_console_and_public_vertical_slice() {
     let (status, head, body) = http(port, "GET", "/c/post", None, &[]);
     assert_eq!(status, 200, "{body}");
     assert_public_security(&head, &body, "空列表");
+    assert_content_cacheable(&head, &body, "空列表");
     assert!(body.contains("暂无已发布内容。"), "{body}");
     for path in ["/c/unknown", "/c/Post", "/c/post/missing", "/c", "/c/post/"] {
         let (status, head, body) = http(port, "GET", path, None, &[]);
         assert_eq!(status, 404, "{path} 应 404：{body}");
         assert_public_security(&head, &body, path);
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("cache-control: no-store"),
+            "{path} 错误页应 no-store：{head}"
+        );
         assert!(body.contains("页面不存在"), "{path}：{body}");
     }
 
@@ -396,6 +416,21 @@ async fn typed_content_console_and_public_vertical_slice() {
     let (status, head, body) = http(port, "GET", "/c/post", None, &[]);
     assert_eq!(status, 200, "{body}");
     assert_public_security(&head, &body, "公开列表");
+    assert_content_cacheable(&head, &body, "公开列表");
+    assert!(
+        body.contains(&format!(
+            "<link rel=\"canonical\" href=\"http://127.0.0.1:{port}/c/post\">"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("<meta name=\"robots\" content=\"index,follow\">"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<meta property=\"og:type\" content=\"website\">"),
+        "{body}"
+    );
     assert!(
         body.contains("<h1 class=\"hp-page-title\">文章</h1>"),
         "{body}"
@@ -413,6 +448,27 @@ async fn typed_content_console_and_public_vertical_slice() {
     let (status, head, body) = http(port, "GET", "/c/post/hello-world", None, &[]);
     assert_eq!(status, 200, "{body}");
     assert_public_security(&head, &body, "公开详情");
+    assert_content_cacheable(&head, &body, "公开详情");
+    assert!(
+        body.contains(&format!(
+            "<link rel=\"canonical\" href=\"http://127.0.0.1:{port}/c/post/hello-world\">"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<meta property=\"og:url\" content=\"http://127.0.0.1:{port}/c/post/hello-world\">"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("<meta property=\"og:type\" content=\"article\">"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<meta name=\"twitter:card\" content=\"summary\">"),
+        "{body}"
+    );
     assert!(
         body.contains("<title>你好 &lt;script&gt;alert(1)&lt;/script&gt; · 内容测试站点</title>"),
         "{body}"
@@ -460,6 +516,72 @@ async fn typed_content_console_and_public_vertical_slice() {
     );
     assert!(!body.contains("<script"), "{body}");
 
+    // 条件请求 304（ETag 一致时不返回正文）。
+    let etag = header_line(&head, "etag");
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    let (status, head304, body304) = http(
+        port,
+        "GET",
+        "/c/post/hello-world",
+        None,
+        &[("If-None-Match", etag.as_str())],
+    );
+    assert_eq!(status, 304, "{body304}");
+    assert!(body304.is_empty(), "304 不应返回正文：{body304}");
+    let lower304 = head304.to_ascii_lowercase();
+    assert!(lower304.contains("etag:"), "{head304}");
+    assert!(
+        lower304.contains("content-security-policy: default-src 'none'"),
+        "{head304}"
+    );
+
+    // robots.txt 与 sitemap.xml：只包含已发布内容。
+    let (status, head, body) = http(port, "GET", "/robots.txt", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: text/plain; charset=utf-8"),
+        "{head}"
+    );
+    assert!(
+        body.contains(&format!("Sitemap: http://127.0.0.1:{port}/sitemap.xml")),
+        "{body}"
+    );
+    let (status, head, body) = http(port, "GET", "/sitemap.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/xml; charset=utf-8"),
+        "{head}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<loc>http://127.0.0.1:{port}/c/post/hello-world</loc>"
+        )),
+        "{body}"
+    );
+    // 外部用户契约预留端点：默认 fail-closed，且不签发操作者 Cookie。
+    let (status, _, body) = http(port, "GET", "/api/external/v1/status", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["configured"], false);
+    assert_eq!(json_body(&body)["persistence"], "reserved-no-tables");
+    assert_eq!(json_body(&body)["operatorSessionIssued"], false);
+    let (status, head, body) = http(
+        port,
+        "POST",
+        "/api/external/v1/authenticate",
+        Some(&json!({ "credential": "visitor-token" }).to_string()),
+        &[],
+    );
+    assert_eq!(status, 503, "{body}");
+    assert_eq!(json_body(&body)["code"], "external-user.unavailable");
+    assert!(!head.to_ascii_lowercase().contains("set-cookie:"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{head}"
+    );
+
     // 自定义类型：必填字段校验 + 公开字段渲染。
     let mut review_bad = json!({
         "typeKey": "review",
@@ -504,6 +626,14 @@ async fn typed_content_console_and_public_vertical_slice() {
     assert!(
         body.contains("<dt>一句话结论</dt><dd>值得一试</dd>"),
         "{body}"
+    );
+    let (status, _, body) = http(port, "GET", "/sitemap.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&format!(
+            "<loc>http://127.0.0.1:{port}/c/review/first-review</loc>"
+        )),
+        "发布后应进入站点地图：{body}"
     );
 
     // 6) 控制台筛选与更新（slug 冲突 409 / 保存正文与字段）。
@@ -815,4 +945,10 @@ async fn typed_content_console_and_public_vertical_slice() {
     let (status, _, body) = http(port, "GET", "/c/post", None, &[]);
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("暂无已发布内容。"), "{body}");
+    let (status, _, body) = http(port, "GET", "/sitemap.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        !body.contains("hello-world"),
+        "删除后不应出现在站点地图：{body}"
+    );
 }

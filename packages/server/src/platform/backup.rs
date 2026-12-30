@@ -60,6 +60,8 @@ const KERNEL_BACKUP_FILE: &str = "kernel.hpbak";
 const PLATFORM_BACKUP_FILE: &str = "platform.enc";
 const APP_DATA_BACKUP_FILE: &str = "app-data.enc";
 const WORKSPACE_OBJECTS_DIR: &str = "workspace-objects";
+const MEDIA_DIR: &str = "media";
+const MAX_MEDIA_OBJECT_BYTES: u64 = 16 * 1024 * 1024;
 const WORKSPACE_OBJECTS_CLOSURE_FORMAT: &str = "hivepost-server-workspace-objects";
 const WORKSPACE_OBJECTS_CLOSURE_VERSION: u32 = 1;
 const BACKUP_CLOSURE_CODE: &str = "backup.closure";
@@ -230,6 +232,41 @@ const BACKUP_TABLES_V12: &[&str] = &[
     "schema_migrations",
 ];
 
+/// schema v13 平台表清单（30 表 = v12 29 表 + `media_assets`；内容寻址媒体文件另存
+/// `data/media/objects/`，通过备份清单 `media` 组件闭包校验）。
+const BACKUP_TABLES_V13: &[&str] = &[
+    "roles",
+    "accounts",
+    "account_roots",
+    "account_devices",
+    "account_totp",
+    "workspaces",
+    "workspace_memberships",
+    "workspace_invitations",
+    "workspace_directories",
+    "workspace_key_epochs",
+    "workspace_key_envelopes",
+    "workspace_recovery_packages",
+    "workspace_objects",
+    "workspace_object_refs",
+    "workspace_quotas",
+    "workspace_plugins",
+    "workspace_recovery_claims",
+    "server_apps",
+    "server_app_migrations",
+    "workspace_apps",
+    "instance_settings",
+    "media_assets",
+    "content_types",
+    "content_entries",
+    "content_terms",
+    "content_entry_terms",
+    "instance_role_grants",
+    "sessions",
+    "audit_events",
+    "schema_migrations",
+];
+
 fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
     if schema_version <= 2 {
         BACKUP_TABLES_V2
@@ -241,8 +278,10 @@ fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
         BACKUP_TABLES_V7
     } else if schema_version <= 11 {
         BACKUP_TABLES_V8
-    } else {
+    } else if schema_version == 12 {
         BACKUP_TABLES_V12
+    } else {
+        BACKUP_TABLES_V13
     }
 }
 
@@ -255,6 +294,7 @@ const INSERT_ORDER: &[&str] = &[
     "account_totp",
     "server_apps",
     "server_app_migrations",
+    "media_assets",
     "content_types",
     "content_terms",
     "content_entries",
@@ -288,6 +328,8 @@ pub struct BackupIncludes {
     pub app_data: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub app_packages: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub media_files: bool,
 }
 
 fn is_false(value: &bool) -> bool {
@@ -327,6 +369,15 @@ pub struct AppDataComponent {
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MediaComponent {
+    pub file: String,
+    pub files: u64,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct ServerBackupManifest {
     pub format: String,
     pub format_version: u32,
@@ -335,6 +386,8 @@ pub struct ServerBackupManifest {
     pub platform: PlatformComponent,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub app_data: Option<AppDataComponent>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media: Option<MediaComponent>,
     pub includes: BackupIncludes,
 }
 
@@ -395,6 +448,14 @@ pub struct VerifiedAppDataReport {
     pub rows: u64,
 }
 
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase")]
+pub struct VerifiedMediaReport {
+    pub files: u64,
+    pub bytes: u64,
+    pub sha256: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct BackupVerificationReport {
@@ -406,6 +467,8 @@ pub struct BackupVerificationReport {
     pub workspace_objects: Option<VerifiedWorkspaceObjectsReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_data: Option<VerifiedAppDataReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<VerifiedMediaReport>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -427,6 +490,8 @@ pub struct RestoreReport {
     pub workspace_objects: Option<VerifiedWorkspaceObjectsReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub app_data: Option<VerifiedAppDataReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub media: Option<VerifiedMediaReport>,
     pub data_dir: String,
     pub publisher_registry_restored: bool,
     pub host_platform_key_restored: bool,
@@ -1814,6 +1879,238 @@ fn verify_workspace_object_closure(
     }))
 }
 
+fn media_object_relpath(sha: &str) -> String {
+    format!("objects/{}/{}", &sha[..2], sha)
+}
+
+fn media_report(component: Option<&MediaComponent>) -> Option<VerifiedMediaReport> {
+    component.map(|media| VerifiedMediaReport {
+        files: media.files,
+        bytes: media.bytes,
+        sha256: media.sha256.clone(),
+    })
+}
+
+/// 从平台表 `media_assets`（含 `variants` 摘要）导出期望的媒体对象摘要集合。
+fn expected_media_shas(payload: &PlatformPayload) -> Result<BTreeSet<String>, PlatformError> {
+    let mut out = BTreeSet::new();
+    let Some(rows) = payload.tables.get("media_assets") else {
+        return Ok(out);
+    };
+    for row in rows {
+        let sha = row_string(row, "sha256", "媒体资产")?;
+        if sha.len() != 64 || !is_lower_hex(sha) {
+            return Err(err("server-backup.corrupt", "媒体资产摘要非法"));
+        }
+        out.insert(sha.to_string());
+        if let Some(variants) = row.get("variants").and_then(Value::as_array) {
+            for variant in variants {
+                let variant_sha = variant
+                    .get("sha256")
+                    .and_then(Value::as_str)
+                    .ok_or_else(|| err("server-backup.corrupt", "媒体变体缺少摘要"))?;
+                if variant_sha.len() != 64 || !is_lower_hex(variant_sha) {
+                    return Err(err("server-backup.corrupt", "媒体变体摘要非法"));
+                }
+                out.insert(variant_sha.to_string());
+            }
+        }
+    }
+    Ok(out)
+}
+
+fn media_closure_digest(files: &BTreeMap<String, (u64, String)>) -> String {
+    let mut hasher = Sha256::new();
+    for (relpath, (bytes, sha)) in files {
+        hasher.update(relpath.as_bytes());
+        hasher.update(b"\n");
+        hasher.update(bytes.to_string().as_bytes());
+        hasher.update(b"\n");
+        hasher.update(sha.as_bytes());
+        hasher.update(b"\n");
+    }
+    hex::encode(hasher.finalize())
+}
+
+fn scan_media_files(media_root: &Path) -> Result<BTreeMap<String, (u64, String)>, PlatformError> {
+    let mut out = BTreeMap::new();
+    if !media_root.exists() {
+        return Ok(out);
+    }
+    fn walk(
+        media_root: &Path,
+        dir: &Path,
+        out: &mut BTreeMap<String, (u64, String)>,
+    ) -> Result<(), PlatformError> {
+        let entries =
+            fs::read_dir(dir).map_err(|_| err(BACKUP_CLOSURE_CODE, "读取备份媒体目录失败"))?;
+        for entry in entries {
+            let entry = entry.map_err(|_| err(BACKUP_CLOSURE_CODE, "读取备份媒体目录失败"))?;
+            let path = entry.path();
+            let meta = fs::symlink_metadata(&path)
+                .map_err(|_| err(BACKUP_CLOSURE_CODE, "读取备份媒体条目失败"))?;
+            if meta.file_type().is_symlink() {
+                return Err(err(BACKUP_CLOSURE_CODE, "备份媒体目录不得包含符号链接"));
+            }
+            if meta.is_dir() {
+                walk(media_root, &path, out)?;
+                continue;
+            }
+            if !meta.is_file() {
+                return Err(err(BACKUP_CLOSURE_CODE, "备份媒体目录包含非普通文件"));
+            }
+            let rel = path
+                .strip_prefix(media_root)
+                .map_err(|_| err(BACKUP_CLOSURE_CODE, "备份媒体路径非法"))?
+                .components()
+                .map(|part| part.as_os_str().to_string_lossy().to_string())
+                .collect::<Vec<_>>()
+                .join("/");
+            let parts: Vec<&str> = rel.split('/').collect();
+            if parts.len() != 3 || parts[0] != "objects" {
+                return Err(err(
+                    BACKUP_CLOSURE_CODE,
+                    "备份媒体文件路径不符合对象寻址结构",
+                ));
+            }
+            let filename = parts[2];
+            if filename.len() != 64
+                || !is_lower_hex(filename)
+                || parts[1].len() != 2
+                || !filename.starts_with(parts[1])
+            {
+                return Err(err(BACKUP_CLOSURE_CODE, "备份媒体文件名校验失败"));
+            }
+            if out.len() >= 20_000 {
+                return Err(err(BACKUP_CLOSURE_CODE, "备份媒体文件数量超过上限"));
+            }
+            let bytes = read_limited_file(&path, MAX_MEDIA_OBJECT_BYTES + 1, "备份媒体对象")
+                .map_err(|_| err(BACKUP_CLOSURE_CODE, "读取备份媒体对象失败"))?;
+            if bytes.len() as u64 > MAX_MEDIA_OBJECT_BYTES {
+                return Err(err(BACKUP_CLOSURE_CODE, "备份媒体对象超过大小上限"));
+            }
+            let actual = sha256_hex(&bytes);
+            if actual != filename {
+                return Err(err(BACKUP_CLOSURE_CODE, "备份媒体对象内容与摘要不一致"));
+            }
+            out.insert(rel, (bytes.len() as u64, actual));
+        }
+        Ok(())
+    }
+    walk(media_root, &media_root.join("objects"), &mut out)?;
+    Ok(out)
+}
+
+fn write_backup_media_files(
+    data_dir: &Path,
+    payload: &PlatformPayload,
+    dest_media_dir: &Path,
+) -> Result<Option<MediaComponent>, PlatformError> {
+    if payload.schema_version < 13 {
+        return Ok(None);
+    }
+    let expected = expected_media_shas(payload)?;
+    let mut files = BTreeMap::new();
+    for sha in &expected {
+        let rel = media_object_relpath(sha);
+        let source = data_dir.join(MEDIA_DIR).join(&rel);
+        let bytes =
+            read_limited_file(&source, MAX_MEDIA_OBJECT_BYTES + 1, "媒体对象").map_err(|_| {
+                err(
+                    "server-backup.media",
+                    format!("缺少媒体对象文件或无法读取：{sha}"),
+                )
+            })?;
+        if bytes.len() as u64 > MAX_MEDIA_OBJECT_BYTES {
+            return Err(err("server-backup.media", "媒体对象超过大小上限"));
+        }
+        if sha256_hex(&bytes) != *sha {
+            return Err(err(
+                "server-backup.media",
+                "媒体对象内容与数据库摘要不一致（请先修复媒体库）",
+            ));
+        }
+        let target = dest_media_dir.join(&rel);
+        if let Some(parent) = target.parent() {
+            create_private_dir(parent)?;
+        }
+        write_private_bytes(&target, &bytes)?;
+        files.insert(rel, (bytes.len() as u64, sha.clone()));
+    }
+    let bytes = files.values().map(|(size, _)| *size).sum();
+    Ok(Some(MediaComponent {
+        file: MEDIA_DIR.to_string(),
+        files: files.len() as u64,
+        bytes,
+        sha256: media_closure_digest(&files),
+    }))
+}
+
+fn verify_media_component(
+    backup_dir: &Path,
+    manifest: &ServerBackupManifest,
+    payload: &PlatformPayload,
+) -> Result<(), PlatformError> {
+    if payload.schema_version >= 13 {
+        let Some(component) = manifest.media.as_ref() else {
+            return Err(err(
+                "server-backup.corrupt",
+                "schema v13 备份清单缺少媒体组件",
+            ));
+        };
+        if component.file != MEDIA_DIR || !manifest.includes.media_files {
+            return Err(err("server-backup.corrupt", "媒体组件声明非法"));
+        }
+        let expected = expected_media_shas(payload)?;
+        let actual = scan_media_files(&backup_dir.join(MEDIA_DIR))?;
+        let actual_shas: BTreeSet<String> = actual
+            .keys()
+            .filter_map(|rel| rel.rsplit('/').next().map(str::to_string))
+            .collect();
+        if actual.len() != expected.len() || actual_shas != expected {
+            return Err(err(
+                BACKUP_CLOSURE_CODE,
+                "备份媒体对象集合与媒体资产表不一致",
+            ));
+        }
+        let bytes: u64 = actual.values().map(|(size, _)| *size).sum();
+        if actual.len() as u64 != component.files
+            || bytes != component.bytes
+            || media_closure_digest(&actual) != component.sha256
+        {
+            return Err(err(BACKUP_CLOSURE_CODE, "备份媒体闭包摘要与清单不一致"));
+        }
+    } else if manifest.media.is_some() || manifest.includes.media_files {
+        return Err(err(
+            "server-backup.corrupt",
+            "旧 schema 备份不得携带媒体组件",
+        ));
+    }
+    Ok(())
+}
+
+fn copy_backup_media_files(
+    backup_dir: &Path,
+    payload: &PlatformPayload,
+    staging_data: &Path,
+) -> Result<(), PlatformError> {
+    if payload.schema_version < 13 {
+        return Ok(());
+    }
+    let expected = expected_media_shas(payload)?;
+    for sha in expected {
+        let rel = media_object_relpath(&sha);
+        let source = backup_dir.join(MEDIA_DIR).join(&rel);
+        let bytes = read_limited_file(&source, MAX_MEDIA_OBJECT_BYTES + 1, "备份媒体对象")?;
+        let target = staging_data.join(MEDIA_DIR).join(&rel);
+        if let Some(parent) = target.parent() {
+            create_private_dir(parent)?;
+        }
+        write_private_bytes(&target, &bytes)?;
+    }
+    Ok(())
+}
+
 fn quote_pg_ident(name: &str) -> String {
     format!("\"{}\"", name.replace('"', "\"\""))
 }
@@ -2015,6 +2312,7 @@ pub async fn create_backup(
         host_platform_key: host_key.is_some(),
         app_data: false,
         app_packages: false,
+        media_files: false,
     };
     let extras = PlatformExtras {
         publisher_registry,
@@ -2048,6 +2346,9 @@ pub async fn create_backup(
             &payload,
             Some(&temp_dir.join(WORKSPACE_OBJECTS_DIR)),
         )?;
+        let media_component =
+            write_backup_media_files(opts.data_dir, &payload, &temp_dir.join(MEDIA_DIR))?;
+        includes.media_files = media_component.is_some();
         validate_platform_payload(&payload)?;
         let app_payload = if payload.schema_version >= 7 {
             let app_payload = app_payload_opt
@@ -2128,6 +2429,7 @@ pub async fn create_backup(
             kernel: kernel_component,
             platform: platform_component,
             app_data: app_data_component,
+            media: media_component,
             includes,
         };
         let manifest_bytes = serde_json::to_vec_pretty(&manifest)
@@ -2282,6 +2584,22 @@ fn read_manifest(backup_dir: &Path) -> Result<ServerBackupManifest, PlatformErro
             ));
         }
     }
+    if manifest.platform.schema_version >= 13 {
+        let Some(media) = manifest.media.as_ref() else {
+            return Err(err(
+                "server-backup.corrupt",
+                "schema v13 备份清单缺少媒体组件",
+            ));
+        };
+        if media.file != MEDIA_DIR || !manifest.includes.media_files {
+            return Err(err("server-backup.corrupt", "媒体组件声明非法"));
+        }
+    } else if manifest.media.is_some() || manifest.includes.media_files {
+        return Err(err(
+            "server-backup.corrupt",
+            "旧 schema 备份清单不得携带媒体组件",
+        ));
+    }
     Ok(manifest)
 }
 
@@ -2362,6 +2680,7 @@ fn load_and_verify_package(
         app_has_data = !app_payload.apps.is_empty();
         app_payload_opt = Some(app_payload);
     }
+    verify_media_component(backup_dir, &manifest, &payload)?;
     if payload.extras.publisher_registry.is_some() != manifest.includes.publisher_registry
         || payload.extras.host_platform_key.is_some() != manifest.includes.host_platform_key
         || app_has_data != manifest.includes.app_data
@@ -2541,6 +2860,7 @@ pub fn verify_backup(
         },
         workspace_objects,
         app_data,
+        media: media_report(decrypted.manifest.media.as_ref()),
     })
 }
 
@@ -3068,6 +3388,12 @@ pub async fn restore_backup(
         return Err(error);
     }
 
+    if let Err(error) = copy_backup_media_files(opts.backup_dir, &decrypted.payload, &staging_data)
+    {
+        let _ = fs::remove_dir_all(&staging_root);
+        return Err(error);
+    }
+
     if let Err(error) = write_app_snapshots_to_dir(
         decrypted.app_data.as_ref(),
         &staging_data,
@@ -3158,6 +3484,7 @@ pub async fn restore_backup(
         },
         workspace_objects,
         app_data: app_data_summary(decrypted.app_data.as_ref()),
+        media: media_report(decrypted.manifest.media.as_ref()),
         data_dir: opts.data_dir.display().to_string(),
         publisher_registry_restored: opts.publisher_registry_out.is_some(),
         host_platform_key_restored: decrypted.payload.extras.host_platform_key.is_some(),
@@ -5130,7 +5457,7 @@ mod tests {
             format: PLATFORM_PAYLOAD_FORMAT.to_string(),
             format_version: PLATFORM_FORMAT_VERSION,
             schema_version: PLATFORM_SCHEMA_VERSION,
-            tables: BACKUP_TABLES_V12
+            tables: BACKUP_TABLES_V13
                 .iter()
                 .map(|table| {
                     let rows = if *table == "schema_migrations" {
@@ -5320,7 +5647,7 @@ mod tests {
             schema_version: PLATFORM_SCHEMA_VERSION,
             apps: Vec::new(),
         };
-        let platform = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V12);
+        let platform = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V13);
         validate_app_data_payload(&payload, &platform).unwrap();
         let encrypted = encrypt_app_data_payload(&payload, "synthetic-backup-pass").unwrap();
         let text = String::from_utf8_lossy(&encrypted);
@@ -5583,6 +5910,7 @@ mod tests {
         assert_eq!(backup_tables_for_schema(10), BACKUP_TABLES_V8);
         assert_eq!(backup_tables_for_schema(11), BACKUP_TABLES_V8);
         assert_eq!(backup_tables_for_schema(12), BACKUP_TABLES_V12);
+        assert_eq!(backup_tables_for_schema(13), BACKUP_TABLES_V13);
         // v3 旧备份：19 表集合可读取/校验（不含 workspace_recovery_claims）。
         assert!(!BACKUP_TABLES_V3.contains(&"workspace_recovery_claims"));
         assert!(BACKUP_TABLES.contains(&"workspace_recovery_claims"));
@@ -5616,6 +5944,10 @@ mod tests {
             assert!(BACKUP_TABLES_V12.contains(&table));
             assert!(!BACKUP_TABLES_V8.contains(&table));
         }
+        // v13 备份：30 表 = v12 + media_assets。
+        assert_eq!(BACKUP_TABLES_V13.len(), 30);
+        assert!(BACKUP_TABLES_V13.contains(&"media_assets"));
+        assert!(!BACKUP_TABLES_V12.contains(&"media_assets"));
         let v3_payload = payload_with_schema(3, BACKUP_TABLES_V3);
         validate_platform_payload(&v3_payload).unwrap();
         // v4–v6 备份：20 表集合（含 workspace_recovery_claims；v5 仅 RLS 策略、v6 仅实例级临时运维表，均无新备份表）。
@@ -5639,8 +5971,11 @@ mod tests {
         let v11_payload = payload_with_schema(11, BACKUP_TABLES_V8);
         validate_platform_payload(&v11_payload).unwrap();
         // v12 备份：29 表集合（新增类型化内容 4 表）。
-        let v12_payload = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V12);
+        let v12_payload = payload_with_schema(12, BACKUP_TABLES_V12);
         validate_platform_payload(&v12_payload).unwrap();
+        // v13 备份：30 表集合（新增媒体资产表）。
+        let v13_payload = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V13);
+        validate_platform_payload(&v13_payload).unwrap();
         // 表集合与 schema 版本错配必须 corrupt，不得静默忽略新表/缺表。
         let v4_missing_claims = payload_with_schema(4, BACKUP_TABLES_V3);
         assert_eq!(
@@ -5685,7 +6020,7 @@ mod tests {
             "server-backup.corrupt"
         );
         // 更高 schema 备份：platform.schema-ahead 拒绝。
-        let future = payload_with_schema(PLATFORM_SCHEMA_VERSION + 1, BACKUP_TABLES_V12);
+        let future = payload_with_schema(PLATFORM_SCHEMA_VERSION + 1, BACKUP_TABLES_V13);
         assert_eq!(
             validate_platform_payload(&future).unwrap_err().code,
             "platform.schema-ahead"

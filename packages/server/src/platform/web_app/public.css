@@ -298,3 +298,26 @@ body.hp-public {
     border-radius: 14px;
   }
 }
+
+.hp-figure {
+  margin: 4px 0;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.hp-image {
+  display: block;
+  max-width: 100%;
+  height: auto;
+  border-radius: 12px;
+  border: 1px solid var(--hp-border);
+  background: var(--hp-bg);
+}
+
+.hp-caption {
+  color: var(--hp-muted);
+  font-size: 13px;
+  line-height: 1.5;
+  text-align: center;
+}

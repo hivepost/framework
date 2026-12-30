@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 12;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 13;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -962,6 +962,33 @@ CREATE INDEX content_entry_terms_term_idx
     ON hivepost_platform.content_entry_terms (term_id);
 "#;
 
+/// 迁移 13：媒体库与内容封面关联（内容寻址对象存放在 `data/media/objects/`，平台表只存元数据与变体索引）。
+/// MIME/尺寸/大小在写入时由服务端嗅探与校验；`variants` 记录尺寸变体的内容寻址摘要，不存路径/URL。
+const MIGRATION_0013_SQL: &str = r#"
+CREATE TABLE hivepost_platform.media_assets (
+    id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
+    sha256 TEXT NOT NULL UNIQUE CHECK (sha256 ~ '^[0-9a-f]{64}$'),
+    filename TEXT NOT NULL CHECK (length(btrim(filename)) BETWEEN 1 AND 120),
+    mime TEXT NOT NULL CHECK (mime IN ('image/png', 'image/jpeg', 'image/webp', 'image/gif', 'application/pdf', 'text/plain', 'text/markdown')),
+    size_bytes BIGINT NOT NULL CHECK (size_bytes > 0 AND size_bytes <= 8388608),
+    width INTEGER CHECK (width IS NULL OR width > 0),
+    height INTEGER CHECK (height IS NULL OR height > 0),
+    alt TEXT NOT NULL DEFAULT '' CHECK (length(alt) <= 300),
+    title TEXT NOT NULL DEFAULT '' CHECK (length(title) <= 120),
+    variants JSONB NOT NULL DEFAULT '[]'::jsonb CHECK (jsonb_typeof(variants) = 'array'),
+    created_by TEXT REFERENCES hivepost_platform.accounts(id) ON DELETE SET NULL,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    updated_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX media_assets_created_idx
+    ON hivepost_platform.media_assets (created_at DESC, id DESC);
+
+ALTER TABLE hivepost_platform.content_entries
+    ADD COLUMN featured_media_id TEXT REFERENCES hivepost_platform.media_assets(id) ON DELETE SET NULL;
+CREATE INDEX content_entries_featured_media_idx
+    ON hivepost_platform.content_entries (featured_media_id);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1022,6 +1049,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 12,
         name: "platform_content_model",
         sql: MIGRATION_0012_SQL,
+    },
+    Migration {
+        version: 13,
+        name: "platform_media_library",
+        sql: MIGRATION_0013_SQL,
     },
 ];
 

@@ -265,6 +265,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::workspace::routes())
         .merge(super::console::routes())
         .merge(super::content::console_routes())
+        .merge(super::media::console_routes())
         .merge(super::workspace_e2ee_http::routes())
         .merge(super::admin_plugins::routes())
         .merge(super::instance::routes())
@@ -301,7 +302,9 @@ pub fn router(state: PlatformWebState) -> Router {
         .route("/metrics", get(super::metrics::metrics_handler))
         .route("/mcp", post(super::capability_api::mcp_endpoint))
         .merge(super::agent_bridge::node_routes())
-        .merge(super::public_site::routes());
+        .merge(super::public_site::routes())
+        .merge(super::media::public_routes())
+        .merge(super::external_users::routes());
     public
         .merge(protected)
         .layer(axum::middleware::from_fn_with_state(
@@ -628,6 +631,20 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
     if *request.method() == Method::PUT
         && request.uri().path().starts_with("/api/workspaces/")
         && request.uri().path().contains("/objects/")
+        && content_type.is_some_and(|value| {
+            value
+                .split(';')
+                .next()
+                .unwrap_or("")
+                .trim()
+                .eq_ignore_ascii_case("application/octet-stream")
+        })
+    {
+        return true;
+    }
+    // 媒体上传路由接受原始 binary 字节（服务端按魔数嗅探 MIME；仍需会话 + 实例管理员 + CSRF）。
+    if *request.method() == Method::POST
+        && request.uri().path() == "/api/console/content/media/upload"
         && content_type.is_some_and(|value| {
             value
                 .split(';')
