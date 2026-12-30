@@ -108,6 +108,7 @@ pub fn console_routes() -> Router<PlatformWebState> {
     Router::new()
         .route("/api/console/updates", get(updates_get))
         .route("/api/console/updates/check", post(updates_check))
+        .route("/api/console/updates/settings", post(updates_settings_set))
         .route(
             "/api/console/updates/upgrade/prepare",
             post(upgrade_prepare),
@@ -125,11 +126,200 @@ pub fn console_routes() -> Router<PlatformWebState> {
         )
 }
 
-/// 控制台设置里的更新偏好（`console/settings.json` 的 `updates` 字段，当前仅通道）。
+const MINUTE_MS: u64 = 60_000;
+const DAY_MS: u64 = 86_400_000;
+const WEEK_MS: u64 = 7 * DAY_MS;
+const AUDIT_SETTINGS: &str = "system.update.settings";
+
+fn default_update_channel() -> String {
+    "stable".to_string()
+}
+
+fn default_window_weekdays() -> Vec<u8> {
+    vec![6, 7]
+}
+
+fn default_window_start_minute() -> u16 {
+    18 * 60
+}
+
+fn default_window_duration_minutes() -> u16 {
+    120
+}
+
+/// 维护窗口（UTC 周计划）：仅在窗口内允许自动安全更新执行；手动升级不受限制。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct MaintenanceWindow {
+    #[serde(default)]
+    pub enabled: bool,
+    /// ISO 星期：1 = 周一 … 7 = 周日（UTC）。
+    #[serde(default = "default_window_weekdays")]
+    pub weekdays: Vec<u8>,
+    /// 窗口开始时间（UTC 当日分钟数，0..=1439）。
+    #[serde(default = "default_window_start_minute")]
+    pub start_minute: u16,
+    /// 窗口持续分钟数（15..=720，可跨午夜/跨周）。
+    #[serde(default = "default_window_duration_minutes")]
+    pub duration_minutes: u16,
+}
+
+impl Default for MaintenanceWindow {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            weekdays: default_window_weekdays(),
+            start_minute: default_window_start_minute(),
+            duration_minutes: default_window_duration_minutes(),
+        }
+    }
+}
+
+impl MaintenanceWindow {
+    pub fn validate(&self) -> Result<(), String> {
+        if self.weekdays.is_empty() || self.weekdays.len() > 7 {
+            return Err("维护窗口需选择 1–7 个星期（1=周一…7=周日）".to_string());
+        }
+        let mut seen = [false; 8];
+        for day in &self.weekdays {
+            if !(1..=7).contains(day) {
+                return Err("维护窗口星期取值需在 1–7 之间（1=周一…7=周日）".to_string());
+            }
+            if seen[*day as usize] {
+                return Err("维护窗口星期不得重复".to_string());
+            }
+            seen[*day as usize] = true;
+        }
+        if self.start_minute >= 1440 {
+            return Err("维护窗口开始时间需在 UTC 00:00–23:59 之间".to_string());
+        }
+        if !(15..=720).contains(&self.duration_minutes) {
+            return Err("维护窗口持续时长为 15–720 分钟".to_string());
+        }
+        Ok(())
+    }
+
+    fn start_offset_ms(&self, weekday: u8) -> u64 {
+        u64::from(weekday - 1) * DAY_MS + u64::from(self.start_minute) * MINUTE_MS
+    }
+
+    fn duration_ms(&self) -> u64 {
+        u64::from(self.duration_minutes) * MINUTE_MS
+    }
+}
+
+/// 控制台设置里的更新偏好（`console/settings.json` 的 `updates` 字段）：
+/// 更新通道、自动安全更新显式开关（默认关闭）、维护窗口（默认未启用）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 pub struct UpdateSettings {
+    #[serde(default = "default_update_channel")]
     pub channel: String,
+    #[serde(default)]
+    pub auto_security_enabled: bool,
+    #[serde(default)]
+    pub maintenance_window: MaintenanceWindow,
+}
+
+impl Default for UpdateSettings {
+    fn default() -> Self {
+        Self {
+            channel: default_update_channel(),
+            auto_security_enabled: false,
+            maintenance_window: MaintenanceWindow::default(),
+        }
+    }
+}
+
+impl UpdateSettings {
+    /// 加载旧设置或损坏值时的安全归一化：非法通道回退 `stable`；非法窗口回退默认并关闭自动安全更新。
+    pub fn normalized(mut self) -> Self {
+        if !hivepost_host::update_manifest::UPDATE_CHANNELS.contains(&self.channel.as_str()) {
+            self.channel = default_update_channel();
+        }
+        if self.maintenance_window.validate().is_err() {
+            self.maintenance_window = MaintenanceWindow::default();
+            self.auto_security_enabled = false;
+        }
+        self
+    }
+}
+
+/// 当前时间（周一 00:00 UTC 起算的毫秒偏移）。
+fn monday_offset_ms(now_ms: u64) -> u64 {
+    (now_ms + 3 * DAY_MS) % WEEK_MS
+}
+
+/// 当前是否落在维护窗口内（`window.enabled = false` 时不受限，返回 `true`）。
+pub(crate) fn maintenance_window_allows(window: &MaintenanceWindow, now_ms: u64) -> bool {
+    if !window.enabled {
+        return true;
+    }
+    if window.validate().is_err() {
+        return false;
+    }
+    let offset = monday_offset_ms(now_ms);
+    let duration = window.duration_ms();
+    window.weekdays.iter().any(|weekday| {
+        let start = window.start_offset_ms(*weekday);
+        let delta = (offset + WEEK_MS - start) % WEEK_MS;
+        delta < duration
+    })
+}
+
+/// 维护窗口运行态视图（UTC）：是否开放、当前窗口结束时间、下一次窗口开始时间。
+pub(crate) fn maintenance_window_state(window: &MaintenanceWindow, now_ms: u64) -> Value {
+    if !window.enabled {
+        return json!({
+            "enabled": false,
+            "allowedNow": true,
+            "inWindow": false,
+            "timezone": "UTC",
+            "nextStartAtMs": Value::Null,
+            "windowEndsAtMs": Value::Null,
+        });
+    }
+    if window.validate().is_err() {
+        return json!({
+            "enabled": true,
+            "allowedNow": false,
+            "inWindow": false,
+            "timezone": "UTC",
+            "nextStartAtMs": Value::Null,
+            "windowEndsAtMs": Value::Null,
+        });
+    }
+    let offset = monday_offset_ms(now_ms);
+    let duration = window.duration_ms();
+    let mut in_window = false;
+    let mut ends_at: Option<u64> = None;
+    let mut next_start_diff = u64::MAX;
+    for weekday in &window.weekdays {
+        let start = window.start_offset_ms(*weekday);
+        let delta = (offset + WEEK_MS - start) % WEEK_MS;
+        if delta < duration {
+            in_window = true;
+            ends_at = Some(now_ms + (duration - delta));
+        }
+        let diff = (start + WEEK_MS - offset) % WEEK_MS;
+        let candidate = if diff == 0 { WEEK_MS } else { diff };
+        if candidate < next_start_diff {
+            next_start_diff = candidate;
+        }
+    }
+    let next_start_at_ms = if next_start_diff == u64::MAX {
+        Value::Null
+    } else {
+        json!(now_ms.saturating_add(next_start_diff))
+    };
+    json!({
+        "enabled": true,
+        "allowedNow": maintenance_window_allows(window, now_ms),
+        "inWindow": in_window,
+        "timezone": "UTC",
+        "nextStartAtMs": next_start_at_ms,
+        "windowEndsAtMs": ends_at.map(|value| json!(value)).unwrap_or(Value::Null),
+    })
 }
 
 /* -------------------- 配置来源（环境变量） -------------------- */
@@ -305,6 +495,9 @@ fn build_view(
 ) -> Value {
     let facts = site_facts(data_dir);
     let fingerprints = key_fingerprints(keys);
+    let settings = super::console::saved_update_settings(data_dir);
+    let now_ms = site_backup::now_unix_ms();
+    let window_state = maintenance_window_state(&settings.maintenance_window, now_ms);
     let notifications: Vec<Value> = super::notify::recent_notifications(data_dir, 50)
         .into_iter()
         .filter(|record| {
@@ -324,6 +517,12 @@ fn build_view(
         "platform": current_platform(),
         "channel": channel,
         "channels": hivepost_host::update_manifest::UPDATE_CHANNELS,
+        "settings": {
+            "channel": settings.channel,
+            "autoSecurityEnabled": settings.auto_security_enabled,
+            "maintenanceWindow": settings.maintenance_window,
+        },
+        "window": window_state,
         "trustRoot": {
             "configured": !keys.is_empty(),
             "keyCount": keys.len(),
@@ -335,7 +534,14 @@ fn build_view(
             "env": UPDATE_FEED_URL_ENV,
         },
         "installSupported": false,
-        "autoUpdate": { "supported": false, "enabled": false },
+        "autoUpdate": {
+            "supported": true,
+            "enabled": settings.auto_security_enabled,
+            "channel": "security",
+            "onlySecurity": true,
+            "windowEnabled": settings.maintenance_window.enabled,
+            "windowAllowsNow": window_state["allowedNow"].clone(),
+        },
         "rollback": super::rollback_points::summary(data_dir),
         "deployment": deployment::deployment_view(data_dir),
         "upgrade": upgrade_view(data_dir),
@@ -360,6 +566,66 @@ fn full_view(
         update_feed_url().is_some(),
         stored,
     )
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UpdateSettingsRequest {
+    channel: String,
+    auto_security_enabled: bool,
+    maintenance_window: MaintenanceWindow,
+}
+
+async fn updates_settings_set(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<UpdateSettingsRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if !hivepost_host::update_manifest::UPDATE_CHANNELS.contains(&request.channel.as_str()) {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update.channel",
+            "更新通道只支持 stable / security",
+        );
+    }
+    if let Err(message) = request.maintenance_window.validate() {
+        return json_error(StatusCode::BAD_REQUEST, "update.window", message);
+    }
+    let next = UpdateSettings {
+        channel: request.channel,
+        auto_security_enabled: request.auto_security_enabled,
+        maintenance_window: request.maintenance_window,
+    };
+    if let Err(message) = super::console::save_update_settings(&state.data_dir, &next) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", message);
+    }
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            AUDIT_SETTINGS,
+            "success",
+            Some(request_ctx.request_id.as_str()),
+            Some("site"),
+            Some("update"),
+            json!({
+                "channel": next.channel,
+                "autoSecurityEnabled": next.auto_security_enabled,
+                "windowEnabled": next.maintenance_window.enabled,
+                "windowWeekdays": next.maintenance_window.weekdays,
+                "windowStartMinute": next.maintenance_window.start_minute,
+                "windowDurationMinutes": next.maintenance_window.duration_minutes,
+            }),
+        )
+        .await;
+    let keys = update_trust_keys();
+    let stored = load_state(&state.data_dir);
+    Json(full_view(&state, &next.channel, &keys, &stored)).into_response()
 }
 
 async fn updates_get(
@@ -3749,6 +4015,123 @@ mod tests {
         ] {
             assert!(parse_http_url(bad).is_none(), "应拒绝非法更新源地址：{bad}");
         }
+    }
+
+    #[test]
+    fn maintenance_window_covers_weekdays_overnight_and_next_bounds() {
+        // 1970-01-01 00:00 UTC 是星期四（ISO 4）。
+        let thursday_midnight = 0u64;
+        let disabled = MaintenanceWindow::default();
+        assert!(maintenance_window_allows(&disabled, thursday_midnight));
+        let disabled_state = maintenance_window_state(&disabled, thursday_midnight);
+        assert_eq!(disabled_state["enabled"], false);
+        assert_eq!(disabled_state["allowedNow"], true);
+        assert!(disabled_state["nextStartAtMs"].is_null());
+
+        let window = MaintenanceWindow {
+            enabled: true,
+            weekdays: vec![4],
+            start_minute: 0,
+            duration_minutes: 60,
+        };
+        window.validate().unwrap();
+        assert!(maintenance_window_allows(&window, thursday_midnight));
+        let inside = maintenance_window_state(&window, thursday_midnight + 10 * MINUTE_MS);
+        assert_eq!(inside["inWindow"], true);
+        assert_eq!(inside["windowEndsAtMs"], 60 * MINUTE_MS);
+        assert_eq!(inside["nextStartAtMs"], WEEK_MS);
+        let after = thursday_midnight + 90 * MINUTE_MS;
+        assert!(!maintenance_window_allows(&window, after));
+        let outside = maintenance_window_state(&window, after);
+        assert_eq!(outside["inWindow"], false);
+        assert_eq!(outside["allowedNow"], false);
+        assert_eq!(outside["nextStartAtMs"], WEEK_MS);
+        assert!(outside["windowEndsAtMs"].is_null());
+
+        // 跨午夜：周四 23:00 起 120 分钟，周五 00:30 仍开放、02:30 关闭。
+        let overnight = MaintenanceWindow {
+            enabled: true,
+            weekdays: vec![4],
+            start_minute: 23 * 60,
+            duration_minutes: 120,
+        };
+        assert!(!maintenance_window_allows(&overnight, 22 * 60 * MINUTE_MS));
+        assert!(maintenance_window_allows(
+            &overnight,
+            23 * 60 * MINUTE_MS + 30 * MINUTE_MS
+        ));
+        assert!(maintenance_window_allows(
+            &overnight,
+            DAY_MS + 30 * MINUTE_MS
+        ));
+        assert!(!maintenance_window_allows(
+            &overnight,
+            DAY_MS + 2 * 60 * MINUTE_MS + 30 * MINUTE_MS
+        ));
+        let overnight_state = maintenance_window_state(&overnight, DAY_MS + 30 * MINUTE_MS);
+        assert_eq!(overnight_state["windowEndsAtMs"], DAY_MS + 60 * MINUTE_MS);
+
+        for bad in [
+            MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![],
+                start_minute: 0,
+                duration_minutes: 60,
+            },
+            MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![0],
+                start_minute: 0,
+                duration_minutes: 60,
+            },
+            MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![1, 1],
+                start_minute: 0,
+                duration_minutes: 60,
+            },
+            MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![1],
+                start_minute: 1440,
+                duration_minutes: 60,
+            },
+            MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![1],
+                start_minute: 0,
+                duration_minutes: 10,
+            },
+            MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![1],
+                start_minute: 0,
+                duration_minutes: 721,
+            },
+        ] {
+            assert!(bad.validate().is_err(), "应拒绝非法维护窗口：{bad:?}");
+            assert!(!maintenance_window_allows(&bad, 0));
+        }
+
+        // 归一化：旧设置缺字段保持默认关闭；非法窗口回退默认并关闭自动安全更新。
+        let legacy: UpdateSettings = serde_json::from_str(r#"{"channel":"security"}"#).unwrap();
+        assert_eq!(legacy.channel, "security");
+        assert!(!legacy.auto_security_enabled);
+        assert!(!legacy.maintenance_window.enabled);
+        let bad_settings = UpdateSettings {
+            channel: "nightly".to_string(),
+            auto_security_enabled: true,
+            maintenance_window: MaintenanceWindow {
+                enabled: true,
+                weekdays: vec![],
+                start_minute: 0,
+                duration_minutes: 60,
+            },
+        }
+        .normalized();
+        assert_eq!(bad_settings.channel, "stable");
+        assert!(!bad_settings.auto_security_enabled);
+        assert!(!bad_settings.maintenance_window.enabled);
     }
 
     #[test]

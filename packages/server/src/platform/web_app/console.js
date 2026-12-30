@@ -2163,6 +2163,168 @@
     return card;
   }
 
+  var UPDATE_WEEKDAY_LABELS = ['周一', '周二', '周三', '周四', '周五', '周六', '周日'];
+
+  function updateStartTimeText(minute) {
+    var total = typeof minute === 'number' && minute >= 0 ? minute : 0;
+    var hh = Math.floor(total / 60) % 24;
+    var mm = total % 60;
+    return (hh < 10 ? '0' : '') + hh + ':' + (mm < 10 ? '0' : '') + mm;
+  }
+
+  function parseUpdateStartTime(text) {
+    var m = /^(\d{1,2}):(\d{2})$/.exec(String(text || '').trim());
+    if (!m) return NaN;
+    var hh = parseInt(m[1], 10);
+    var mm = parseInt(m[2], 10);
+    if (hh < 0 || hh > 23 || mm < 0 || mm > 59) return NaN;
+    return hh * 60 + mm;
+  }
+
+  function updateWindowSummary(data) {
+    var w = (data && data.window) || {};
+    if (!w.enabled) return { text: '未启用（不限时间）', cls: 'muted' };
+    if (w.inWindow) return { text: '窗口开放中' + (w.windowEndsAtMs ? ' · 至 ' + formatTimestamp(w.windowEndsAtMs) : ''), cls: 'ok' };
+    return { text: '未在窗口内' + (w.nextStartAtMs ? ' · 下次 ' + formatTimestamp(w.nextStartAtMs) : ''), cls: 'muted' };
+  }
+
+  async function saveUpdateSettings(form) {
+    if (state.updatesBusy) return;
+    var data = state.updates || {};
+    var settings = data.settings || {};
+    var wasAuto = settings.autoSecurityEnabled === true;
+    var autoEnabled = !!form.autoInput.checked;
+    var weekdays = [];
+    form.weekdayInputs.forEach(function (input) {
+      if (input.checked) weekdays.push(parseInt(input.value, 10));
+    });
+    var startMinute = parseUpdateStartTime(form.startInput.value);
+    var duration = parseInt(form.durationInput.value, 10);
+    if (!weekdays.length) {
+      toast('请至少选择一天作为维护窗口', 'error');
+      return;
+    }
+    if (!(startMinute >= 0 && startMinute < 1440)) {
+      toast('维护窗口开始时间格式应为 HH:MM（UTC）', 'error');
+      return;
+    }
+    if (!(duration >= 15 && duration <= 720)) {
+      toast('维护窗口持续时长需为 15–720 分钟', 'error');
+      return;
+    }
+    if (autoEnabled && !wasAuto) {
+      var ok = window.confirm('开启后仅在维护窗口内自动安装 security 通道的安全更新：仍强制验签、平台/版本/schema/扩展兼容门控，并在应用前自动创建升级回滚点；失败会自动回滚。确定显式开启自动安全更新？');
+      if (!ok) return;
+    }
+    state.updatesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      state.updates = await api('POST', '/api/console/updates/settings', {
+        channel: settings.channel || data.channel || 'stable',
+        autoSecurityEnabled: autoEnabled,
+        maintenanceWindow: {
+          enabled: !!form.windowInput.checked,
+          weekdays: weekdays,
+          startMinute: startMinute,
+          durationMinutes: duration
+        }
+      });
+      toast('更新设置已保存', 'success');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+    }
+    state.updatesBusy = false;
+    render();
+  }
+
+  function updateSettingsCard(data) {
+    var settings = data.settings || {};
+    var win = settings.maintenanceWindow || { enabled: false, weekdays: [6, 7], startMinute: 1080, durationMinutes: 120 };
+    var summary = updateWindowSummary(data);
+    var autoInput = h('input', { type: 'checkbox', id: 'updates-auto-security' });
+    autoInput.checked = settings.autoSecurityEnabled === true;
+    autoInput.disabled = !!state.updatesBusy;
+    var windowInput = h('input', { type: 'checkbox', id: 'updates-window-enabled' });
+    windowInput.checked = win.enabled === true;
+    windowInput.disabled = !!state.updatesBusy;
+    var selectedDays = {};
+    (win.weekdays || []).forEach(function (day) { selectedDays[day] = true; });
+    var weekdayInputs = UPDATE_WEEKDAY_LABELS.map(function (label, index) {
+      var box = h('input', { type: 'checkbox', id: 'updates-weekday-' + (index + 1), value: String(index + 1), 'aria-label': label });
+      box.checked = !!selectedDays[index + 1];
+      box.disabled = !!state.updatesBusy;
+      return box;
+    });
+    var startInput = h('input', { class: 'input', id: 'updates-window-start', type: 'time', step: '60' });
+    startInput.value = updateStartTimeText(win.startMinute);
+    startInput.disabled = !!state.updatesBusy;
+    var durationInput = h('input', { class: 'input', id: 'updates-window-duration', type: 'number', min: '15', max: '720', step: '5' });
+    durationInput.value = String(win.durationMinutes || 120);
+    durationInput.disabled = !!state.updatesBusy;
+    var saveBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: state.updatesBusy ? '正在保存…' : '保存更新设置',
+      onclick: function () {
+        saveUpdateSettings({
+          autoInput: autoInput,
+          windowInput: windowInput,
+          weekdayInputs: weekdayInputs,
+          startInput: startInput,
+          durationInput: durationInput
+        });
+      }
+    });
+    saveBtn.disabled = !!state.updatesBusy;
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '自动安全更新与维护窗口' }),
+        h('span', { class: 'badge ' + (settings.autoSecurityEnabled ? 'warn' : 'muted'), text: settings.autoSecurityEnabled ? '自动安全更新已开启' : '默认关闭' }),
+        h('span', { class: 'badge ' + summary.cls, text: summary.text })
+      ),
+      h('p', { class: 'card-desc', text: '自动安全更新默认关闭，只有实例管理员可以显式开启；开启后永远只自动安装 security 通道的安全更新，且仍执行完整前置门控（验签/平台/降级/最低来源版本/schema/扩展兼容）、升级锁、维护模式与升级前自动回滚点；功能与 stable 更新永远手动确认。' }),
+      h('dl', { class: 'rows' },
+        kvRow('自动安全更新', settings.autoSecurityEnabled ? '已开启（仅 security 通道）' : '已关闭（默认）', '需前端手动确认 stable 更新'),
+        kvRow('维护窗口（UTC）', win.enabled ? (summary.text) : '未启用', win.enabled ? '周一~周日 ' + UPDATE_WEEKDAY_LABELS.join('/') + ' · 开始 ' + updateStartTimeText(win.startMinute) + ' · 持续 ' + (win.durationMinutes || 120) + ' 分钟' : '未启用时自动安全更新不受时间窗口限制')
+      ),
+      h('div', { class: 'field' },
+        h('label', { class: 'check', for: 'updates-auto-security' }, autoInput,
+          h('span', { text: '显式开启「安全更新自动安装」（仅 security 通道）' })),
+        h('span', { class: 'help', text: '关闭时不会自动下载或安装任何更新；外部定时器运行 hivepost-server-ops task-run 时才会执行自动安全更新任务。' })
+      ),
+      h('div', { class: 'field' },
+        h('label', { class: 'check', for: 'updates-window-enabled' }, windowInput,
+          h('span', { text: '仅在维护窗口内允许自动安全更新' })),
+        h('span', { class: 'help', text: '维护窗口按 UTC 周计划计算（可跨午夜），只约束自动安全更新；手动升级与本地操作仍可随时执行。' })
+      ),
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { text: '星期（UTC）' }),
+          h('div', { class: 'agent-tool-calls' }, UPDATE_WEEKDAY_LABELS.map(function (label, index) {
+            return h('label', { class: 'check', for: 'updates-weekday-' + (index + 1) },
+              weekdayInputs[index],
+              h('span', { text: label }));
+          }))
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'updates-window-start', text: '开始时间（UTC）' }),
+          startInput,
+          h('span', { class: 'help', text: '例如 18:00 UTC 表示当天 18:00 开始。' })
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'updates-window-duration', text: '持续时长（分钟）' }),
+          durationInput,
+          h('span', { class: 'help', text: '15–720 分钟；可跨午夜。' })
+        )
+      ),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '保存会写入 system.update.settings 审计；关闭开关或窗口立即生效' }),
+        h('span', { class: 'spacer' }),
+        saveBtn
+      )
+    );
+    return card;
+  }
+
   function viewUpdates() {
     var wrap = h('div', null, pageHead('系统', '更新', '检查可用更新、校验更新清单签名与兼容性，准备回滚点、暂存解包、应用并切换发布；容器与 systemd 部署只提示重新部署，不原地改文件。'));
     if (state.updatesError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesError }));
@@ -2186,13 +2348,16 @@
     });
     checkBtn.disabled = !!state.updatesBusy;
 
+    var updateSettings = data.settings || {};
+    var windowInfo = updateWindowSummary(data);
     var dl = h('dl', { class: 'rows' },
       kvRow('当前版本', 'v' + (data.currentVersion || '—'), data.platform || ''),
       kvRow('站点数据 schema', 'v' + (data.siteSchema || '—'), '程序支持 v' + (data.supportedSiteSchema || '—')),
       kvRow('更新通道', data.channel || 'stable', data.channel === 'security' ? '安全更新' : '稳定版'),
       kvRow('更新签名信任根', trust.configured ? '已配置（' + (trust.keyCount || 0) + ' 把公钥）' : '未配置', trust.env || ''),
       kvRow('官方更新源', feed.configured ? '已配置' : '未配置', feed.configured ? '' : '可导入离线清单'),
-      kvRow('自动更新', '默认关闭', '本版本未开放自动安装')
+      kvRow('自动更新', updateSettings.autoSecurityEnabled ? '安全更新自动安装已开启' : '默认关闭', '仅 security 通道 · 全量门控 · 升级前回滚点'),
+      kvRow('维护窗口', windowInfo.text, (updateSettings.maintenanceWindow && updateSettings.maintenanceWindow.timezone) || 'UTC 周计划')
     );
     if ((trust.fingerprints || []).length) {
       dl.appendChild(h('div', { class: 'row' },
@@ -2214,6 +2379,7 @@
       )
     ));
 
+    wrap.appendChild(updateSettingsCard(data));
     wrap.appendChild(deploymentCard(data));
     var upgradeSection = upgradeCard(data);
     if (upgradeSection) wrap.appendChild(upgradeSection);

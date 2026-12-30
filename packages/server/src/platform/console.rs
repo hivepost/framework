@@ -114,25 +114,35 @@ pub(crate) fn saved_backup_schedule(data_dir: &Path) -> BackupScheduleConfig {
     load_settings(data_dir).backup_schedule.unwrap_or_default()
 }
 
-/// 读取已保存的更新通道（缺省或非法时回退 `stable`）。
-pub(crate) fn saved_update_channel(data_dir: &Path) -> String {
+/// 读取已保存的更新设置（缺省/非法值安全归一化：通道回退 stable，自动安全更新默认关闭，维护窗口默认未启用）。
+pub(crate) fn saved_update_settings(data_dir: &Path) -> super::updates::UpdateSettings {
     load_settings(data_dir)
         .updates
-        .map(|value| value.channel)
-        .filter(|channel| {
-            hivepost_host::update_manifest::UPDATE_CHANNELS.contains(&channel.as_str())
-        })
-        .unwrap_or_else(|| "stable".to_string())
+        .map(super::updates::UpdateSettings::normalized)
+        .unwrap_or_default()
 }
 
-/// 保存更新通道（保留其它设置项；Unix 0600）。
-pub(crate) fn save_update_channel(data_dir: &Path, channel: &str) -> Result<(), String> {
+/// 读取已保存的更新通道（缺省或非法时回退 `stable`）。
+pub(crate) fn saved_update_channel(data_dir: &Path) -> String {
+    saved_update_settings(data_dir).channel
+}
+
+/// 保存完整更新设置（调用方负责字段校验；保留其它设置项；Unix 0600）。
+pub(crate) fn save_update_settings(
+    data_dir: &Path,
+    settings: &super::updates::UpdateSettings,
+) -> Result<(), String> {
     let mut next = load_settings(data_dir);
     next.schema = CONSOLE_SETTINGS_SCHEMA;
-    next.updates = Some(super::updates::UpdateSettings {
-        channel: channel.to_string(),
-    });
+    next.updates = Some(settings.clone());
     save_settings(data_dir, &next)
+}
+
+/// 只保存更新通道（保留自动安全更新开关与维护窗口设置；Unix 0600）。
+pub(crate) fn save_update_channel(data_dir: &Path, channel: &str) -> Result<(), String> {
+    let mut settings = saved_update_settings(data_dir);
+    settings.channel = channel.to_string();
+    save_update_settings(data_dir, &settings)
 }
 
 fn validate_site_name(raw: &str) -> Result<Option<String>, String> {

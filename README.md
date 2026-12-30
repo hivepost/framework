@@ -335,6 +335,28 @@ non-instance-admins.
   notifications" card (notices with mark-read actions plus recent email
   deliveries), and the Agent page adds a "System notices" card.
 
+- Maintenance window and automatic security update switch (upgrade system
+  stage 4F-2): `updates` in `console/settings.json` is extended to
+  `{ channel, autoSecurityEnabled, maintenanceWindow }`. Automatic security
+  updates are off by default and can only be explicitly enabled by an instance
+  admin through the new protected route `POST /api/console/updates/settings`
+  (instance admins + CSRF). `maintenanceWindow` is a weekly UTC schedule
+  (`enabled`, `weekdays` 1=Mon…7=Sun, `startMinute` 0–1439, `durationMinutes`
+  15–720, may cross midnight) and is disabled by default (when disabled,
+  automatic security updates are not time-restricted; when enabled they only
+  run inside the window). Invalid channels return `400 update.channel` and
+  invalid windows return `400 update.window`; saving persists to
+  `console/settings.json` (0600) and audits `system.update.settings`. Channel
+  switches keep the automatic switch and window settings; legacy or corrupt
+  values normalize safely to stable/off/default. `GET /api/console/updates` now
+  exposes `settings` and `window: { enabled, allowedNow, inWindow, timezone:
+  "UTC", nextStartAtMs, windowEndsAtMs }`, and `autoUpdate` becomes `{
+  supported: true, enabled, channel: "security", onlySecurity: true,
+  windowEnabled, windowAllowsNow }`. Console → System → Updates adds an
+  "Automatic security updates & maintenance window" card (explicit-enable
+  confirmation dialog, switch, UTC weekday/start/duration form, live window
+  state and next window). The execution task arrives in stage 4F-3.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -572,6 +594,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **扩展更新管道（升级系统 4E）**：`packages/host/src/extension_update_manifest.rs` 定义签名 `extension-update-manifest` v1（通道 `stable`/`security`、`publishedAt`、`extensions[]`：`kind`（plugin/theme/app）、`id`、`version`、可选 `minFromVersion`/`requiresHost`、`package { sha256, sizeBytes, url? }`、`releaseNotes`；Ed25519 签名复用官方更新公钥 `HIVEPOST_UPDATE_PUBLIC_KEY` 验签、fail-closed）。`packages/server/src/platform/extension_updates.rs` 提供控制台接口（仅实例管理员 + CSRF）：`GET /api/console/updates/extensions`、`POST .../check`、`.../stage`、`.../upload?kind=&id=&version=`（`application/zip` 上传例外）、`.../apply`。检查支持离线清单或 `HIVEPOST_EXTENSION_FEED_URL`，对比已安装插件（内核状态）/主题（主题视图）/应用（`server_apps`）版本，执行 `requiresHost`、`minFromVersion` 与降级门控，状态写 `data/ops/extension-update-state.json`（0600、原子写）并审计 `extension.update.check`；`GET /api/console/updates` 内嵌 `extensionUpdates` 摘要。暂存按 `package.url` 下载或上传离线 zip，校验大小与 SHA-256，严格解包（仅 stored/deflate、CRC-32、路径/大小/条目上限、禁止保留目录与重复条目）并按类型校验（插件清单与发布者验签、主题 `theme.json`、签名应用包），原子写入 `updates/extensions/<kind>/<id>/<version>/`，审计 `extension.update.start`/失败 `extension.update.fail`。应用支持单项或最多 16 项批量（批量逐项执行、失败不中断并返回逐项结果）：插件走内核 `stage_update_from_path` + `confirm_update`（新增权限或信任重置需 `confirmPermissions: true`，否则返回 `409 extension.permissions-unconfirmed` 并附 `permissionsAdded`/`trustReset`；插件 `keeps` 数据保留，更新后插件停用需显式重新启用）；主题先备份再原子替换并做装配校验（失败回退），保留 `data/themes/state.json`；应用复用签名应用包升级通道 `apply_package_from_dir`（破坏性迁移返回 `extension.destructive-confirm`，仍走需升级前备份的运维 CLI）；成功后清理暂存并审计 `extension.update.success`。控制台「系统 → 更新」新增「扩展更新」卡：扩展更新源状态、离线清单检查、逐项下载暂存/离线上传/应用、新增权限确认弹窗与已暂存批量应用。
 
 **更新通知与站内提醒（升级系统 4F-1）**：升级与扩展更新生命周期统一经宿主事件总线通知：应用更新成功发布 `system.upgrade.succeeded`，应用失败发布 `system.upgrade.failed`，自动回滚成功再发布 `system.upgrade.rollback`；扩展更新逐项发布 `extension.update.succeeded` / `extension.update.failed`（已加入 `HOST_EVENT_KINDS` 白名单，插件可只读订阅）。既有订阅者按事件发送 SMTP 通知（未配置 SMTP/通知邮箱时记为 `skipped`）。新增 `packages/server/src/platform/notices.rs`：站内系统提醒落盘 `data/ops/system-notices.json`（schema 1、0600、原子写、最多 50 条），事件总线为上述更新事件自动追加脱敏提醒（版本号、阶段、扩展 id、错误码，不含令牌/正文）；`GET /api/console/updates` 新增 `notifications`（最近更新发信记录）与 `notices`（未读数 + 最近提醒），`GET /api/console/agent` 新增 `notices`。新增保护接口 `POST /api/console/notices/{notice_id}/read` 与 `POST /api/console/notices/read-all`（仅实例管理员 + CSRF，不存在的提醒返回 404 `notice.not-found`，审计 `system.notice.read`）。控制台更新页新增「更新通知」卡（站内提醒、全部/单条标记已读、最近发信记录），Agent 页新增「系统提醒」卡；中英词条同步。
+
+**维护窗口与自动安全更新开关（升级系统 4F-2）**：`console/settings.json` 的 `updates` 扩展为 `{ channel, autoSecurityEnabled, maintenanceWindow }`：自动安全更新默认关闭，只有实例管理员可通过新增保护接口 `POST /api/console/updates/settings`（仅实例管理员 + CSRF）显式开启；`maintenanceWindow` 为 UTC 周计划（`enabled`、`weekdays` 1=周一…7=周日、`startMinute` 0–1439、`durationMinutes` 15–720，可跨午夜），默认未启用（未启用时不限制时间，启用后自动安全更新只在窗口内运行）。非法通道返回 `400 update.channel`、非法窗口返回 `400 update.window`；保存写入 `console/settings.json`（0600）并审计 `system.update.settings`（不记敏感值）；更新通道切换保留自动安全更新开关与维护窗口设置；旧设置或损坏值安全归一化为稳定版/关闭/默认窗口。`GET /api/console/updates` 新增 `settings`、`window: { enabled, allowedNow, inWindow, timezone: "UTC", nextStartAtMs, windowEndsAtMs }`，`autoUpdate` 变为 `{ supported: true, enabled, channel: "security", onlySecurity: true, windowEnabled, windowAllowsNow }`；控制台「系统 → 更新」新增「自动安全更新与维护窗口」卡（显式开启确认对话框、开关、UTC 星期/开始时间/持续时长表单、窗口运行态与下次窗口展示）并同步中英词条；自动安装执行任务留待 4F-3。
 
 ### CI 与发布
 

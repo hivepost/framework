@@ -377,9 +377,115 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     );
     assert_eq!(view["feed"]["configured"], true);
     assert_eq!(view["installSupported"], false);
+    assert_eq!(view["autoUpdate"]["supported"], true);
     assert_eq!(view["autoUpdate"]["enabled"], false);
+    assert_eq!(view["settings"]["autoSecurityEnabled"], false);
+    assert_eq!(view["settings"]["maintenanceWindow"]["enabled"], false);
+    assert_eq!(view["window"]["enabled"], false);
+    assert_eq!(view["window"]["allowedNow"], true);
     assert!(view["lastCheck"].is_null());
     assert!(view["lastError"].is_null());
+
+    // 1b) 更新设置：默认关闭自动安全更新；非法通道/窗口拒绝；实例管理员显式保存并审计。
+    let bad_channel = json!({
+        "channel": "nightly",
+        "autoSecurityEnabled": true,
+        "maintenanceWindow": { "enabled": false, "weekdays": [1], "startMinute": 0, "durationMinutes": 60 },
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/updates/settings",
+        Some(&bad_channel),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "update.channel");
+    let bad_window = json!({
+        "channel": "stable",
+        "autoSecurityEnabled": true,
+        "maintenanceWindow": { "enabled": true, "weekdays": [0], "startMinute": 0, "durationMinutes": 60 },
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/updates/settings",
+        Some(&bad_window),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "update.window");
+    let auto_settings = json!({
+        "channel": "stable",
+        "autoSecurityEnabled": true,
+        "maintenanceWindow": { "enabled": true, "weekdays": [1, 3, 5], "startMinute": 1080, "durationMinutes": 120 },
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/updates/settings",
+        Some(&auto_settings),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "保存更新设置必须携带 CSRF：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/updates/settings",
+        Some(&auto_settings),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let saved = json_body(&body);
+    assert_eq!(saved["settings"]["autoSecurityEnabled"], true, "{body}");
+    assert_eq!(saved["autoUpdate"]["enabled"], true, "{body}");
+    assert_eq!(saved["window"]["enabled"], true, "{body}");
+    assert_eq!(saved["window"]["timezone"], "UTC", "{body}");
+    assert_eq!(saved["window"]["inWindow"], saved["window"]["allowedNow"]);
+    assert_eq!(
+        saved["settings"]["maintenanceWindow"]["weekdays"],
+        json!([1, 3, 5])
+    );
+    assert_eq!(saved["settings"]["maintenanceWindow"]["startMinute"], 1080);
+    assert_eq!(
+        saved["settings"]["maintenanceWindow"]["durationMinutes"],
+        120
+    );
+    let settings_file = fs::read_to_string(site.join("data/console/settings.json")).unwrap();
+    assert!(
+        settings_file.contains("\"autoSecurityEnabled\": true"),
+        "{settings_file}"
+    );
+    assert!(
+        settings_file.contains("\"durationMinutes\": 120"),
+        "{settings_file}"
+    );
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=system.update.settings",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let settings_audit = json_body(&body);
+    let settings_events = settings_audit["events"].as_array().unwrap();
+    assert_eq!(settings_events.len(), 1, "{body}");
+    assert_eq!(settings_events[0]["outcome"], "success");
+    assert_eq!(settings_events[0]["detail"]["autoSecurityEnabled"], true);
+    assert_eq!(settings_events[0]["detail"]["windowEnabled"], true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let file = site.join("data/console/settings.json");
+        assert_eq!(
+            fs::metadata(&file).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+    }
 
     // 2) 非信任密钥签名 → 400 update.signature；篡改已签名字段同样拒绝。
     let forged = signed_manifest(
@@ -652,6 +758,15 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     let settings_raw = fs::read_to_string(site.join("data/console/settings.json")).unwrap();
     assert!(settings_raw.contains("\"channel\""), "{settings_raw}");
     assert!(settings_raw.contains("security"), "{settings_raw}");
+    // 通道切换保留自动安全更新开关与维护窗口设置。
+    assert!(
+        settings_raw.contains("\"autoSecurityEnabled\": true"),
+        "{settings_raw}"
+    );
+    assert!(
+        settings_raw.contains("\"durationMinutes\": 120"),
+        "{settings_raw}"
+    );
 
     // 8) 站点数据 schema 超前：写入 schema 2 的站点状态后拒绝（fail-closed），恢复后可用。
     let state_path = site.join("data/site-state.json");
@@ -782,6 +897,15 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         "POST",
         "/api/console/notices/read-all",
         Some("{}"),
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/updates/settings",
+        Some(&auto_settings),
         &member_headers,
     );
     assert_eq!(status, 403, "{body}");
