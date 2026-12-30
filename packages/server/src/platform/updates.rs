@@ -15,7 +15,7 @@
 //! - 本切片只做发现与校验：下载/暂存/应用/回滚/重启与自动安装留在后续切片。
 
 use super::apps::manifest::platform_version_allows;
-use super::auth::PlatformSession;
+use super::auth::{PlatformAuth, PlatformSession};
 use super::deployment::{self, DeploymentForm};
 use super::events;
 use super::logging::RequestContext;
@@ -861,6 +861,8 @@ struct UpgradeTransaction {
     release: Option<ReleaseInfo>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     switched_at_ms: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    restart: Option<RestartInfo>,
     maintenance_prev_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintenance_prev_message: Option<String>,
@@ -896,6 +898,19 @@ struct ReleaseInfo {
     files: u64,
     bytes: u64,
     installed_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct RestartInfo {
+    mode: String,
+    scheduled_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    launched_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    helper_pid: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    plan_file: Option<String>,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -1000,8 +1015,13 @@ fn remove_upgrade_tx(data_dir: &Path) {
 }
 
 fn upgrade_view(data_dir: &Path) -> Value {
+    let last_restart = deployment::read_restart_result(data_dir);
     match read_upgrade_tx(data_dir) {
-        Ok(None) => json!({ "inProgress": false, "transaction": null }),
+        Ok(None) => json!({
+            "inProgress": false,
+            "transaction": null,
+            "lastRestart": last_restart,
+        }),
         Ok(Some(tx)) => json!({
             "inProgress": true,
             "transaction": {
@@ -1018,14 +1038,17 @@ fn upgrade_view(data_dir: &Path) -> Value {
                 "appliedAtMs": tx.applied_at_ms,
                 "release": tx.release,
                 "switchedAtMs": tx.switched_at_ms,
+                "restart": tx.restart,
                 "startedAtMs": tx.started_at_ms,
                 "updatedAtMs": tx.updated_at_ms,
             },
+            "lastRestart": last_restart,
         }),
         Err(message) => json!({
             "inProgress": true,
             "transaction": null,
             "error": message,
+            "lastRestart": last_restart,
         }),
     }
 }
@@ -1270,6 +1293,7 @@ async fn prepare_upgrade_inner(
         applied_at_ms: None,
         release: None,
         switched_at_ms: None,
+        restart: None,
         maintenance_prev_enabled: prev_enabled,
         maintenance_prev_message: prev_message.clone(),
         started_at_ms: now_ms,
@@ -3230,8 +3254,10 @@ async fn upgrade_apply(
     Json(full_view(&state, &channel, &keys, &stored)).into_response()
 }
 
-/// 4D · 切换发布：把 `current` 原子指向 `releases/<to_version>/`（要求事务处于 `applied`）。
-/// 容器 / systemd 形态不原地修改文件，只返回重建/重新部署提示。
+/// 4D · 切换发布并安排重启：把 `current` 指向 `releases/<to_version>/`（要求事务处于 `applied`）。
+/// - Unix：原子切换符号链接后直接拉起新发布目录中的程序（自重启），旧进程响应后优雅退出；
+/// - Windows：写重启计划并启动 updater helper（持有重启锁），旧进程退出后 helper 切换目录联接并拉起；
+/// - 容器 / systemd：不原地修改文件也不自重启，只返回重建/重新部署提示（409 `upgrade.manual-deploy`）。
 async fn upgrade_switch(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
@@ -3301,6 +3327,123 @@ async fn upgrade_switch(
         )
         .await;
     }
+    let original_args: Vec<String> = std::env::args().skip(1).collect();
+    let switched_at_ms = site_backup::now_unix_ms();
+    let restart_mode = deployment::restart_mode();
+    let mut next = tx.clone();
+    next.stage = "switched".to_string();
+    next.updated_at_ms = switched_at_ms;
+    next.switched_at_ms = Some(switched_at_ms);
+
+    if cfg!(windows) {
+        if let Err(message) = deployment::acquire_restart_lock(&state.data_dir) {
+            return switch_fail(
+                &state,
+                &session,
+                &request_ctx,
+                &tx,
+                StatusCode::CONFLICT,
+                "upgrade.busy",
+                message,
+            )
+            .await;
+        }
+        let plan_rel = match deployment::write_restart_plan(
+            &state.data_dir,
+            &root,
+            &tx.to_version,
+            &original_args,
+        ) {
+            Ok(value) => value,
+            Err(message) => {
+                deployment::release_restart_lock();
+                return switch_fail(
+                    &state,
+                    &session,
+                    &request_ctx,
+                    &tx,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "upgrade.restart",
+                    message,
+                )
+                .await;
+            }
+        };
+        next.restart = Some(RestartInfo {
+            mode: "helper".to_string(),
+            scheduled_at_ms: switched_at_ms,
+            launched_pid: None,
+            helper_pid: None,
+            plan_file: Some(plan_rel),
+        });
+        if let Err(message) = write_private_upgrade_tx(&state.data_dir, &next) {
+            deployment::release_restart_lock();
+            let _ = fs::remove_file(deployment::restart_plan_path(&state.data_dir));
+            return switch_fail(
+                &state,
+                &session,
+                &request_ctx,
+                &tx,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upgrade.io",
+                format!("写入升级事务文件失败：{message}"),
+            )
+            .await;
+        }
+        let plan_abs = deployment::restart_plan_path(&state.data_dir);
+        let helper_pid = match deployment::spawn_upgrade_helper(&plan_abs) {
+            Ok(pid) => pid,
+            Err(message) => {
+                let _ = write_private_upgrade_tx(&state.data_dir, &tx);
+                deployment::release_restart_lock();
+                let _ = fs::remove_file(&plan_abs);
+                return switch_fail(
+                    &state,
+                    &session,
+                    &request_ctx,
+                    &tx,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "upgrade.restart",
+                    message,
+                )
+                .await;
+            }
+        };
+        if let Some(info) = next.restart.as_mut() {
+            info.helper_pid = Some(helper_pid);
+        }
+        let _ = write_private_upgrade_tx(&state.data_dir, &next);
+        let pruned_releases = deployment::prune_releases(&root, deployment::MAX_RELEASES);
+        let _ = deployment::cleanup_release_artifacts(&root);
+        audit_upgrade(
+            &state,
+            &session,
+            &request_ctx,
+            "system.upgrade.success",
+            "success",
+            json!({
+                "stage": "switched",
+                "fromVersion": tx.from_version,
+                "toVersion": tx.to_version,
+                "sha256": tx.sha256,
+                "keyFingerprint": tx.key_fingerprint,
+                "rollbackPointId": tx.rollback_point_id,
+                "release": format!("releases/{}", tx.to_version),
+                "deployment": form.as_str(),
+                "restartMode": restart_mode,
+                "helperPid": helper_pid,
+                "restartPending": true,
+                "prunedReleases": pruned_releases,
+            }),
+        )
+        .await;
+        deployment::request_graceful_shutdown_soon();
+        let stored = load_state(&state.data_dir);
+        let keys = update_trust_keys();
+        let channel = super::console::saved_update_channel(&state.data_dir);
+        return Json(full_view(&state, &channel, &keys, &stored)).into_response();
+    }
+
     let previous = deployment::read_current_version(&root);
     if let Err(message) = deployment::switch_current(&root, &tx.to_version) {
         return switch_fail(
@@ -3314,61 +3457,182 @@ async fn upgrade_switch(
         )
         .await;
     }
-    let switched_at_ms = site_backup::now_unix_ms();
-    let mut next = tx.clone();
-    next.stage = "switched".to_string();
-    next.updated_at_ms = switched_at_ms;
-    next.switched_at_ms = Some(switched_at_ms);
-    if let Err(message) = write_private_upgrade_tx(&state.data_dir, &next) {
-        // 写事务失败：把 current 恢复到切换前状态。
-        match previous {
-            Some(version) => {
-                if deployment::switch_current(&root, &version).is_err() {
-                    deployment::remove_current_link(&root);
-                }
-            }
-            None => {
-                deployment::remove_current_link(&root);
+    let revert_current = |root: &Path, previous: &Option<String>| match previous {
+        Some(version) => {
+            if deployment::switch_current(root, version).is_err() {
+                deployment::remove_current_link(root);
             }
         }
-        return switch_fail(
+        None => {
+            deployment::remove_current_link(root);
+        }
+    };
+    if cfg!(unix) {
+        let launched_pid =
+            match deployment::spawn_self_restart(&root, &tx.to_version, &original_args) {
+                Ok(pid) => pid,
+                Err(message) => {
+                    revert_current(&root, &previous);
+                    return switch_fail(
+                        &state,
+                        &session,
+                        &request_ctx,
+                        &tx,
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "upgrade.restart",
+                        message,
+                    )
+                    .await;
+                }
+            };
+        next.restart = Some(RestartInfo {
+            mode: "self".to_string(),
+            scheduled_at_ms: switched_at_ms,
+            launched_pid: Some(launched_pid),
+            helper_pid: None,
+            plan_file: None,
+        });
+        if let Err(message) = write_private_upgrade_tx(&state.data_dir, &next) {
+            deployment::terminate_spawned_process(launched_pid);
+            revert_current(&root, &previous);
+            return switch_fail(
+                &state,
+                &session,
+                &request_ctx,
+                &tx,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upgrade.io",
+                format!("写入升级事务文件失败：{message}"),
+            )
+            .await;
+        }
+        deployment::write_restart_result(
+            &state.data_dir,
+            &json!({
+                "schema": 1,
+                "ok": true,
+                "mode": "self",
+                "targetVersion": tx.to_version,
+                "launchedPid": launched_pid,
+                "scheduledAtMs": switched_at_ms,
+            }),
+        );
+        let pruned_releases = deployment::prune_releases(&root, deployment::MAX_RELEASES);
+        let _ = deployment::cleanup_release_artifacts(&root);
+        audit_upgrade(
             &state,
             &session,
             &request_ctx,
-            &tx,
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "upgrade.io",
-            format!("写入升级事务文件失败：{message}"),
+            "system.upgrade.success",
+            "success",
+            json!({
+                "stage": "switched",
+                "fromVersion": tx.from_version,
+                "toVersion": tx.to_version,
+                "sha256": tx.sha256,
+                "keyFingerprint": tx.key_fingerprint,
+                "rollbackPointId": tx.rollback_point_id,
+                "release": format!("releases/{}", tx.to_version),
+                "deployment": form.as_str(),
+                "restartMode": restart_mode,
+                "launchedPid": launched_pid,
+                "restartPending": true,
+                "prunedReleases": pruned_releases,
+            }),
+        )
+        .await;
+        deployment::request_graceful_shutdown_soon();
+    } else {
+        // 其它平台：仅切换 current，等待人工重启。
+        if let Err(message) = write_private_upgrade_tx(&state.data_dir, &next) {
+            revert_current(&root, &previous);
+            return switch_fail(
+                &state,
+                &session,
+                &request_ctx,
+                &tx,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "upgrade.io",
+                format!("写入升级事务文件失败：{message}"),
+            )
+            .await;
+        }
+        audit_upgrade(
+            &state,
+            &session,
+            &request_ctx,
+            "system.upgrade.success",
+            "success",
+            json!({
+                "stage": "switched",
+                "fromVersion": tx.from_version,
+                "toVersion": tx.to_version,
+                "sha256": tx.sha256,
+                "keyFingerprint": tx.key_fingerprint,
+                "rollbackPointId": tx.rollback_point_id,
+                "release": format!("releases/{}", tx.to_version),
+                "deployment": form.as_str(),
+                "restartMode": restart_mode,
+                "restartPending": true,
+            }),
         )
         .await;
     }
+    let stored = load_state(&state.data_dir);
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    Json(full_view(&state, &channel, &keys, &stored)).into_response()
+}
+
+/// 新进程启动收尾：若升级事务处于 `switched` 且 `current` 已指向目标发布，说明新版本已成功启动；
+/// 清理事务、保留最近发布、更新重启结果并审计 `system.upgrade.success`（`stage: restarted`）。
+pub(crate) async fn finalize_restart_on_boot(data_dir: &Path, auth: &PlatformAuth) {
+    let Some(root) = site_backup::site_root_from_data_dir(data_dir) else {
+        return;
+    };
+    let Ok(Some(tx)) = read_upgrade_tx(data_dir) else {
+        return;
+    };
+    if tx.stage != "switched" {
+        return;
+    }
+    if deployment::read_current_version(&root).as_deref() != Some(tx.to_version.as_str()) {
+        return;
+    }
     let pruned_releases = deployment::prune_releases(&root, deployment::MAX_RELEASES);
     let _ = deployment::cleanup_release_artifacts(&root);
-    audit_upgrade(
-        &state,
-        &session,
-        &request_ctx,
+    if let Some(mut result) = deployment::read_restart_result(data_dir) {
+        if let Some(object) = result.as_object_mut() {
+            object.insert("ok".to_string(), json!(true));
+            object.insert(
+                "finalizedAtMs".to_string(),
+                json!(site_backup::now_unix_ms()),
+            );
+        }
+        deployment::write_restart_result(data_dir, &result);
+    }
+    remove_upgrade_tx(data_dir);
+    auth.record_instance_audit(
+        None,
+        "system",
         "system.upgrade.success",
         "success",
+        None,
+        Some("site"),
+        Some("upgrade"),
         json!({
-            "stage": "switched",
+            "stage": "restarted",
             "fromVersion": tx.from_version,
             "toVersion": tx.to_version,
             "sha256": tx.sha256,
             "keyFingerprint": tx.key_fingerprint,
             "rollbackPointId": tx.rollback_point_id,
             "release": format!("releases/{}", tx.to_version),
-            "deployment": form.as_str(),
-            "restartMode": deployment::restart_mode(),
-            "restartPending": true,
+            "restartMode": tx.restart.as_ref().map(|info| info.mode.clone()),
             "prunedReleases": pruned_releases,
         }),
     )
     .await;
-    let stored = load_state(&state.data_dir);
-    let keys = update_trust_keys();
-    let channel = super::console::saved_update_channel(&state.data_dir);
-    Json(full_view(&state, &channel, &keys, &stored)).into_response()
 }
 
 #[cfg(test)]

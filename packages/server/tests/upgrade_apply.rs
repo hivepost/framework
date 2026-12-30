@@ -142,7 +142,6 @@ fn spawn_site_with_deployment(
         .env_remove("JOURNAL_STREAM")
         .stdout(Stdio::null())
         .stderr(Stdio::null());
-    let _ = &mut command;
     let child = command.spawn().expect("spawn hivepost-server");
     let guard = ServerGuard { child };
     wait_tcp(port, Duration::from_secs(20));
@@ -398,6 +397,10 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         post_json(port, "/api/console/updates/upgrade/apply", "{}", &headers);
     assert_eq!(status, 409, "{body}");
     assert_eq!(parsed["code"], "upgrade.state");
+    let (status, parsed, body) =
+        post_json(port, "/api/console/updates/upgrade/switch", "{}", &headers);
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(parsed["code"], "upgrade.state");
 
     let (status, _, body) = post_json(port, "/api/console/updates/upgrade/stage", "{}", &headers);
     assert_eq!(status, 200, "{body}");
@@ -508,36 +511,6 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         post_json(port, "/api/console/updates/upgrade/abort", "{}", &headers);
     assert_eq!(status, 409, "{body}");
     assert_eq!(parsed["code"], "upgrade.state");
-    // 4D-1：切换发布 current → releases/0.4.0（原子切换，事务进入 switched）。
-    let (status, parsed, body) =
-        post_json(port, "/api/console/updates/upgrade/switch", "{}", &headers);
-    assert_eq!(status, 200, "{body}");
-    assert_eq!(parsed["upgrade"]["transaction"]["stage"], "switched");
-    assert!(
-        parsed["upgrade"]["transaction"]["switchedAtMs"]
-            .as_u64()
-            .unwrap()
-            > 0
-    );
-    assert_eq!(parsed["deployment"]["currentRelease"], "0.4.0");
-    assert_eq!(parsed["deployment"]["releases"], json!(["0.4.0"]));
-    assert!(
-        site.join("current/VERSION").is_file(),
-        "current 应指向 releases/0.4.0"
-    );
-    assert!(fs::read_to_string(site.join("current/VERSION"))
-        .unwrap()
-        .contains("0.4.0"));
-    // switched 阶段禁止取消。
-    let (status, parsed, body) =
-        post_json(port, "/api/console/updates/upgrade/abort", "{}", &headers);
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(parsed["code"], "upgrade.state");
-    // 重复切换（已 switched）409 upgrade.state。
-    let (status, parsed, body) =
-        post_json(port, "/api/console/updates/upgrade/switch", "{}", &headers);
-    assert_eq!(status, 409, "{body}");
-    assert_eq!(parsed["code"], "upgrade.state");
     let _ = point_id;
 
     // B) 解包内容校验失败：内置插件清单非法 → 409 upgrade.package，事务保持 package-staged，可取消。
@@ -625,11 +598,6 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
         site.join("releases/0.4.0/VERSION").is_file(),
         "既有发布目录不受回滚影响"
     );
-    assert_eq!(
-        fs::read_to_string(site.join("current/VERSION")).unwrap(),
-        "hivepost-server 0.4.0 test-target\n",
-        "回滚后 current 仍指向 0.4.0 发布"
-    );
     assert!(
         !site.join("data/ops/upgrade-transaction.json").exists(),
         "回滚后清除升级事务"
@@ -666,7 +634,6 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("\"stage\":\"applied\""), "{body}");
-    assert!(body.contains("\"stage\":\"switched\""), "{body}");
     assert!(body.contains("\"restartPending\":true"), "{body}");
     assert!(body.contains("\"release\":\"releases/0.4.0\""), "{body}");
     let (status, body) = http(

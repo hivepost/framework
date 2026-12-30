@@ -186,3 +186,8 @@ required-features = ["platform"]
 name = "upgrade_apply"
 path = "tests/upgrade_apply.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "upgrade_restart"
+path = "tests/upgrade_restart.rs"
+required-features = ["platform"]

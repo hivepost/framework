@@ -549,6 +549,7 @@ pub(crate) async fn build_platform_router(
         .setup_required()
         .await
         .map_err(|_| "平台数据库错误（platform.unavailable）：无法读取初始化状态".to_string())?;
+    crate::platform::updates::finalize_restart_on_boot(boot.data_dir, &platform_auth).await;
     let allowed_hosts = Arc::new(api::allowed_hosts_for(boot.host, boot.port));
     let e2ee = Arc::new(WorkspaceE2eeRepository::new(
         boot.db.clone(),
@@ -608,6 +609,22 @@ pub(crate) async fn build_platform_router(
 
 #[tokio::main]
 pub async fn run_main() -> ExitCode {
+    // 内部模式：升级 updater helper（Windows 等待旧进程退出后切换 current 并拉起新版本）。
+    #[cfg(feature = "platform")]
+    {
+        let raw_args: Vec<String> = env::args().collect();
+        if raw_args.get(1).map(String::as_str)
+            == Some(crate::platform::deployment::UPGRADE_HELPER_ARG)
+        {
+            return match crate::platform::deployment::run_upgrade_helper_cli(&raw_args[2..]) {
+                Ok(()) => ExitCode::SUCCESS,
+                Err(e) => {
+                    eprintln!("upgrade helper 失败：{e}");
+                    ExitCode::from(1)
+                }
+            };
+        }
+    }
     crate::ext::product().on_init();
     // 任何未捕获 panic 只输出固定脱敏标记，不向日志泄露堆栈/路径/参数。
     std::panic::set_hook(Box::new(|_| {

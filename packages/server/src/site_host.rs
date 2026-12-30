@@ -236,6 +236,7 @@ async fn run_installed(
         listener,
         app.into_make_service_with_connect_info::<SocketAddr>(),
     )
+    .with_graceful_shutdown(crate::platform::deployment::shutdown_signal())
     .await
     {
         eprintln!("服务退出：{e}");

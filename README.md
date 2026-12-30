@@ -248,8 +248,29 @@ non-instance-admins.
   currentRelease, releases, guidance }`. Rollback-point file snapshots exclude
   `releases/` and `current`; restoring a point re-aligns `current` with the
   restored `VERSION`. Console → System → Updates adds a deployment card and a
-  "Switch to new release" action. Unix self-restart and the Windows updater helper
-  arrive in 4D-2.
+  "Switch to new release" action.
+
+- Cross-platform restart protocol (upgrade system stage 4D-2): `POST
+  /api/console/updates/upgrade/switch` now also restarts the service. On Unix the
+  handler atomically swaps the `current` symlink, spawns the new release binary
+  with the original arguments plus `--site-dir` and `HIVEPOST_RESTART_GRACE_MS`
+  (the new process retries binding the listen address while the old one exits),
+  records `restart: { mode: "self", launchedPid, ... }` and gracefully shuts the
+  old process down after the response (forced exit after 1.5s as a fallback). On
+  Windows it writes `data/ops/upgrade-restart-plan.json` (0600), holds an
+  exclusive lock on `data/ops/upgrade-restart.lock`, spawns the detached updater
+  helper (`hivepost-server __hivepost-upgrade-helper --plan <file>`), and exits;
+  the helper waits for the lock (old process exit), swaps the `current` junction
+  to `releases/<version>/`, launches the new binary with `logs/upgrade-restart.log`
+  and writes `data/ops/upgrade-restart-result.json` (on failure it reverts the
+  transaction from `switched` to `applied`). When the new process boots,
+  `finalize_restart_on_boot` sees a `switched` transaction whose `current`
+  release matches, clears the transaction, prunes old releases, marks the result
+  finalized and audits `system.upgrade.success` (`stage: restarted`, system
+  actor); `upgrade.lastRestart` exposes the result. Console → System → Updates
+  shows restart progress/result and refreshes automatically after the restart.
+  Integration tests `tests/upgrade_restart.rs` cover helper lock-wait/switch/
+  launch/failure-revert and a full switch → restart → finalize round trip.
 
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
@@ -482,6 +503,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **解包校验、应用与失败自动回滚（升级系统 4C-3）**：`POST /api/console/updates/upgrade/unpack` 对暂存包重验 SHA-256 后解出 stored/deflate 条目（校验解压大小与 CRC-32），原子解包到 `updates/unpacked/<版本>/` 并校验资产（`VERSION` 含目标版本、内置插件清单可解析、示例配置与主题 JSON 合法、不得含 `updates/` 等受保护路径）；`POST /api/console/updates/upgrade/apply` 把解包文件覆盖到站点（`config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/` 跳过；程序文件带改名回退以支持运行中替换），随后执行健康检查（站点配置/状态可读、已装插件清单与主题 JSON 合法、宿主健康检查无 error）；成功则事务进入 `applied`（待重启）、还原维护状态、清理暂存与解包目录并审计 `system.upgrade.success`；失败则自动回滚到升级回滚点、清除事务、审计 `system.upgrade.fail`（`reason: apply-failed`）与 `system.upgrade.rollback`（`op: restore`、`auto: true`）并返回 `upgrade.apply-failed`；`applied` 事务禁止取消（409 `upgrade.state`），下次开始升级准备时自动收尾。控制台新增「解包并校验」「应用到站点」与已应用待重启提示；发布切换与重启留待 4D。
 
 **发布目录与切换协议（升级系统 4D-1）**：新增 `packages/server/src/platform/deployment.rs` 识别部署形态（站点目录 / systemd / 容器；`HIVEPOST_DEPLOYMENT=site|systemd|container` 可显式覆盖，自动识别容器标记与 systemd `INVOCATION_ID`/`JOURNAL_STREAM`），把校验通过的更新包安装到不可变发布目录 `releases/<版本>/`（先写临时目录再替换、跳过受保护用户路径、Unix 上恢复 `hivepost-server*` 可执行位），并维护 `current` 指针（Unix 为相对符号链接、原子 rename 切换；Windows 为目录联接）。`POST /api/console/updates/upgrade/apply` 在应用站点文件并通过健康检查后安装 `releases/<目标版本>/`（写入事务 `release` 字段，自动回滚时清理）。`POST /api/console/updates/upgrade/switch` 要求事务处于 `applied`，把 `current` 切换至 `releases/<目标版本>/`、事务进入 `switched`、清理超过 5 个的旧发布（永不删除 current 指向的发布）并审计 `system.upgrade.success`（`stage: switched`）。容器与 systemd 形态不原地修改文件：`apply`/`switch` 返回 `409 upgrade.manual-deploy` 并给出重建镜像或部署后 `systemctl restart` 的提示；`GET /api/console/updates` 新增 `deployment: { form, inPlaceUpgrade, restartMode, currentRelease, releases, guidance }`。回滚点文件快照排除 `releases/` 与 `current`，恢复后按恢复出的 `VERSION` 重新对齐 `current`。控制台「系统 → 更新」新增「部署形态」卡与「切换到新发布」按钮；Unix 自重启与 Windows updater helper 留待 4D-2。
+
+**跨平台重启协议（升级系统 4D-2）**：`POST /api/console/updates/upgrade/switch` 同时负责重启服务。Unix 上先原子切换 `current` 符号链接，再以原参数加 `--site-dir` 拉起新发布目录中的服务端程序并注入 `HIVEPOST_RESTART_GRACE_MS`（新进程在旧进程退出期间重试绑定监听地址），事务记录 `restart: { mode: "self", launchedPid }`，旧进程写完响应后优雅退出（1.5 秒兜底强制退出）。Windows 上先写 `data/ops/upgrade-restart-plan.json`（0600）并独占持有 `data/ops/upgrade-restart.lock`，再启动分离的 updater helper（`hivepost-server __hivepost-upgrade-helper --plan <文件>`）后退出；helper 等待重启锁释放（即旧进程退出）后把 `current` 目录联接切到 `releases/<版本>/`，以日志重定向拉起新程序并写 `data/ops/upgrade-restart-result.json`（失败时把事务由 `switched` 回退为 `applied`）。新进程启动时 `finalize_restart_on_boot` 识别 `switched` 事务且 `current` 指向目标发布，清理事务、裁剪旧发布、标记重启结果并审计 `system.upgrade.success`（`stage: restarted`，系统身份）；`upgrade.lastRestart` 暴露最近重启结果。控制台「系统 → 更新」展示重启进度/结果并在重启后自动刷新。集成测试 `tests/upgrade_restart.rs` 覆盖 helper 等待锁/切换/拉起/失败回退与完整切换-重启-收尾链路。
 
 ### CI 与发布
 

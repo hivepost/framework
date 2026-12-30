@@ -1516,7 +1516,7 @@
 
   async function applyUpgradePackage() {
     if (state.upgradesBusy) return;
-    if (!window.confirm('应用更新包会用暂存版本覆盖站点程序与内置资产（配置、数据、备份、日志与更新目录保持不动），随后做健康检查；失败会自动回滚到升级回滚点。新程序在重启后生效。继续应用？')) return;
+    if (!window.confirm('应用更新包会用暂存版本覆盖站点程序与内置资产（配置、数据、备份、日志与更新目录保持不动）、安装 releases/ 发布目录，随后做健康检查；失败会自动回滚到升级回滚点。继续应用？')) return;
     state.upgradesBusy = true;
     state.updatesResultError = '';
     render();
@@ -1533,19 +1533,40 @@
 
   async function switchUpgradeRelease() {
     if (state.upgradesBusy) return;
-    if (!window.confirm('切换发布会把站点 current 指针原子指向 releases/ 下的新版本，容器与 systemd 形态不会原地改文件。切换后重启服务生效；升级回滚点仍保留可用于恢复。继续？')) return;
+    if (!window.confirm('切换发布会把站点 current 指向 releases/ 下的新版本并自动重启服务：Unix 直接拉起新程序（原子符号链接切换），Windows 由 updater helper 等待旧进程退出后切换目录联接并拉起；容器与 systemd 形态不会原地改文件。升级回滚点仍保留可用于恢复。继续？')) return;
     state.upgradesBusy = true;
     state.updatesResultError = '';
     render();
     try {
       state.updates = await api('POST', '/api/console/updates/upgrade/switch', {});
-      toast('已切换到新发布');
+      var tx = (state.updates && state.updates.upgrade && state.updates.upgrade.transaction) || {};
+      var mode = (tx.restart && tx.restart.mode) || '';
+      toast('已切换发布，正在重启服务（' + (mode === 'helper' ? 'Windows updater helper' : 'Unix 自重启') + '）');
+      setTimeout(function () { refreshAfterRestart(); }, 2500);
+      return;
     } catch (err) {
+      // 服务可能已在响应写出后开始重启：网络中断按“重启中”处理并稍后刷新。
+      if (err && !err.code) {
+        toast('已切换发布，服务正在重启…');
+        setTimeout(function () { refreshAfterRestart(); }, 3000);
+        return;
+      }
       state.updatesResultError = rollbackErrorText(err);
       try { await loadUpdates(); } catch (_) {}
     }
     state.upgradesBusy = false;
     render();
+  }
+
+  async function refreshAfterRestart() {
+    try {
+      await loadUpdates();
+      state.upgradesBusy = false;
+      state.updatesResultError = '';
+      render();
+    } catch (_) {
+      setTimeout(function () { refreshAfterRestart(); }, 2000);
+    }
   }
 
   function deploymentCard(data) {
@@ -1560,6 +1581,20 @@
       rows.appendChild(h('div', { class: 'row' },
         h('dt', { text: '发布目录' }),
         h('dd', null, h('code', { class: 'mono', text: (dep.releases || []).map(function (v) { return 'releases/' + v; }).join('  ') }))
+      ));
+    }
+    var lastRestart = (data.upgrade && data.upgrade.lastRestart) || null;
+    if (lastRestart) {
+      var ok = lastRestart.ok === true;
+      var detail = ok
+        ? (lastRestart.mode === 'helper' ? 'Windows updater helper' : 'Unix 自重启') + ' · PID ' + (lastRestart.launchedPid || '—')
+        : (lastRestart.error || '重启失败');
+      rows.appendChild(h('div', { class: 'row' },
+        h('dt', { text: '最近重启' }),
+        h('dd', null,
+          h('span', { class: 'badge ' + (ok ? 'ok' : 'err'), text: ok ? '成功' : '失败' }),
+          ' ' + detail + (lastRestart.finishedAtMs ? ' · ' + formatTimestamp(lastRestart.finishedAtMs) : '')
+        )
       ));
     }
     var card = h('section', { class: 'card' },
@@ -1674,13 +1709,22 @@
         });
         switchBtn.disabled = !!state.upgradesBusy;
         card.appendChild(h('div', { class: 'card-foot' },
-          h('span', { class: 'saved-note', text: '切换会把 current 指向 releases/' + (tx.toVersion || '') + '，重启后新程序生效' }),
+          h('span', { class: 'saved-note', text: '切换会把 current 指向 releases/' + (tx.toVersion || '') + ' 并自动重启服务' }),
           h('span', { class: 'spacer' }),
           switchBtn
         ));
       }
     } else if (tx.stage === 'switched') {
-      card.appendChild(h('div', { class: 'notice', text: '已将 current 切换到 releases/' + (tx.toVersion || '?') + '（' + formatTimestamp(tx.switchedAtMs) + '）；重启服务后新程序生效；升级回滚点仍保留可用于恢复。' }));
+      if (tx.restart) {
+        var restartModeText = tx.restart.mode === 'helper' ? 'Windows updater helper（等待旧进程退出后切换 current 并拉起）' : 'Unix 自重启（原子切换 current 后拉起新进程）';
+        var restartRows = h('dl', { class: 'rows' },
+          kvRow('重启方式', restartModeText, formatTimestamp(tx.restart.scheduledAtMs))
+        );
+        if (tx.restart.launchedPid) restartRows.appendChild(kvRow('新进程 PID', String(tx.restart.launchedPid), ''));
+        if (tx.restart.helperPid) restartRows.appendChild(kvRow('Helper PID', String(tx.restart.helperPid), tx.restart.planFile || ''));
+        card.appendChild(restartRows);
+      }
+      card.appendChild(h('div', { class: 'notice', text: '已将 current 指向 releases/' + (tx.toVersion || '?') + '（' + formatTimestamp(tx.switchedAtMs) + '），服务正在重启；新进程启动后自动完成升级事务并写入重启结果；升级回滚点仍保留可用于恢复。' }));
     }
     if (tx.stage !== 'applied' && tx.stage !== 'switched') {
       card.appendChild(h('div', { class: 'card-foot' },
