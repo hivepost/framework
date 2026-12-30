@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-30 · 1D-3b 服务端工具能力面 + MCP 兼容端点 + 控制台工具页
+- 做了什么：新增 `packages/server/src/platform/capability_api.rs`：`/api/console/capabilities`（目录+调用记录+MCP 状态）、`POST /api/console/capabilities/request`、`GET .../invocations/{id}`、`POST .../{id}/approve|deny|execute`（均仅实例管理员，`protected_guard` 强制 CSRF），写操作记平台实例审计 `capability.request/approve/deny/execute`（只记元信息与摘要）；`POST /mcp` 公共端点，配置 `HIVEPOST_MCP_TOKEN` 时以 Bearer 令牌鉴权（未配置 403 `mcp.disabled`，令牌错误 401），复用内核 `mcp::handle_message` 提供 `initialize` / `tools/list` / `tools/call` / `resources/*`；`tools/call` 登记后长轮询等待控制台批准（`x-hivepost-wait-ms` 默认 30s、上限 300s，80ms 轮询），批准后自动执行并返回输出，拒绝/失败/超时分别返回工具结果；`PlatformWebState` 增 `mcp_token`，`entry.rs` 读取环境变量并同步日志身份标记；`web.rs` 挂载路由；控制台新增「管理 → 工具」页：MCP 状态卡、待确认调用（输入 JSON 预览、批准并执行 / 拒绝）、工具目录（副作用/权限/可用性徽标与「试运行」JSON 表单）、调用记录与详情（输入输出摘要）；`console.css`/`i18n.js` 同步。README 中英同步。
+- 验证：新增集成测试 `console_capabilities` 两项（自定义动作插件安装/启用/授权前不可用且 MCP 不暴露、授权后 `tools/list` 仅暴露 `cap-demo__echo`、MCP 短等待返回 pending、控制台查看输入并批准执行输出回显、MCP 长等待期间由控制台批准后返回 executed 输出、控制台登记/非法输入/未批准执行/拒绝清理输入、审计含四类动作且不含正文、成员 403、缺 CSRF 403、未配置令牌 403 `mcp.disabled`）；`cargo fmt`、`clippy -D warnings`、`cargo test --workspace`（真实 PG）、`node --check`、`xtask verify-template`、模块边界门禁、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：扩展契约 v2 补公开路由/页面与事件声明并做公开只读页纵切；宿主备份/审计/用户管理迁成内置工具样板；再进入 Agent 第一方应用与升级系统。
+
 ## 2026-12-30 · 1D-3a 双语词典长尾补齐 + 动态文案模板
 - 做了什么：`web_app/i18n.js` 词典由 307 条扩到约 1150 条：补齐控制台（总览/设置/邮件/任务/健康/审计/扩展/主题/维护/备份恢复/两步验证/账号与安全）、工作区（普通工作区、保险柜 E2E、成员与治理、设备/邀请/恢复向导、插件配置、账号安全与 TOTP 全流程）、登录/忘记密码、安装向导与服务端常见 API 错误提示的英译；翻译引擎新增 `{name}` 占位模板匹配（精确词条优先、模板按长度倒序，如「每 {n} 小时」「最近 {shown} 条（共 {total} 条）」「权限与授权（已授予 {a} / 共 {b} 项）」），捕获片段会再做一次词典/模板翻译以支持嵌套（如角色、历史范围、到期时间拼接）；文本节点先按原文再按去空白文本匹配；原生 `confirm`/`alert` 文案同样走词典与模板。README 中英同步。
 - 验证：Node 桩环境验证 25 条典型词典/模板/嵌套捕获用例全通过；源码扫描剩余未覆盖字面量均为拼接片段（对应模板已覆盖整句）；`node --check i18n.js` 等全部前端脚本、`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（真实 PG）全绿；`xtask verify-template`、模块边界门禁、`git diff --check` 通过。

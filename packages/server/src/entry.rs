@@ -553,6 +553,11 @@ pub(crate) async fn build_platform_router(
         boot.db.clone(),
         boot.data_dir.to_path_buf(),
     ));
+    let mcp_token = env::var("HIVEPOST_MCP_TOKEN")
+        .ok()
+        .map(|value| value.trim().to_string())
+        .filter(|value| !value.is_empty());
+    let mcp_token_enabled = mcp_token.is_some();
     let web_state = PlatformWebState {
         auth: platform_auth,
         db: boot.db.clone(),
@@ -568,6 +573,7 @@ pub(crate) async fn build_platform_router(
         app_request_timeout: crate::platform::apps::runtime::PLATFORM_APP_REQUEST_TIMEOUT,
         app_publisher_registry: boot.app_publisher_registry,
         metrics,
+        mcp_token,
     };
     let routes = platform_web::router(web_state);
     let db_health = boot.db.clone();
@@ -582,7 +588,7 @@ pub(crate) async fn build_platform_router(
     let log_layer = LogLayerState {
         logger: boot.logger,
         auth: None,
-        mcp_token_enabled: false,
+        mcp_token_enabled,
         platform_mode: true,
     };
     let router = health_routes

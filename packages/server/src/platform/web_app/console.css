@@ -200,6 +200,11 @@ button.btn:disabled { opacity: 0.55; cursor: default; }
   background: var(--bg-elev); color: var(--ink);
 }
 .input:focus, .select:focus { outline: 2px solid var(--accent); outline-offset: 0; border-color: var(--accent); }
+.textarea { height: auto; min-height: 96px; padding: 8px 10px; resize: vertical; font-family: var(--mono); font-size: 12px; line-height: 1.5; }
+.card-head { display: flex; align-items: center; justify-content: space-between; gap: 10px; }
+.tool-form { margin-top: 10px; padding: 10px 12px; border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-subtle); }
+.tool-form .field:first-child { margin-top: 0; }
+.tool-form .card-foot { margin-top: 10px; padding-top: 8px; }
 .check { display: flex; align-items: center; gap: 8px; cursor: pointer; }
 .check input:disabled { cursor: default; }
 .check input { width: 15px; height: 15px; accent-color: var(--accent); }

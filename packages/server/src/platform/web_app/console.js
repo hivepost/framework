@@ -15,6 +15,7 @@
     content: { title: '内容', section: '管理' },
     appearance: { title: '外观', section: '管理' },
     extensions: { title: '扩展', section: '管理' },
+    tools: { title: '工具', section: '管理' },
     settings: { title: '设置', section: '系统' },
     tasks: { title: '任务', section: '系统' },
     health: { title: '站点健康', section: '系统' },
@@ -36,6 +37,7 @@
     audit: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3 5 6v5c0 4.2 2.8 7.2 7 9 4.2-1.8 7-4.8 7-9V6z"/><path d="M9 12h6M9 9h6M9 15h4"/></svg>',
     health: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M3 12h4l2-6 4 12 2-6h6"/></svg>',
     tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
+    tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
     external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
@@ -77,6 +79,11 @@
     auditAction: '',
     auditError: '',
     auditLoadingMore: false,
+    tools: null,
+    toolsError: '',
+    toolDetails: {},
+    toolDetail: null,
+    toolForm: null,
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -223,6 +230,26 @@
     state.backupError = '';
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
+  async function loadTools() {
+    var data = await api('GET', '/api/console/capabilities');
+    var details = {};
+    var list = (data && data.invocations) || [];
+    for (var i = 0; i < list.length; i++) {
+      if (list[i].status !== 'pending_confirmation') continue;
+      try {
+        details[list[i].invocationId] = await api('GET', '/api/console/capabilities/invocations/' + encodeURIComponent(list[i].invocationId));
+      } catch (_) {}
+    }
+    state.toolDetails = details;
+    state.tools = data;
+    if (state.toolDetail && state.toolDetail.invocation) {
+      try {
+        state.toolDetail = await api('GET', '/api/console/capabilities/invocations/' + encodeURIComponent(state.toolDetail.invocation.invocationId));
+      } catch (_) {
+        state.toolDetail = null;
+      }
+    }
+  }
   async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
   async function loadTasks() { state.tasks = await api('GET', '/api/console/tasks'); }
   async function loadAudit(reset) {
@@ -263,6 +290,12 @@
         }
       }
       else if (route === 'section') { await loadSections(); }
+      else if (route === 'tools') {
+        state.toolsError = '';
+        state.toolDetail = null;
+        state.toolForm = null;
+        await loadTools();
+      }
       else if (route === 'health') {
         state.healthError = '';
         await loadHealth();
@@ -324,7 +357,7 @@
       { label: '工作台', items: [{ kind: 'view', id: 'overview' }] },
       {
         label: '管理',
-        items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }].concat(facts)
+        items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
       },
       { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
@@ -425,6 +458,7 @@
     if (state.route === 'content') return viewContent();
     if (state.route === 'appearance') return viewAppearance();
     if (state.route === 'extensions') return viewExtensions();
+    if (state.route === 'tools') return viewTools();
     if (state.route === 'settings') return viewSettings();
     if (state.route === 'tasks') return viewTasks();
     if (state.route === 'health') return viewHealth();
@@ -1020,6 +1054,346 @@
     }
     state.auditLoadingMore = false;
     render();
+  }
+
+  /* -------------------- 视图：工具（能力面 / MCP） -------------------- */
+
+  function toolSideEffectLabel(side) {
+    return { read: '只读操作', 'local-write': '本地写', external: '外部', payment: '支付' }[side] || side || '—';
+  }
+
+  function toolStatusInfo(status) {
+    var map = {
+      pending_confirmation: ['待确认', 'warn'],
+      approved: ['已批准待执行', 'accent'],
+      denied: ['已拒绝', 'muted'],
+      executed: ['已执行', 'ok'],
+      failed: ['失败', 'err']
+    };
+    return map[status] || [status || '—', 'muted'];
+  }
+
+  function toolUnavailableLabel(reason) {
+    var map = {
+      'no-binding': '未绑定执行入口',
+      'remote-entry': '仅本机应用可执行',
+      'host-capability': '宿主缺少必需能力',
+      'plugin-delisted': '插件已下架',
+      'advisory-blocked': '安全公告已阻止',
+      'plugin-disabled': '插件已停用',
+      'missing-permissions': '缺少插件权限授权'
+    };
+    return map[reason] || reason || '不可用';
+  }
+
+  function toolSourceLabel(caller) {
+    var sourceMap = { model: '模型', user: '用户', web: '网页', plugin: '插件' };
+    var source = (caller && caller.source) || '';
+    return (sourceMap[source] || source || '未知') + ' · ' + ((caller && caller.client) || '—') + ' · ' + ((caller && caller.userId) || '—');
+  }
+
+  function toolJsonBlock(title, value) {
+    var text = '';
+    try { text = JSON.stringify(value, null, 2); } catch (_) { text = String(value); }
+    if (text === undefined) text = 'null';
+    return h('div', { class: 'code-block' },
+      h('div', { class: 'code-head' }, h('span', { text: title })),
+      h('pre', { class: 'code-text', text: text })
+    );
+  }
+
+  async function refreshTools() {
+    try {
+      await loadTools();
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function requestToolInvocation(pluginId, actionId, rawInput, reason) {
+    var input = {};
+    var text = String(rawInput || '').trim();
+    if (text) {
+      try { input = JSON.parse(text); } catch (_) { toast('工具输入不是合法 JSON', 'error'); return false; }
+    }
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      toast('工具输入必须是 JSON 对象', 'error');
+      return false;
+    }
+    try {
+      var res = await api('POST', '/api/console/capabilities/request', {
+        pluginId: pluginId, actionId: actionId, input: input, reason: reason || ''
+      });
+      toast('已登记待确认调用 ' + ((res && res.invocation && res.invocation.invocationId) || ''), 'success');
+      await loadTools();
+      return true;
+    } catch (err) {
+      toast(err.message, 'error');
+      return false;
+    }
+  }
+
+  async function approveToolInvocation(id, execute) {
+    var base = '/api/console/capabilities/invocations/' + encodeURIComponent(id);
+    try {
+      await api('POST', base + '/approve', {});
+      var executedOk = false;
+      var executedFailed = false;
+      if (execute) {
+        try {
+          state.toolDetail = await api('POST', base + '/execute', {});
+          executedOk = true;
+        } catch (execErr) {
+          try {
+            var detail = await api('GET', base);
+            if (detail && detail.invocation && detail.invocation.status === 'executed') {
+              state.toolDetail = detail;
+              executedOk = true;
+            } else if (detail && detail.invocation && detail.invocation.status === 'failed') {
+              state.toolDetail = detail;
+              executedFailed = true;
+            } else {
+              throw execErr;
+            }
+          } catch (reloadErr) {
+            throw reloadErr === execErr ? execErr : reloadErr;
+          }
+        }
+      }
+      if (executedOk) toast('已批准并执行', 'success');
+      else if (executedFailed) toast('已批准，但工具执行失败', 'error');
+      else toast('已批准', 'success');
+      await loadTools();
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function denyToolInvocation(id) {
+    try {
+      await api('POST', '/api/console/capabilities/invocations/' + encodeURIComponent(id) + '/deny', {});
+      toast('已拒绝该调用', 'success');
+      await loadTools();
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  async function openToolInvocation(id) {
+    try {
+      state.toolDetail = await api('GET', '/api/console/capabilities/invocations/' + encodeURIComponent(id));
+      render();
+    } catch (err) {
+      toast(err.message, 'error');
+    }
+  }
+
+  function renderToolForm(action) {
+    var form = state.toolForm;
+    var textarea = h('textarea', { class: 'input textarea', rows: '4', spellcheck: 'false', 'aria-label': '工具输入 JSON' });
+    textarea.value = form.input;
+    textarea.addEventListener('input', function () { if (state.toolForm) state.toolForm.input = textarea.value; });
+    var reasonInput = h('input', { class: 'input', type: 'text', placeholder: '调用说明（可选）', autocomplete: 'off' });
+    reasonInput.value = form.reason || '';
+    reasonInput.addEventListener('input', function () { if (state.toolForm) state.toolForm.reason = reasonInput.value; });
+    return h('div', { class: 'tool-form' },
+      h('div', { class: 'field' },
+        h('label', { for: 'tool-input-json', text: '输入 JSON（需符合动作 input schema）' }),
+        textarea,
+        h('span', { class: 'help', text: '提交后只登记待确认调用；在「待确认调用」中批准才会执行。' })
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'tool-input-reason', text: '调用说明（可选）' }),
+        reasonInput
+      ),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'spacer' }),
+        h('button', {
+          class: 'btn primary btn-sm', type: 'button', text: '请求调用',
+          onclick: function () {
+            var current = state.toolForm;
+            if (!current) return;
+            requestToolInvocation(action.pluginId, action.actionId, current.input, current.reason).then(function (ok) {
+              if (ok) { state.toolForm = null; render(); }
+            });
+          }
+        })
+      )
+    );
+  }
+
+  function viewTools() {
+    var wrap = h('div', null, pageHead('管理', '工具', '插件清单声明的能力动作（模型无关工具面）：可由控制台或兼容 MCP 的客户端调用，每次调用都需人工确认后才执行。'));
+    if (state.toolsError) wrap.appendChild(h('div', { class: 'notice error', text: state.toolsError }));
+    var data = state.tools;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在读取工具目录…'));
+      return wrap;
+    }
+    var actions = data.actions || [];
+    var invocations = data.invocations || [];
+    var pending = invocations.filter(function (item) { return item.status === 'pending_confirmation'; }).reverse();
+    var recent = invocations.slice().reverse();
+    var endpoint = data.mcpEndpoint || '/mcp';
+
+    wrap.appendChild(h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('h2', { class: 'card-title', text: 'MCP 端点' }),
+        h('span', { class: 'badge ' + (data.mcpEnabled ? 'ok' : 'muted'), text: data.mcpEnabled ? '已启用' : '未启用' })
+      ),
+      h('p', {
+        class: 'card-desc',
+        text: data.mcpEnabled
+          ? '外部 MCP 客户端可通过 POST ' + endpoint + ' 使用 Bearer 令牌（HIVEPOST_MCP_TOKEN）发现并调用下方工具；tools/call 只登记待确认调用，在本页批准后才执行。'
+          : '设置环境变量 HIVEPOST_MCP_TOKEN 并重启服务后，外部 MCP 客户端可通过 POST ' + endpoint + ' 发现并调用下方工具；控制台也可以直接「试运行」登记调用。'
+      }),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '工具 ' + actions.length + ' 个 · 待确认 ' + pending.length + ' 个 · 调用记录 ' + invocations.length + ' 条' }),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '刷新', onclick: refreshTools })
+      )
+    ));
+
+    var pendingCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '待确认调用' }),
+      h('p', { class: 'card-desc', text: '每次工具调用（控制台试运行或 MCP tools/call）都先登记在这里；批准后才会执行，拒绝或过期会清理输入载荷。' })
+    );
+    if (!pending.length) {
+      pendingCard.appendChild(h('div', { class: 'empty', text: '暂无待确认调用。' }));
+    } else {
+      pending.forEach(function (item) {
+        var detail = state.toolDetails && state.toolDetails[item.invocationId];
+        var input = detail && detail.input !== undefined ? detail.input : null;
+        pendingCard.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-icon', text: (item.title || item.actionId || '?').charAt(0) }),
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: item.title || item.actionId }),
+              h('span', { class: 'item-meta', text: item.pluginId + '__' + item.actionId }),
+              h('span', { class: 'badge ' + (item.sideEffect === 'read' ? 'muted' : 'warn'), text: toolSideEffectLabel(item.sideEffect) }),
+              h('span', { class: 'badge accent', text: '待确认' })
+            ),
+            h('p', { class: 'item-desc', text: '调用方：' + toolSourceLabel(item.caller) + ' · 登记 ' + formatTimestamp(item.requestedAtMs) + ' · 过期 ' + formatTimestamp(item.expiresAtMs) }),
+            item.reason ? h('p', { class: 'item-desc', text: '说明：' + item.reason }) : null,
+            input !== null ? toolJsonBlock('输入（' + item.invocationId + '）', input) : h('p', { class: 'help', text: '输入载荷不可用或已清理。' })
+          ),
+          h('div', { class: 'item-actions' },
+            h('button', { class: 'btn primary btn-sm', type: 'button', text: '批准并执行', onclick: function () { approveToolInvocation(item.invocationId, true); } }),
+            h('button', { class: 'btn btn-sm ghost', type: 'button', text: '拒绝', onclick: function () { denyToolInvocation(item.invocationId); } })
+          )
+        ));
+      });
+    }
+    wrap.appendChild(pendingCard);
+
+    var catalogCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '工具目录' }),
+      h('p', { class: 'card-desc', text: '来自已安装插件清单的 actions[]；只有绑定本机应用入口、插件已启用且权限已授予的动作才可执行，MCP 只暴露可用动作。' })
+    );
+    if (!actions.length) {
+      catalogCard.appendChild(h('div', { class: 'empty', text: '已安装插件尚未声明任何可调用动作（actions[]）。' }));
+    }
+    actions.forEach(function (action) {
+      var available = Boolean(action.available);
+      var formOpen = state.toolForm && state.toolForm.pluginId === action.pluginId && state.toolForm.actionId === action.actionId;
+      catalogCard.appendChild(h('div', { class: 'item' },
+        h('div', { class: 'item-icon', text: (action.title || action.actionId || '?').charAt(0) }),
+        h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' },
+            h('h3', { class: 'item-title', text: action.title || action.actionId }),
+            h('span', { class: 'item-meta', text: action.pluginName + ' v' + action.pluginVersion + ' · ' + action.pluginId + '__' + action.actionId }),
+            h('span', { class: 'badge ' + (action.sideEffect === 'read' ? 'muted' : 'warn'), text: toolSideEffectLabel(action.sideEffect) }),
+            available
+              ? h('span', { class: 'badge ok', text: '可用' })
+              : h('span', { class: 'badge muted', text: '不可用：' + toolUnavailableLabel(action.unavailableReason) }),
+            action.permission ? h('span', { class: 'badge', text: '权限 ' + action.permission }) : null
+          ),
+          action.purpose ? h('p', { class: 'item-desc', text: action.purpose }) : null,
+          (action.missingPermissions && action.missingPermissions.length)
+            ? h('p', { class: 'item-desc', text: '缺少已授予权限：' + action.missingPermissions.join('、') })
+            : null,
+          action.confirm ? h('p', { class: 'help', text: '每次调用都需要宿主用户确认后才执行。' }) : null,
+          formOpen ? renderToolForm(action) : null
+        ),
+        h('div', { class: 'item-actions' },
+          available ? h('button', {
+            class: 'btn btn-sm', type: 'button', text: formOpen ? '收起试运行' : '试运行',
+            onclick: function () {
+              if (formOpen) { state.toolForm = null; render(); return; }
+              state.toolForm = { pluginId: action.pluginId, actionId: action.actionId, input: '{}', reason: '' };
+              render();
+            }
+          }) : null
+        )
+      ));
+    });
+    wrap.appendChild(catalogCard);
+
+    var recentCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '调用记录' }),
+      h('p', { class: 'card-desc', text: '最近 50 条能力调用（最新在前）；平台审计只记元信息与摘要，输入/输出正文保存在本机数据目录。' })
+    );
+    if (!recent.length) {
+      recentCard.appendChild(h('div', { class: 'empty', text: '暂无调用记录。' }));
+    } else {
+      var tbody = h('tbody');
+      recent.slice(0, 50).forEach(function (item) {
+        var info = toolStatusInfo(item.status);
+        tbody.appendChild(h('tr', null,
+          h('td', { class: 'mono', text: formatTimestamp(item.requestedAtMs) }),
+          h('td', null,
+            h('div', { text: item.title || item.actionId }),
+            h('div', { class: 'mono', text: item.pluginId + '__' + item.actionId })
+          ),
+          h('td', { text: toolSourceLabel(item.caller) }),
+          h('td', null, h('span', { class: 'badge ' + (item.sideEffect === 'read' ? 'muted' : 'warn'), text: toolSideEffectLabel(item.sideEffect) })),
+          h('td', null, h('span', { class: 'badge ' + info[1], text: info[0] })),
+          h('td', null, h('button', { class: 'btn btn-sm ghost', type: 'button', text: '详情', onclick: function () { openToolInvocation(item.invocationId); } }))
+        ));
+      });
+      recentCard.appendChild(h('div', { class: 'table-wrap' },
+        h('table', { class: 'facts' },
+          h('thead', null, h('tr', null,
+            h('th', { text: '时间' }), h('th', { text: '动作' }), h('th', { text: '调用方' }),
+            h('th', { text: '副作用' }), h('th', { text: '状态' }), h('th', { text: '操作' })
+          )),
+          tbody
+        )
+      ));
+    }
+    wrap.appendChild(recentCard);
+
+    if (state.toolDetail && state.toolDetail.invocation) {
+      var inv = state.toolDetail.invocation;
+      var detailInfo = toolStatusInfo(inv.status);
+      wrap.appendChild(h('section', { class: 'card' },
+        h('h2', { class: 'card-title', text: '调用详情 · ' + inv.invocationId }),
+        h('p', { class: 'card-desc', text: (inv.title || inv.actionId) + ' · ' + inv.pluginId + '__' + inv.actionId + ' · ' + toolSourceLabel(inv.caller) }),
+        h('dl', { class: 'rows' },
+          kvRow('状态', detailInfo[0]),
+          kvRow('副作用', toolSideEffectLabel(inv.sideEffect)),
+          kvRow('需要确认', inv.requiresConfirmation ? '是' : '否'),
+          kvRow('登记时间', formatTimestamp(inv.requestedAtMs)),
+          kvRow('过期时间', formatTimestamp(inv.expiresAtMs)),
+          kvRow('决定时间', inv.decidedAtMs ? formatTimestamp(inv.decidedAtMs) : '—'),
+          kvRow('决定者', inv.decidedBy || '—'),
+          kvRow('执行时间', inv.executedAtMs ? formatTimestamp(inv.executedAtMs) : '—'),
+          kvRow('失败原因', inv.failure || '—'),
+          kvRow('输入摘要', inv.inputSha256 || '—'),
+          kvRow('输出摘要', inv.outputSha256 || '—')
+        ),
+        state.toolDetail.input !== undefined ? toolJsonBlock('输入', state.toolDetail.input) : null,
+        state.toolDetail.output !== undefined ? toolJsonBlock('输出', state.toolDetail.output) : null,
+        h('div', { class: 'card-foot' },
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'btn btn-sm ghost', type: 'button', text: '关闭详情', onclick: function () { state.toolDetail = null; render(); } })
+        )
+      ));
+    }
+    return wrap;
   }
 
   function viewAudit() {

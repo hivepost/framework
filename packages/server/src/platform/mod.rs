@@ -8,6 +8,7 @@ pub mod auth;
 pub mod backup;
 pub mod backup_schedule;
 pub mod backup_status;
+pub mod capability_api;
 pub mod config;
 pub mod console;
 pub mod db;

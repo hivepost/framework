@@ -205,6 +205,8 @@ pub struct PlatformWebState {
     pub app_publisher_registry: Option<std::path::PathBuf>,
     /// 进程内低基数指标（`/metrics`）。
     pub metrics: Arc<super::metrics::Metrics>,
+    /// MCP HTTP 端点（`/mcp`）的本地 Bearer 令牌（`HIVEPOST_MCP_TOKEN`）；为空时不启用。
+    pub mcp_token: Option<String>,
 }
 
 #[derive(Clone, Debug)]
@@ -249,6 +251,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::admin_plugins::routes())
         .merge(super::instance::routes())
         .merge(super::quota::routes())
+        .merge(super::capability_api::routes())
         .merge(super::apps::http::routes())
         .merge(super::apps::lifecycle_http::routes())
         .layer(axum::middleware::from_fn_with_state(
@@ -270,7 +273,8 @@ pub fn router(state: PlatformWebState) -> Router {
             "/api/auth/password-reset/confirm",
             post(password_reset_confirm),
         )
-        .route("/metrics", get(super::metrics::metrics_handler));
+        .route("/metrics", get(super::metrics::metrics_handler))
+        .route("/mcp", post(super::capability_api::mcp_endpoint));
     public
         .merge(protected)
         .layer(axum::middleware::from_fn_with_state(
