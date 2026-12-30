@@ -112,6 +112,8 @@ pub fn console_routes() -> Router<PlatformWebState> {
             post(upgrade_prepare),
         )
         .route("/api/console/updates/upgrade/abort", post(upgrade_abort))
+        .route("/api/console/updates/upgrade/unpack", post(upgrade_unpack))
+        .route("/api/console/updates/upgrade/apply", post(upgrade_apply))
         .route("/api/console/updates/upgrade/stage", post(upgrade_stage))
         .route(
             "/api/console/updates/upgrade/stage/upload",
@@ -848,6 +850,10 @@ struct UpgradeTransaction {
     package_size_bytes: u64,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     staged: Option<StagedPackage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    unpacked: Option<UnpackedPackage>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    applied_at_ms: Option<u64>,
     maintenance_prev_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintenance_prev_message: Option<String>,
@@ -865,6 +871,15 @@ struct StagedPackage {
     entries: u64,
     uncompressed_bytes: u64,
     staged_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct UnpackedPackage {
+    dir: String,
+    entries: u64,
+    bytes: u64,
+    unpacked_at_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -983,6 +998,8 @@ fn upgrade_view(data_dir: &Path) -> Value {
                 "rollbackPointId": tx.rollback_point_id,
                 "packageSizeBytes": tx.package_size_bytes,
                 "staged": tx.staged,
+                "unpacked": tx.unpacked,
+                "appliedAtMs": tx.applied_at_ms,
                 "startedAtMs": tx.started_at_ms,
                 "updatedAtMs": tx.updated_at_ms,
             },
@@ -1168,13 +1185,21 @@ async fn prepare_upgrade_inner(
     keys: &[String],
     now_ms: u64,
 ) -> Result<(ExecutedCheck, UpgradeTransaction), PrepareFailure> {
-    // 升级锁：已有升级事务（准备中或已就绪）时拒绝并发准备。
+    // 升级锁：已有升级事务（准备中/已暂存/已应用待重启）时拒绝并发准备；
+    // 上一轮已 applied（应用并健康检查通过）的事务在此收尾清理，允许开始新的升级准备。
     if upgrade_tx_path(&state.data_dir).exists() {
-        return Err(PrepareFailure::plain(fail_code(
-            "upgrade.in-progress",
-            StatusCode::CONFLICT,
-            "已有进行中的升级准备；请先取消或完成当前升级事务",
-        )));
+        match read_upgrade_tx(&state.data_dir) {
+            Ok(Some(existing)) if existing.stage == "applied" => {
+                remove_upgrade_tx(&state.data_dir);
+            }
+            _ => {
+                return Err(PrepareFailure::plain(fail_code(
+                    "upgrade.in-progress",
+                    StatusCode::CONFLICT,
+                    "已有进行中的升级准备；请先取消或完成当前升级事务",
+                )));
+            }
+        }
     }
     // 重新取清单并完成 4A 全量门控（验签、通道/平台、降级/来源版本、站点 schema、扩展兼容）。
     let raw_value = resolve_manifest_value(inline_manifest)
@@ -1220,6 +1245,8 @@ async fn prepare_upgrade_inner(
         package_url: evaluated.manifest.package.url.clone(),
         package_size_bytes: evaluated.manifest.package.size_bytes,
         staged: None,
+        unpacked: None,
+        applied_at_ms: None,
         maintenance_prev_enabled: prev_enabled,
         maintenance_prev_message: prev_message.clone(),
         started_at_ms: now_ms,
@@ -1342,7 +1369,15 @@ async fn upgrade_abort(
             "恢复维护状态失败",
         );
     }
+    if tx.stage == "applied" {
+        return json_error(
+            StatusCode::CONFLICT,
+            "upgrade.state",
+            "升级包已应用到站点，如需回退请使用升级回滚点恢复",
+        );
+    }
     let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
+    let removed_unpacked = remove_unpacked_package(&state.data_dir, &tx.to_version);
     remove_upgrade_tx(&state.data_dir);
     audit_upgrade(
         &state,
@@ -1357,6 +1392,7 @@ async fn upgrade_abort(
             "toVersion": tx.to_version,
             "rollbackPointId": tx.rollback_point_id,
             "stagedRemoved": removed_staged,
+            "unpackedRemoved": removed_unpacked,
             "maintenanceRestored": true,
         }),
     )
@@ -1774,6 +1810,12 @@ fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(Sha256::digest(bytes))
 }
 
+fn random_hex_suffix(bytes: usize) -> String {
+    let mut raw = vec![0u8; bytes];
+    OsRng.fill_bytes(&mut raw);
+    hex::encode(raw)
+}
+
 struct PackageZipSummary {
     entries: u64,
     uncompressed_bytes: u64,
@@ -1813,8 +1855,23 @@ fn validate_zip_entry_name(name: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// 校验发行包 ZIP 结构（防路径穿越、防压缩炸弹、拒绝用户数据/配置与 ZIP64）。
-fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
+#[derive(Debug, Clone)]
+struct ZipEntryMeta {
+    name: String,
+    method: u16,
+    comp_size: usize,
+    uncomp_size: u64,
+    crc32: u32,
+    data_offset: usize,
+}
+
+struct PackageZip {
+    entries: Vec<ZipEntryMeta>,
+    summary: PackageZipSummary,
+}
+
+/// 解析发行包 ZIP（防路径穿越、防压缩炸弹、拒绝用户数据/配置与 ZIP64）。
+fn parse_package_zip(bytes: &[u8]) -> Result<PackageZip, String> {
     const EOCD_SIG: u32 = 0x0605_4b50;
     const CENTRAL_SIG: u32 = 0x0201_4b50;
     const LOCAL_SIG: u32 = 0x0403_4b50;
@@ -1867,6 +1924,7 @@ fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
     let mut names: BTreeSet<String> = BTreeSet::new();
     let mut has_version = false;
     let mut has_binary = false;
+    let mut entries: Vec<ZipEntryMeta> = Vec::with_capacity(entries_total as usize);
     for _ in 0..entries_total {
         if cursor + 46 > cd_end {
             return Err("ZIP 中央目录条目不完整".to_string());
@@ -1875,6 +1933,7 @@ fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
             return Err("ZIP 中央目录条目标记非法".to_string());
         }
         let method = read_u16_le(bytes, cursor + 10).unwrap_or(0xffff);
+        let crc32 = read_u32_le(bytes, cursor + 16).unwrap_or(0);
         let comp_size = read_u32_le(bytes, cursor + 20).unwrap_or(u32::MAX) as u64;
         let uncomp_size = read_u32_le(bytes, cursor + 24).unwrap_or(u32::MAX) as u64;
         let name_len = read_u16_le(bytes, cursor + 28).unwrap_or(0) as usize;
@@ -1904,8 +1963,9 @@ fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
             return Err("ZIP 使用不支持的压缩方式".to_string());
         }
         let name = std::str::from_utf8(&bytes[name_start..name_end])
-            .map_err(|_| "ZIP 条目名不是合法 UTF-8".to_string())?;
-        validate_zip_entry_name(name)?;
+            .map_err(|_| "ZIP 条目名不是合法 UTF-8".to_string())?
+            .to_string();
+        validate_zip_entry_name(&name)?;
         if !names.insert(name.to_ascii_lowercase()) {
             return Err("ZIP 含重复条目名".to_string());
         }
@@ -1914,6 +1974,20 @@ fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
         };
         if local_end > len || read_u32_le(bytes, local_offset) != Some(LOCAL_SIG) {
             return Err("ZIP 本地文件头非法".to_string());
+        }
+        let local_name_len = read_u16_le(bytes, local_offset + 26).unwrap_or(0) as usize;
+        let local_extra_len = read_u16_le(bytes, local_offset + 28).unwrap_or(0) as usize;
+        let Some(data_offset) = local_end
+            .checked_add(local_name_len)
+            .and_then(|value| value.checked_add(local_extra_len))
+        else {
+            return Err("ZIP 本地文件头非法".to_string());
+        };
+        let Some(data_end) = data_offset.checked_add(comp_size as usize) else {
+            return Err("ZIP 条目数据越界".to_string());
+        };
+        if data_end > len {
+            return Err("ZIP 条目数据越界".to_string());
         }
         if name == "VERSION" {
             has_version = true;
@@ -1928,6 +2002,9 @@ fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
             if name.starts_with(user_dir) && name != user_dir {
                 return Err("更新包不得包含用户数据目录内容".to_string());
             }
+        }
+        if name.starts_with("updates/") {
+            return Err("更新包不得包含 updates/ 目录内容".to_string());
         }
         if !name.ends_with('/') {
             if uncomp_size > MAX_ZIP_ENTRY_BYTES {
@@ -1946,15 +2023,107 @@ fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
                 .filter(|value| *value <= MAX_ZIP_UNCOMPRESSED_BYTES)
                 .ok_or_else(|| "ZIP 解压总大小超过上限".to_string())?;
         }
+        entries.push(ZipEntryMeta {
+            name,
+            method,
+            comp_size: comp_size as usize,
+            uncomp_size,
+            crc32,
+            data_offset,
+        });
         cursor = next;
     }
     if !has_version || !has_binary {
         return Err("更新包缺少 VERSION 或 hivepost-server 程序".to_string());
     }
-    Ok(PackageZipSummary {
+    let summary = PackageZipSummary {
         entries: u64::from(entries_total),
         uncompressed_bytes: total_uncompressed,
-    })
+    };
+    Ok(PackageZip { entries, summary })
+}
+
+fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
+    parse_package_zip(bytes).map(|zip| zip.summary)
+}
+
+fn crc32_ieee(data: &[u8]) -> u32 {
+    let mut crc: u32 = 0xffff_ffff;
+    for byte in data {
+        crc ^= u32::from(*byte);
+        for _ in 0..8 {
+            if crc & 1 == 1 {
+                crc = (crc >> 1) ^ 0xedb8_8320;
+            } else {
+                crc >>= 1;
+            }
+        }
+    }
+    !crc
+}
+
+/// 解出 ZIP 内全部文件（不写盘）：校验压缩数据长度、解压大小与 CRC-32。
+fn extract_package_entries(bytes: &[u8]) -> Result<Vec<(String, Vec<u8>)>, String> {
+    let zip = parse_package_zip(bytes)?;
+    let mut out: Vec<(String, Vec<u8>)> = Vec::new();
+    let mut total_bytes: u64 = 0;
+    for entry in &zip.entries {
+        if entry.name.ends_with('/') {
+            continue;
+        }
+        let comp = &bytes[entry.data_offset..entry.data_offset + entry.comp_size];
+        let data = if entry.method == 0 {
+            if comp.len() as u64 != entry.uncomp_size {
+                return Err("ZIP 条目的存储大小与声明不一致".to_string());
+            }
+            comp.to_vec()
+        } else {
+            let mut decoder = flate2::read::DeflateDecoder::new(comp);
+            let mut out_bytes = Vec::new();
+            let mut buf = [0u8; 16 * 1024];
+            loop {
+                let read = decoder
+                    .read(&mut buf)
+                    .map_err(|_| format!("ZIP 条目解压失败（{}）", entry.name))?;
+                if read == 0 {
+                    break;
+                }
+                out_bytes.extend_from_slice(&buf[..read]);
+                if out_bytes.len() as u64 > entry.uncomp_size {
+                    return Err("ZIP 条目解压结果超过声明大小".to_string());
+                }
+            }
+            out_bytes
+        };
+        if data.len() as u64 != entry.uncomp_size {
+            return Err("ZIP 条目解压大小与声明不一致".to_string());
+        }
+        if crc32_ieee(&data) != entry.crc32 {
+            return Err("ZIP 条目 CRC-32 校验失败".to_string());
+        }
+        total_bytes = total_bytes
+            .checked_add(data.len() as u64)
+            .filter(|value| *value <= MAX_ZIP_UNCOMPRESSED_BYTES)
+            .ok_or_else(|| "ZIP 解压总大小超过上限".to_string())?;
+        out.push((entry.name.clone(), data));
+    }
+    Ok(out)
+}
+
+fn remove_unpacked_package(data_dir: &Path, version: &str) -> bool {
+    if version.is_empty()
+        || version.len() > 32
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return false;
+    }
+    let Some(root) = site_backup::site_root_from_data_dir(data_dir) else {
+        return false;
+    };
+    let dir = root.join("updates/unpacked").join(version);
+    dir.is_dir() && fs::remove_dir_all(&dir).is_ok()
 }
 
 fn write_staged_package(dir: &Path, bytes: &[u8]) -> Result<(), String> {
@@ -2306,6 +2475,648 @@ async fn stage_upgrade_package(
     )
     .await;
     Json(full_view(state, &channel, &keys, &stored)).into_response()
+}
+
+/* -------------------- 更新包解包校验与应用（4C-3） -------------------- */
+
+fn package_rel_path(rel: &str) -> Result<PathBuf, String> {
+    validate_zip_entry_name(rel)?;
+    let mut out = PathBuf::new();
+    for part in rel.split('/') {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+fn is_protected_site_path(rel: &str) -> bool {
+    rel == "config/hivepost.json"
+        || rel.starts_with("data/")
+        || rel == "data"
+        || rel.starts_with("backups/")
+        || rel == "backups"
+        || rel.starts_with("logs/")
+        || rel == "logs"
+        || rel.starts_with("updates/")
+        || rel == "updates"
+}
+
+async fn unpack_fail(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    tx: Option<&UpgradeTransaction>,
+    failure: CheckFailure,
+) -> Response {
+    audit_upgrade(
+        state,
+        session,
+        request_ctx,
+        AUDIT_UPGRADE_START,
+        "failure",
+        json!({
+            "stage": "unpacking",
+            "op": "unpack",
+            "code": failure.code,
+            "toVersion": tx.map(|value| value.to_version.as_str()),
+            "rollbackPointId": tx.and_then(|value| value.rollback_point_id.clone()),
+        }),
+    )
+    .await;
+    json_error(failure.status, failure.code, failure.message)
+}
+
+async fn upgrade_unpack(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if !body.iter().all(|value| value.is_ascii_whitespace())
+        && serde_json::from_slice::<EmptyRequest>(&body).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update.request",
+            "解包更新包不接受未知字段（请求体为 {} 或空）",
+        );
+    }
+    let _guard = match UpgradeOpGuard::acquire() {
+        Ok(guard) => guard,
+        Err(failure) => return json_error(failure.status, failure.code, failure.message),
+    };
+    let tx = match read_upgrade_tx(&state.data_dir) {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "upgrade.none",
+                "当前没有进行中的升级准备",
+            )
+        }
+        Err(message) => return json_error(StatusCode::CONFLICT, "upgrade.transaction", message),
+    };
+    if tx.stage != "package-staged" {
+        return unpack_fail(
+            &state,
+            &session,
+            &request_ctx,
+            Some(&tx),
+            fail_code(
+                "upgrade.state",
+                StatusCode::CONFLICT,
+                format!("当前升级事务处于 {}，尚不能解包校验", tx.stage),
+            ),
+        )
+        .await;
+    }
+    if tx.to_version.is_empty()
+        || tx.to_version.len() > 32
+        || tx.to_version.starts_with('.')
+        || tx.to_version.ends_with('.')
+        || !tx
+            .to_version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return unpack_fail(
+            &state,
+            &session,
+            &request_ctx,
+            Some(&tx),
+            fail_code(
+                "upgrade.transaction",
+                StatusCode::CONFLICT,
+                "升级事务目标版本非法",
+            ),
+        )
+        .await;
+    }
+    let Some(root) = site_backup::site_root_from_data_dir(&state.data_dir) else {
+        return unpack_fail(
+            &state,
+            &session,
+            &request_ctx,
+            Some(&tx),
+            fail_code(
+                "upgrade.config",
+                StatusCode::CONFLICT,
+                "升级解包仅支持站点目录模式",
+            ),
+        )
+        .await;
+    };
+    let staged_file = root
+        .join("updates/staging")
+        .join(&tx.to_version)
+        .join("package.zip");
+    let bytes = match fs::read(&staged_file) {
+        Ok(bytes) => bytes,
+        Err(_) => {
+            return unpack_fail(
+                &state,
+                &session,
+                &request_ctx,
+                Some(&tx),
+                fail_code(
+                    "upgrade.state",
+                    StatusCode::CONFLICT,
+                    "暂存更新包文件缺失，请重新暂存",
+                ),
+            )
+            .await
+        }
+    };
+    if sha256_hex(&bytes) != tx.sha256 {
+        return unpack_fail(
+            &state,
+            &session,
+            &request_ctx,
+            Some(&tx),
+            fail_code(
+                "upgrade.package-hash",
+                StatusCode::CONFLICT,
+                "暂存更新包摘要与升级事务不一致（文件可能被替换）",
+            ),
+        )
+        .await;
+    }
+    let entries = match extract_package_entries(&bytes) {
+        Ok(entries) => entries,
+        Err(message) => {
+            return unpack_fail(
+                &state,
+                &session,
+                &request_ctx,
+                Some(&tx),
+                fail_code(
+                    "upgrade.package",
+                    StatusCode::CONFLICT,
+                    format!("解包更新包失败：{message}"),
+                ),
+            )
+            .await
+        }
+    };
+    // 资产/清单校验：VERSION 与目标版本一致、内置插件清单、示例配置与主题 JSON 合法。
+    let mut version_ok = false;
+    let mut plugin_manifests: Vec<(String, String)> = Vec::new();
+    let mut json_checks: Vec<(String, String)> = Vec::new();
+    for (rel, data) in &entries {
+        if rel == "VERSION" {
+            let text = String::from_utf8_lossy(data);
+            if text.trim().is_empty() || !text.contains(&tx.to_version) {
+                return unpack_fail(
+                    &state,
+                    &session,
+                    &request_ctx,
+                    Some(&tx),
+                    fail_code(
+                        "upgrade.package",
+                        StatusCode::CONFLICT,
+                        "更新包 VERSION 与目标版本不一致",
+                    ),
+                )
+                .await;
+            }
+            version_ok = true;
+        } else if let Some(rest) = rel.strip_prefix("plugins/") {
+            if let Some((_, tail)) = rest.split_once('/') {
+                if tail == "plugin.json" {
+                    plugin_manifests.push((rel.clone(), String::from_utf8_lossy(data).to_string()));
+                }
+            }
+        } else if rel == "config/hivepost.example.json"
+            || (rel.starts_with("themes/") && rel.ends_with("/theme.json"))
+        {
+            json_checks.push((rel.clone(), String::from_utf8_lossy(data).to_string()));
+        }
+    }
+    if !version_ok {
+        return unpack_fail(
+            &state,
+            &session,
+            &request_ctx,
+            Some(&tx),
+            fail_code(
+                "upgrade.package",
+                StatusCode::CONFLICT,
+                "更新包缺少 VERSION 文件",
+            ),
+        )
+        .await;
+    }
+    for (rel, text) in &plugin_manifests {
+        if hivepost_core::manifest::Manifest::from_json_str(text).is_err() {
+            return unpack_fail(
+                &state,
+                &session,
+                &request_ctx,
+                Some(&tx),
+                fail_code(
+                    "upgrade.package",
+                    StatusCode::CONFLICT,
+                    format!("更新包内置插件清单非法（{rel}）"),
+                ),
+            )
+            .await;
+        }
+    }
+    for (rel, text) in &json_checks {
+        if serde_json::from_str::<Value>(text).is_err() {
+            return unpack_fail(
+                &state,
+                &session,
+                &request_ctx,
+                Some(&tx),
+                fail_code(
+                    "upgrade.package",
+                    StatusCode::CONFLICT,
+                    format!("更新包示例配置或主题 JSON 非法（{rel}）"),
+                ),
+            )
+            .await;
+        }
+    }
+    // 原子解包到 updates/unpacked/<version>/：先写临时目录再替换。
+    let unpack_root = root.join("updates/unpacked");
+    let tmp_dir = unpack_root.join(format!(".tmp-{}-{}", tx.to_version, random_hex_suffix(3)));
+    let final_dir = unpack_root.join(&tx.to_version);
+    let write_result = (|| -> Result<u64, String> {
+        fs::create_dir_all(&tmp_dir).map_err(|e| format!("创建解包目录失败：{e}"))?;
+        let mut total: u64 = 0;
+        for (rel, data) in &entries {
+            let target = tmp_dir.join(package_rel_path(rel)?);
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent).map_err(|e| format!("创建解包子目录失败：{e}"))?;
+            }
+            fs::write(&target, data).map_err(|e| format!("写入解包文件失败（{rel}）：{e}"))?;
+            total = total.saturating_add(data.len() as u64);
+        }
+        if final_dir.exists() {
+            fs::remove_dir_all(&final_dir).map_err(|e| format!("清理旧解包目录失败：{e}"))?;
+        }
+        fs::rename(&tmp_dir, &final_dir).map_err(|e| format!("提交解包目录失败：{e}"))?;
+        Ok(total)
+    })();
+    let unpacked_bytes = match write_result {
+        Ok(bytes) => bytes,
+        Err(message) => {
+            let _ = fs::remove_dir_all(&tmp_dir);
+            let _ = fs::remove_dir_all(&final_dir);
+            return unpack_fail(
+                &state,
+                &session,
+                &request_ctx,
+                Some(&tx),
+                fail_code("upgrade.unpack", StatusCode::INTERNAL_SERVER_ERROR, message),
+            )
+            .await;
+        }
+    };
+    let unpacked_at_ms = site_backup::now_unix_ms();
+    let mut next = tx.clone();
+    next.stage = "package-unpacked".to_string();
+    next.updated_at_ms = unpacked_at_ms;
+    next.unpacked = Some(UnpackedPackage {
+        dir: format!("updates/unpacked/{}", tx.to_version),
+        entries: entries.len() as u64,
+        bytes: unpacked_bytes,
+        unpacked_at_ms,
+    });
+    if write_private_upgrade_tx(&state.data_dir, &next).is_err() {
+        let _ = fs::remove_dir_all(&final_dir);
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upgrade.io",
+            "写入升级事务文件失败，已清理解包目录",
+        );
+    }
+    let stored = load_state(&state.data_dir);
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    audit_upgrade(
+        &state,
+        &session,
+        &request_ctx,
+        AUDIT_UPGRADE_START,
+        "success",
+        json!({
+            "stage": "package-unpacked",
+            "op": "unpack",
+            "toVersion": next.to_version,
+            "sha256": next.sha256,
+            "rollbackPointId": next.rollback_point_id,
+            "entries": entries.len() as u64,
+            "bytes": unpacked_bytes,
+            "plugins": plugin_manifests.len(),
+        }),
+    )
+    .await;
+    Json(full_view(&state, &channel, &keys, &stored)).into_response()
+}
+
+fn write_upgrade_file(target: &Path, bytes: &[u8]) -> Result<(), String> {
+    let Some(parent) = target.parent() else {
+        return Err("目标文件路径非法".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建目录失败：{e}"))?;
+    let name = target
+        .file_name()
+        .and_then(|value| value.to_str())
+        .unwrap_or("file");
+    let tmp = target.with_file_name(format!(".hp-upgrade-{}.tmp", name));
+    fs::write(&tmp, bytes).map_err(|e| format!("写入升级文件失败：{e}"))?;
+    if fs::rename(&tmp, target).is_ok() {
+        return Ok(());
+    }
+    // Windows 上运行中的程序可能无法直接覆盖：先改名旧文件再落位新文件（旧文件尽力清理）。
+    if target.exists() {
+        let old = target.with_file_name(format!(".{}.old-{}", name, site_backup::now_unix_ms()));
+        fs::rename(target, &old).map_err(|_| {
+            let _ = fs::remove_file(&tmp);
+            "替换目标文件失败".to_string()
+        })?;
+        if fs::rename(&tmp, target).is_err() {
+            let _ = fs::rename(&old, target);
+            let _ = fs::remove_file(&tmp);
+            return Err("替换目标文件失败".to_string());
+        }
+        let _ = fs::remove_file(&old);
+        return Ok(());
+    }
+    let _ = fs::remove_file(&tmp);
+    Err("替换目标文件失败".to_string())
+}
+
+/// 应用后的健康检查：站点配置/状态可读、模板与插件清单合法、宿主健康检查无 error。
+async fn post_apply_health(state: &PlatformWebState) -> Result<(), String> {
+    let Some(root) = site_backup::site_root_from_data_dir(&state.data_dir) else {
+        return Err("站点目录不可用".to_string());
+    };
+    let layout = hivepost_host::site::SiteLayout::new(root.clone());
+    match hivepost_host::site::SiteConfig::load(&layout) {
+        Ok(Some(_)) => {}
+        _ => return Err("站点配置缺失或损坏".to_string()),
+    }
+    if hivepost_host::site_upgrade::load_site_state(&layout).is_err() {
+        return Err("站点状态文件损坏".to_string());
+    }
+    let plugins_dir = root.join("plugins");
+    if plugins_dir.is_dir() {
+        if let Ok(children) = fs::read_dir(&plugins_dir) {
+            for child in children.filter_map(|entry| entry.ok()) {
+                let manifest_path = child.path().join("plugin.json");
+                if manifest_path.is_file()
+                    && hivepost_core::manifest::Manifest::from_file(&manifest_path).is_err()
+                {
+                    return Err("已安装插件清单校验失败".to_string());
+                }
+            }
+        }
+    }
+    let themes_dir = root.join("themes");
+    if themes_dir.is_dir() {
+        if let Ok(children) = fs::read_dir(&themes_dir) {
+            for child in children.filter_map(|entry| entry.ok()) {
+                let manifest_path = child.path().join("theme.json");
+                if manifest_path.is_file() {
+                    let text = fs::read_to_string(&manifest_path)
+                        .map_err(|_| "主题清单不可读".to_string())?;
+                    serde_json::from_str::<Value>(&text)
+                        .map_err(|_| "主题清单 JSON 非法".to_string())?;
+                }
+            }
+        }
+    }
+    let health = super::console::collect_site_health(state).await;
+    if health.get("status").and_then(Value::as_str) == Some("error") {
+        return Err("站点健康检查存在异常项".to_string());
+    }
+    Ok(())
+}
+
+async fn apply_fail(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    tx: &UpgradeTransaction,
+    message: &str,
+) -> Response {
+    // 自动回滚到升级准备时创建的升级回滚点，并清理事务与升级产物。
+    let rollback_point_id = tx.rollback_point_id.clone().unwrap_or_default();
+    let rollback_result = if rollback_point_id.is_empty() {
+        Err("缺少升级回滚点".to_string())
+    } else {
+        super::rollback_points::restore_point_for_upgrade(state, &rollback_point_id)
+            .await
+            .map_err(|error| error.message)
+    };
+    // 回滚点恢复会还原其捕获的维护状态；这里以升级事务记录的准备前状态为准。
+    let _ = super::console::set_maintenance_status(
+        &state.data_dir,
+        tx.maintenance_prev_enabled,
+        tx.maintenance_prev_message.clone(),
+    );
+    let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
+    let removed_unpacked = remove_unpacked_package(&state.data_dir, &tx.to_version);
+    remove_upgrade_tx(&state.data_dir);
+    let rolled_back = rollback_result.is_ok();
+    if rolled_back {
+        super::rollback_points::audit_rollback(
+            state,
+            session,
+            request_ctx,
+            "success",
+            json!({
+                "op": "restore",
+                "pointId": rollback_point_id,
+                "auto": true,
+                "reason": "upgrade.apply-failed",
+            }),
+        )
+        .await;
+    }
+    audit_upgrade(
+        state,
+        session,
+        request_ctx,
+        AUDIT_UPGRADE_FAIL,
+        "success",
+        json!({
+            "reason": "apply-failed",
+            "stage": "apply",
+            "toVersion": tx.to_version,
+            "rollbackPointId": tx.rollback_point_id,
+            "rolledBack": rolled_back,
+            "stagedRemoved": removed_staged,
+            "unpackedRemoved": removed_unpacked,
+        }),
+    )
+    .await;
+    let detail = if rolled_back {
+        format!("{message}；已自动回滚到升级回滚点 {rollback_point_id}")
+    } else {
+        format!("{message}；自动回滚失败，请手动使用升级回滚点恢复")
+    };
+    json_error(
+        StatusCode::INTERNAL_SERVER_ERROR,
+        "upgrade.apply-failed",
+        detail,
+    )
+}
+
+async fn upgrade_apply(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if !body.iter().all(|value| value.is_ascii_whitespace())
+        && serde_json::from_slice::<EmptyRequest>(&body).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update.request",
+            "应用更新包不接受未知字段（请求体为 {} 或空）",
+        );
+    }
+    let _guard = match UpgradeOpGuard::acquire() {
+        Ok(guard) => guard,
+        Err(failure) => return json_error(failure.status, failure.code, failure.message),
+    };
+    let tx = match read_upgrade_tx(&state.data_dir) {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "upgrade.none",
+                "当前没有进行中的升级准备",
+            )
+        }
+        Err(message) => return json_error(StatusCode::CONFLICT, "upgrade.transaction", message),
+    };
+    if tx.stage != "package-unpacked" {
+        return json_error(
+            StatusCode::CONFLICT,
+            "upgrade.state",
+            format!("当前升级事务处于 {}，尚不能应用到站点", tx.stage),
+        );
+    }
+    let Some(root) = site_backup::site_root_from_data_dir(&state.data_dir) else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "upgrade.config",
+            "升级应用仅支持站点目录模式",
+        );
+    };
+    let unpacked_dir = root.join("updates/unpacked").join(&tx.to_version);
+    if !unpacked_dir.is_dir() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "upgrade.state",
+            "解包目录缺失，请重新解包更新包",
+        );
+    }
+    // 收集解包文件并应用（跳过受保护的用户数据/配置路径）。
+    let mut rel_files: Vec<String> = Vec::new();
+    fn walk_unpacked(dir: &Path, prefix: &str, out: &mut Vec<String>) -> Result<(), String> {
+        let mut children: Vec<PathBuf> = fs::read_dir(dir)
+            .map_err(|e| format!("读取解包目录失败：{e}"))?
+            .filter_map(|entry| entry.ok().map(|value| value.path()))
+            .collect();
+        children.sort();
+        for path in children {
+            let name = path
+                .file_name()
+                .and_then(|value| value.to_str())
+                .ok_or_else(|| "解包文件名为非法 UTF-8".to_string())?
+                .to_string();
+            let rel = if prefix.is_empty() {
+                name
+            } else {
+                format!("{prefix}/{name}")
+            };
+            let meta =
+                fs::symlink_metadata(&path).map_err(|e| format!("读取解包文件信息失败：{e}"))?;
+            if meta.is_dir() {
+                walk_unpacked(&path, &rel, out)?;
+            } else if meta.is_file() {
+                out.push(rel);
+            }
+        }
+        Ok(())
+    }
+    if let Err(message) = walk_unpacked(&unpacked_dir, "", &mut rel_files) {
+        return apply_fail(&state, &session, &request_ctx, &tx, &message).await;
+    }
+    let mut files_applied: u64 = 0;
+    let mut files_skipped: u64 = 0;
+    for rel in &rel_files {
+        if is_protected_site_path(rel) {
+            files_skipped += 1;
+            continue;
+        }
+        let source = unpacked_dir.join(package_rel_path(rel).unwrap_or_default());
+        let data = match fs::read(&source) {
+            Ok(data) => data,
+            Err(_) => {
+                return apply_fail(&state, &session, &request_ctx, &tx, "读取解包文件失败").await
+            }
+        };
+        let target = root.join(package_rel_path(rel).unwrap_or_default());
+        if let Err(message) = write_upgrade_file(&target, &data) {
+            return apply_fail(&state, &session, &request_ctx, &tx, &message).await;
+        }
+        files_applied += 1;
+    }
+    if let Err(message) = post_apply_health(&state).await {
+        return apply_fail(&state, &session, &request_ctx, &tx, &message).await;
+    }
+    // 成功：进入 applied（待重启生效），还原维护模式，清理升级产物并审计成功。
+    let applied_at_ms = site_backup::now_unix_ms();
+    let mut next = tx.clone();
+    next.stage = "applied".to_string();
+    next.updated_at_ms = applied_at_ms;
+    next.applied_at_ms = Some(applied_at_ms);
+    if write_private_upgrade_tx(&state.data_dir, &next).is_err() {
+        return apply_fail(&state, &session, &request_ctx, &tx, "写入升级事务文件失败").await;
+    }
+    let _ = remove_staged_package(&state.data_dir, &tx.to_version);
+    let _ = remove_unpacked_package(&state.data_dir, &tx.to_version);
+    let _ = super::console::set_maintenance_status(
+        &state.data_dir,
+        tx.maintenance_prev_enabled,
+        tx.maintenance_prev_message.clone(),
+    );
+    audit_upgrade(
+        &state,
+        &session,
+        &request_ctx,
+        "system.upgrade.success",
+        "success",
+        json!({
+            "stage": "applied",
+            "fromVersion": tx.from_version,
+            "toVersion": tx.to_version,
+            "sha256": tx.sha256,
+            "keyFingerprint": tx.key_fingerprint,
+            "rollbackPointId": tx.rollback_point_id,
+            "filesApplied": files_applied,
+            "filesSkipped": files_skipped,
+            "restartPending": true,
+        }),
+    )
+    .await;
+    let stored = load_state(&state.data_dir);
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    Json(full_view(&state, &channel, &keys, &stored)).into_response()
 }
 
 #[cfg(test)]

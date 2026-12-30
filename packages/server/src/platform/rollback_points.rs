@@ -955,6 +955,14 @@ fn apply_files(site: &Path, entries: &[FileEntry]) -> Result<usize, String> {
     Ok(removed)
 }
 
+/// 升级应用失败时的自动回滚入口（复用回滚点恢复逻辑；调用方负责清除升级事务与审计）。
+pub(crate) async fn restore_point_for_upgrade(
+    state: &PlatformWebState,
+    point_id: &str,
+) -> Result<(), RollbackError> {
+    restore_point_inner(state, point_id).await.map(|_| ())
+}
+
 /* -------------------- HTTP 处理器 -------------------- */
 
 #[derive(Debug, Deserialize, Default)]

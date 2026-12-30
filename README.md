@@ -203,6 +203,28 @@ non-instance-admins.
   "Download and stage package", an offline package file picker and staged package details;
   unpacking, replacement, restart switching and health checks arrive in 4C-3.
 
+- Update unpack, apply and auto-rollback (upgrade system stage 4C-3):
+  `POST /api/console/updates/upgrade/unpack` extracts the staged package (stored and
+  deflate entries, decompressed size and CRC-32 verified) into
+  `updates/unpacked/<version>/`, re-checks the staged file SHA-256 against the
+  transaction, and validates package assets (`VERSION` must contain the target version,
+  built-in `plugins/*/plugin.json` manifests parse, sample config and theme JSON parse,
+  no `updates/`, `data/`, `backups/`, `logs/` or `config/hivepost.json` entries). `POST
+  /api/console/updates/upgrade/apply` copies unpacked files over the site (protected
+  paths `config/hivepost.json`, `data/`, `backups/`, `logs/`, `updates/` are skipped;
+  binaries are swapped with a rename fallback so a running executable can be replaced),
+  then runs post-apply health checks (site config/state load, installed plugin manifests
+  and theme JSON parse, host site health has no error). On success the transaction moves
+  to `applied` (restart pending), maintenance returns to its pre-upgrade state, staging
+  and unpacked directories are removed, and `system.upgrade.success` is audited. On any
+  failure the host automatically restores the upgrade rollback point
+  (`rollback_points::restore_point_for_upgrade`), clears the transaction, audits
+  `system.upgrade.fail` (`reason: apply-failed`) plus `system.upgrade.rollback`
+  (`op: restore`, `auto: true`), and returns `upgrade.apply-failed`. An `applied`
+  transaction rejects abort (`409 upgrade.state`) and is finalized automatically when the
+  next upgrade preparation starts. Console → System → Updates adds "Unpack and verify",
+  "Apply to site" and an applied/restart-pending notice. Restart switching arrives in 4D.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -430,6 +452,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **升级准备与自动升级回滚点（升级系统 4C-1）**：`POST /api/console/updates/upgrade/prepare` 先重新执行 4A 全量门控（验签、通道/平台、降级、`minFromVersion`、站点 schema 区间/超前、已安装扩展兼容），再原子占位升级锁与事务文件 `data/ops/upgrade-transaction.json`（`create_new`、0600；schema 1：令牌、阶段、版本、包哈希、密钥指纹、准备前维护状态），自动开启维护模式（`站点正在升级，请稍候。`）并在下载/应用任何内容之前自动创建 `trigger: "upgrade"` 回滚点。已有升级事务返回 `409 upgrade.in-progress`；扩展不兼容返回 `409 update.incompatible` 并附 `blockers`；已是最新返回 `409 upgrade.not-available`；创建回滚点或切换维护模式失败会完整撤销准备（删除事务文件、恢复维护状态）。审计 `system.upgrade.start`（成功/失败，含阶段与元信息）与 `system.upgrade.rollback`（`op: create`、`trigger: upgrade`）。`POST /api/console/updates/upgrade/abort` 恢复准备前的维护状态（开关与自定义文案）、清除事务文件并保留已创建的升级回滚点；审计 `system.upgrade.fail`（`reason: aborted`，无进行中事务时返回 `409 upgrade.none`）。`GET /api/console/updates` 内嵌 `upgrade: { inProgress, transaction }`（不回显令牌）。控制台「系统 → 更新」新增「升级准备」卡（目标版本、升级回滚点、取消按钮），可用更新时提供「开始升级准备（自动创建回滚点）」；下载、暂存、应用、重启切换与健康检查留待 4C 下一切片。
 
 **更新包 staging（升级系统 4C-2）**：`POST /api/console/updates/upgrade/stage` 从升级事务记录的 `package.url` 下载更新包，`POST /api/console/updates/upgrade/stage/upload` 上传离线更新包（`Content-Type: application/zip`，该路由与备份导入是仅有的两个 zip 例外）；两者要求事务处于 `rollback-point-ready`，严格校验包大小（`409 upgrade.package-size`）、SHA-256（`409 upgrade.package-hash`，必须与验签清单一致）与 ZIP 结构（`409 upgrade.package`：拒绝路径穿越/绝对路径/重复条目/不支持的压缩方式/ZIP64/压缩炸弹/缺少 `VERSION` 或 `hivepost-server` 程序、禁止携带 `config/hivepost.json` 与 `data/`、`backups/`、`logs/` 内容），通过后原子写入 `updates/staging/<版本>/package.zip` 并把事务推进到 `package-staged`（记录来源 `feed`/`offline`、字节数、摘要、条目数、解压总大小、暂存时间）；失败不改变事务阶段，可重试；已有暂存返回 `409 upgrade.state`；无清单地址时 `409 upgrade.source`；源错误 `502 upgrade.fetch`。取消升级准备会同时清理 `updates/staging/<版本>` 并保留升级回滚点。审计 `system.upgrade.start` 记录 `stage: package-staged` 成功与 `stage: staging` 失败（仅元信息）。控制台「升级准备」卡新增「下载并暂存更新包」「离线更新包」上传与暂存结果展示；解包替换、重启切换与健康检查留待 4C-3。
+
+**解包校验、应用与失败自动回滚（升级系统 4C-3）**：`POST /api/console/updates/upgrade/unpack` 对暂存包重验 SHA-256 后解出 stored/deflate 条目（校验解压大小与 CRC-32），原子解包到 `updates/unpacked/<版本>/` 并校验资产（`VERSION` 含目标版本、内置插件清单可解析、示例配置与主题 JSON 合法、不得含 `updates/` 等受保护路径）；`POST /api/console/updates/upgrade/apply` 把解包文件覆盖到站点（`config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/` 跳过；程序文件带改名回退以支持运行中替换），随后执行健康检查（站点配置/状态可读、已装插件清单与主题 JSON 合法、宿主健康检查无 error）；成功则事务进入 `applied`（待重启）、还原维护状态、清理暂存与解包目录并审计 `system.upgrade.success`；失败则自动回滚到升级回滚点、清除事务、审计 `system.upgrade.fail`（`reason: apply-failed`）与 `system.upgrade.rollback`（`op: restore`、`auto: true`）并返回 `upgrade.apply-failed`；`applied` 事务禁止取消（409 `upgrade.state`），下次开始升级准备时自动收尾。控制台新增「解包并校验」「应用到站点」与已应用待重启提示；重启切换留待 4D。
 
 ### CI 与发布
 

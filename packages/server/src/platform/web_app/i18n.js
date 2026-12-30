@@ -1513,6 +1513,19 @@
     '更新包已暂存并校验通过；解包替换、重启切换与健康检查在后续切片开放。': 'The update package is staged and verified; unpacking, replacement, restart switching and health checks arrive in a later slice.',
     '更新包已暂存并校验通过': 'Update package staged and verified',
     '离线更新包已暂存并校验通过': 'Offline update package staged and verified',
+    /* 系统 · 更新 · 解包与应用 */
+    '已解包校验': 'Unpacked & verified',
+    '已应用（待重启）': 'Applied (restart pending)',
+    '解包并校验': 'Unpack and verify',
+    '更新包已解包并校验通过': 'Update package unpacked and verified',
+    '解包会校验 VERSION、内置插件清单、示例配置与主题 JSON': 'Unpacking verifies VERSION, built-in plugin manifests, sample config and theme JSON',
+    '解包文件': 'Unpacked files',
+    '解包时间': 'Unpacked at',
+    '应用到站点': 'Apply to site',
+    '更新包已应用并通过健康检查': 'Update package applied and health check passed',
+    '应用会覆盖程序与内置资产并做健康检查，失败自动回滚到升级回滚点': 'Apply replaces programs and built-in assets, runs health checks and automatically rolls back to the upgrade rollback point on failure',
+    '应用更新包会用暂存版本覆盖站点程序与内置资产（配置、数据、备份、日志与更新目录保持不动），随后做健康检查；失败会自动回滚到升级回滚点。新程序在重启后生效。继续应用？': 'Applying the update replaces site programs and built-in assets with the staged version (config, data, backups, logs and updates directories stay untouched), then runs health checks; failures roll back automatically to the upgrade rollback point. The new program takes effect after a restart. Continue?',
+    '升级包已应用到站点文件并通过健康检查；重启切换在后续切片（4D）开放，可先手动重启服务使新程序生效；升级回滚点仍保留可用于恢复。': 'The package has been applied to site files and passed health checks; restart switching arrives in the next slice (4D) — restart the server manually to run the new program; the upgrade rollback point remains available for restore.',
   };
 
   var lang = 'zh';

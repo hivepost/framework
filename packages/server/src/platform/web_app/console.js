@@ -1498,11 +1498,44 @@
     render();
   }
 
+  async function unpackUpgradePackage() {
+    if (state.upgradesBusy) return;
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      state.updates = await api('POST', '/api/console/updates/upgrade/unpack', {});
+      toast('更新包已解包并校验通过');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.upgradesBusy = false;
+    render();
+  }
+
+  async function applyUpgradePackage() {
+    if (state.upgradesBusy) return;
+    if (!window.confirm('应用更新包会用暂存版本覆盖站点程序与内置资产（配置、数据、备份、日志与更新目录保持不动），随后做健康检查；失败会自动回滚到升级回滚点。新程序在重启后生效。继续应用？')) return;
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      state.updates = await api('POST', '/api/console/updates/upgrade/apply', {});
+      toast('更新包已应用并通过健康检查');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.upgradesBusy = false;
+    render();
+  }
+
   function upgradeCard(data) {
     var up = data.upgrade || {};
     if (!up.inProgress) return null;
     var tx = up.transaction || {};
-    var stageText = tx.stage === 'package-staged' ? '更新包已暂存' : (tx.stage === 'rollback-point-ready' ? '回滚点已就绪' : '准备中…');
+    var stageText = { 'rollback-point-ready': '回滚点已就绪', 'package-staged': '更新包已暂存', 'package-unpacked': '已解包校验', 'applied': '已应用（待重启）' }[tx.stage] || '准备中…';
     var abortBtn = h('button', {
       class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '取消升级准备',
       onclick: abortUpgrade
@@ -1549,11 +1582,44 @@
         stageBtn
       ));
     }
-    card.appendChild(h('div', { class: 'card-foot' },
-      h('span', { class: 'saved-note', text: '取消升级准备不会删除已创建的升级回滚点' }),
-      h('span', { class: 'spacer' }),
-      abortBtn
-    ));
+    if (tx.stage === 'package-staged') {
+      var unpackBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '解包并校验',
+        onclick: unpackUpgradePackage
+      });
+      unpackBtn.disabled = !!state.upgradesBusy;
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '解包会校验 VERSION、内置插件清单、示例配置与主题 JSON' }),
+        h('span', { class: 'spacer' }),
+        unpackBtn
+      ));
+    } else if (tx.stage === 'package-unpacked') {
+      if (tx.unpacked) {
+        card.appendChild(h('dl', { class: 'rows' },
+          kvRow('解包文件', String(tx.unpacked.entries || 0) + ' 个', formatBytes(tx.unpacked.bytes)),
+          kvRow('解包时间', formatTimestamp(tx.unpacked.unpackedAtMs))
+        ));
+      }
+      var applyBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '应用到站点',
+        onclick: applyUpgradePackage
+      });
+      applyBtn.disabled = !!state.upgradesBusy;
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '应用会覆盖程序与内置资产并做健康检查，失败自动回滚到升级回滚点' }),
+        h('span', { class: 'spacer' }),
+        applyBtn
+      ));
+    } else if (tx.stage === 'applied') {
+      card.appendChild(h('div', { class: 'notice', text: '升级包已应用到站点文件并通过健康检查；重启切换在后续切片（4D）开放，可先手动重启服务使新程序生效；升级回滚点仍保留可用于恢复。' }));
+    }
+    if (tx.stage !== 'applied') {
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '取消升级准备不会删除已创建的升级回滚点' }),
+        h('span', { class: 'spacer' }),
+        abortBtn
+      ));
+    }
     return card;
   }
 
