@@ -37,12 +37,15 @@ use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
 use std::cmp::Ordering;
+use std::collections::BTreeSet;
 use std::env;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 const STATE_REL: &str = "ops/update-state.json";
@@ -62,6 +65,43 @@ const UPGRADE_TX_REL: &str = "ops/upgrade-transaction.json";
 const UPGRADE_TX_SCHEMA: u32 = 1;
 const UPGRADE_TX_MAX_BYTES: u64 = 64 * 1024;
 const UPGRADE_MAINTENANCE_NOTICE: &str = "站点正在升级，请稍候。";
+const MAX_PACKAGE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
+const PACKAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
+const MAX_ZIP_ENTRIES: usize = 4096;
+const MAX_ZIP_UNCOMPRESSED_BYTES: u64 = 2 * 1024 * 1024 * 1024;
+const MAX_ZIP_ENTRY_BYTES: u64 = 1024 * 1024 * 1024;
+
+static UPGRADE_OP_BUSY: AtomicBool = AtomicBool::new(false);
+
+struct UpgradeOpGuard;
+
+impl UpgradeOpGuard {
+    fn acquire() -> Result<Self, CheckFailure> {
+        if UPGRADE_OP_BUSY
+            .compare_exchange(
+                false,
+                true,
+                std::sync::atomic::Ordering::SeqCst,
+                std::sync::atomic::Ordering::SeqCst,
+            )
+            .is_ok()
+        {
+            Ok(Self)
+        } else {
+            Err(fail_code(
+                "upgrade.busy",
+                StatusCode::CONFLICT,
+                "另一项升级操作正在进行，请稍后重试",
+            ))
+        }
+    }
+}
+
+impl Drop for UpgradeOpGuard {
+    fn drop(&mut self) {
+        UPGRADE_OP_BUSY.store(false, std::sync::atomic::Ordering::SeqCst);
+    }
+}
 
 pub fn console_routes() -> Router<PlatformWebState> {
     Router::new()
@@ -72,6 +112,13 @@ pub fn console_routes() -> Router<PlatformWebState> {
             post(upgrade_prepare),
         )
         .route("/api/console/updates/upgrade/abort", post(upgrade_abort))
+        .route("/api/console/updates/upgrade/stage", post(upgrade_stage))
+        .route(
+            "/api/console/updates/upgrade/stage/upload",
+            post(upgrade_stage_upload).layer(axum::extract::DefaultBodyLimit::max(
+                MAX_PACKAGE_UPLOAD_BYTES,
+            )),
+        )
 }
 
 /// 控制台设置里的更新偏好（`console/settings.json` 的 `updates` 字段，当前仅通道）。
@@ -795,11 +842,29 @@ struct UpgradeTransaction {
     key_fingerprint: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     rollback_point_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    package_url: Option<String>,
+    #[serde(default)]
+    package_size_bytes: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    staged: Option<StagedPackage>,
     maintenance_prev_enabled: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     maintenance_prev_message: Option<String>,
     started_at_ms: u64,
     updated_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct StagedPackage {
+    source: String,
+    file: String,
+    bytes: u64,
+    sha256: String,
+    entries: u64,
+    uncompressed_bytes: u64,
+    staged_at_ms: u64,
 }
 
 #[derive(Debug, Deserialize, Default)]
@@ -916,6 +981,8 @@ fn upgrade_view(data_dir: &Path) -> Value {
                 "sha256": tx.sha256,
                 "keyFingerprint": tx.key_fingerprint,
                 "rollbackPointId": tx.rollback_point_id,
+                "packageSizeBytes": tx.package_size_bytes,
+                "staged": tx.staged,
                 "startedAtMs": tx.started_at_ms,
                 "updatedAtMs": tx.updated_at_ms,
             },
@@ -995,6 +1062,10 @@ async fn upgrade_prepare(
     if let Err(response) = require_admin(&session) {
         return response;
     }
+    let _guard = match UpgradeOpGuard::acquire() {
+        Ok(guard) => guard,
+        Err(failure) => return json_error(failure.status, failure.code, failure.message),
+    };
     let request = match parse_prepare_request(&body) {
         Ok(request) => request,
         Err(response) => return response,
@@ -1146,6 +1217,9 @@ async fn prepare_upgrade_inner(
         sha256: evaluated.manifest.package.sha256.clone(),
         key_fingerprint: evaluated.key_fingerprint.clone(),
         rollback_point_id: None,
+        package_url: evaluated.manifest.package.url.clone(),
+        package_size_bytes: evaluated.manifest.package.size_bytes,
+        staged: None,
         maintenance_prev_enabled: prev_enabled,
         maintenance_prev_message: prev_message.clone(),
         started_at_ms: now_ms,
@@ -1220,6 +1294,10 @@ async fn upgrade_abort(
     if let Err(response) = require_admin(&session) {
         return response;
     }
+    let _guard = match UpgradeOpGuard::acquire() {
+        Ok(guard) => guard,
+        Err(failure) => return json_error(failure.status, failure.code, failure.message),
+    };
     if !body.iter().all(|value| value.is_ascii_whitespace())
         && serde_json::from_slice::<EmptyRequest>(&body).is_err()
     {
@@ -1264,6 +1342,7 @@ async fn upgrade_abort(
             "恢复维护状态失败",
         );
     }
+    let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
     remove_upgrade_tx(&state.data_dir);
     audit_upgrade(
         &state,
@@ -1277,6 +1356,7 @@ async fn upgrade_abort(
             "fromVersion": tx.from_version,
             "toVersion": tx.to_version,
             "rollbackPointId": tx.rollback_point_id,
+            "stagedRemoved": removed_staged,
             "maintenanceRestored": true,
         }),
     )
@@ -1529,10 +1609,15 @@ fn connect_target(target: &HttpTarget) -> Result<FetchStream, String> {
     }
 }
 
-fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
-    let target = parse_http_url(url).ok_or_else(|| {
-        "更新源地址非法（仅支持 http:// 或 https://，且不含空白/片段）".to_string()
-    })?;
+fn http_get_bytes(
+    url: &str,
+    max_body: usize,
+    accept: &str,
+    timeout: Duration,
+    label: &str,
+) -> Result<Vec<u8>, String> {
+    let target = parse_http_url(url)
+        .ok_or_else(|| format!("{label}地址非法（仅支持 http:// 或 https://，且不含空白/片段）"))?;
     let mut stream = connect_target(&target)?;
     let host_header = if target.port == if target.tls { 443 } else { 80 } {
         target.host.clone()
@@ -1540,28 +1625,30 @@ fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
         format!("{}:{}", target.host, target.port)
     };
     let request = format!(
-        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: hivepost-updater/1\r\nAccept: application/json\r\nConnection: close\r\n\r\n",
+        "GET {} HTTP/1.1\r\nHost: {host_header}\r\nUser-Agent: hivepost-updater/1\r\nAccept: {accept}\r\nConnection: close\r\n\r\n",
         target.path
     );
     stream
         .write_all(request.as_bytes())
-        .map_err(|_| "发送更新源请求失败".to_string())?;
+        .map_err(|_| format!("发送{label}请求失败"))?;
     let _ = stream.flush();
 
-    let deadline = Instant::now() + FETCH_TIMEOUT;
-    let cap = MAX_FEED_BYTES + MAX_HTTP_HEADER_BYTES;
+    let deadline = Instant::now() + timeout;
+    let cap = max_body
+        .saturating_add(MAX_HTTP_HEADER_BYTES)
+        .saturating_add(1024 * 1024);
     let mut raw: Vec<u8> = Vec::new();
-    let mut buf = [0u8; 4096];
+    let mut buf = [0u8; 16384];
     loop {
         if Instant::now() >= deadline {
-            return Err("读取更新源响应超时".to_string());
+            return Err(format!("读取{label}响应超时"));
         }
         match stream.read(&mut buf) {
             Ok(0) => break,
             Ok(n) => {
                 raw.extend_from_slice(&buf[..n]);
                 if raw.len() > cap {
-                    return Err("更新源响应超过大小上限".to_string());
+                    return Err(format!("{label}响应超过大小上限"));
                 }
             }
             Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
@@ -1571,31 +1658,51 @@ fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
                     std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
                 ) =>
             {
-                return Err("读取更新源响应超时".to_string())
+                return Err(format!("读取{label}响应超时"))
             }
-            Err(_) => return Err("读取更新源响应失败".to_string()),
+            Err(_) => return Err(format!("读取{label}响应失败")),
         }
     }
-    parse_http_response(&raw)
+    parse_http_response(&raw, max_body, label)
 }
 
-fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
+fn fetch_feed(url: &str) -> Result<Vec<u8>, String> {
+    http_get_bytes(
+        url,
+        MAX_FEED_BYTES,
+        "application/json",
+        FETCH_TIMEOUT,
+        "更新源",
+    )
+}
+
+fn fetch_package(url: &str, max_body: usize) -> Result<Vec<u8>, String> {
+    http_get_bytes(
+        url,
+        max_body,
+        "application/octet-stream",
+        PACKAGE_FETCH_TIMEOUT,
+        "更新包",
+    )
+}
+
+fn parse_http_response(raw: &[u8], max_body: usize, label: &str) -> Result<Vec<u8>, String> {
     let Some(split) = raw.windows(4).position(|window| window == b"\r\n\r\n") else {
-        return Err("更新源响应格式非法".to_string());
+        return Err(format!("{label}响应格式非法"));
     };
     if split > MAX_HTTP_HEADER_BYTES {
-        return Err("更新源响应头过大".to_string());
+        return Err(format!("{label}响应头过大"));
     }
-    let head = std::str::from_utf8(&raw[..split]).map_err(|_| "更新源响应头非法".to_string())?;
+    let head = std::str::from_utf8(&raw[..split]).map_err(|_| format!("{label}响应头非法"))?;
     let mut lines = head.split("\r\n");
     let status_line = lines.next().unwrap_or("");
     let status_code = status_line
         .split_whitespace()
         .nth(1)
         .and_then(|code| code.parse::<u16>().ok())
-        .ok_or_else(|| "更新源响应状态行非法".to_string())?;
+        .ok_or_else(|| format!("{label}响应状态行非法"))?;
     if status_code != 200 {
-        return Err(format!("更新源返回 HTTP {status_code}"));
+        return Err(format!("{label}返回 HTTP {status_code}"));
     }
     let mut chunked = false;
     let mut content_length: Option<usize> = None;
@@ -1613,52 +1720,592 @@ fn parse_http_response(raw: &[u8]) -> Result<Vec<u8>, String> {
     }
     let body = &raw[split + 4..];
     let payload = if chunked {
-        decode_chunked(body)?
+        decode_chunked(body, max_body, label)?
     } else if let Some(length) = content_length {
-        if length > MAX_FEED_BYTES {
-            return Err("更新源响应超过大小上限".to_string());
+        if length > max_body {
+            return Err(format!("{label}响应超过大小上限"));
         }
         if body.len() < length {
-            return Err("更新源响应不完整".to_string());
+            return Err(format!("{label}响应不完整"));
         }
         body[..length].to_vec()
     } else {
         body.to_vec()
     };
-    if payload.len() > MAX_FEED_BYTES {
-        return Err("更新源响应超过大小上限".to_string());
+    if payload.len() > max_body {
+        return Err(format!("{label}响应超过大小上限"));
     }
     Ok(payload)
 }
 
-fn decode_chunked(mut data: &[u8]) -> Result<Vec<u8>, String> {
+fn decode_chunked(mut data: &[u8], max_body: usize, label: &str) -> Result<Vec<u8>, String> {
     let mut out: Vec<u8> = Vec::new();
     loop {
         let Some(line_end) = data.windows(2).position(|window| window == b"\r\n") else {
-            return Err("更新源分块响应不完整".to_string());
+            return Err(format!("{label}分块响应不完整"));
         };
         let size_line = std::str::from_utf8(&data[..line_end])
-            .map_err(|_| "更新源分块响应格式非法".to_string())?;
+            .map_err(|_| format!("{label}分块响应格式非法"))?;
         let size_hex = size_line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_hex, 16)
-            .map_err(|_| "更新源分块响应长度非法".to_string())?;
+        let size =
+            usize::from_str_radix(size_hex, 16).map_err(|_| format!("{label}分块响应长度非法"))?;
         data = &data[line_end + 2..];
         if size == 0 {
             break;
         }
         if data.len() < size + 2 {
-            return Err("更新源分块响应不完整".to_string());
+            return Err(format!("{label}分块响应不完整"));
         }
-        if out.len() + size > MAX_FEED_BYTES {
-            return Err("更新源响应超过大小上限".to_string());
+        if out.len() + size > max_body {
+            return Err(format!("{label}响应超过大小上限"));
         }
         out.extend_from_slice(&data[..size]);
         if &data[size..size + 2] != b"\r\n" {
-            return Err("更新源分块响应格式非法".to_string());
+            return Err(format!("{label}分块响应格式非法"));
         }
         data = &data[size + 2..];
     }
     Ok(out)
+}
+
+/* -------------------- 更新包暂存（4C-2 · updates/ staging） -------------------- */
+
+fn sha256_hex(bytes: &[u8]) -> String {
+    hex::encode(Sha256::digest(bytes))
+}
+
+struct PackageZipSummary {
+    entries: u64,
+    uncompressed_bytes: u64,
+}
+
+fn read_u16_le(bytes: &[u8], pos: usize) -> Option<u16> {
+    bytes
+        .get(pos..pos + 2)
+        .map(|slice| u16::from_le_bytes([slice[0], slice[1]]))
+}
+
+fn read_u32_le(bytes: &[u8], pos: usize) -> Option<u32> {
+    bytes
+        .get(pos..pos + 4)
+        .map(|slice| u32::from_le_bytes([slice[0], slice[1], slice[2], slice[3]]))
+}
+
+fn validate_zip_entry_name(name: &str) -> Result<(), String> {
+    if name.is_empty()
+        || name.len() > 512
+        || name.contains('\0')
+        || name.contains('\\')
+        || name.contains(':')
+        || name.starts_with('/')
+    {
+        return Err("ZIP 条目路径非法".to_string());
+    }
+    let trimmed = name.strip_suffix('/').unwrap_or(name);
+    if trimmed.is_empty() {
+        return Err("ZIP 条目路径非法".to_string());
+    }
+    for part in trimmed.split('/') {
+        if part.is_empty() || part == "." || part == ".." {
+            return Err("ZIP 条目路径含非法组件".to_string());
+        }
+    }
+    Ok(())
+}
+
+/// 校验发行包 ZIP 结构（防路径穿越、防压缩炸弹、拒绝用户数据/配置与 ZIP64）。
+fn validate_package_zip(bytes: &[u8]) -> Result<PackageZipSummary, String> {
+    const EOCD_SIG: u32 = 0x0605_4b50;
+    const CENTRAL_SIG: u32 = 0x0201_4b50;
+    const LOCAL_SIG: u32 = 0x0403_4b50;
+    let len = bytes.len();
+    if len < 22 {
+        return Err("不是合法 ZIP（缺少中央目录结束记录）".to_string());
+    }
+    let min_pos = len.saturating_sub(22 + 65_535);
+    let mut pos = len - 22;
+    let mut eocd: Option<usize> = None;
+    loop {
+        if read_u32_le(bytes, pos) == Some(EOCD_SIG) {
+            let comment_len = read_u16_le(bytes, pos + 20).unwrap_or(0) as usize;
+            if pos + 22 + comment_len == len {
+                eocd = Some(pos);
+                break;
+            }
+        }
+        if pos == min_pos {
+            break;
+        }
+        pos -= 1;
+    }
+    let Some(eocd) = eocd else {
+        return Err("不是合法 ZIP（缺少中央目录结束记录）".to_string());
+    };
+    let disk = read_u16_le(bytes, eocd + 4).unwrap_or(1);
+    let cd_disk = read_u16_le(bytes, eocd + 6).unwrap_or(1);
+    let entries_disk = read_u16_le(bytes, eocd + 8).unwrap_or(0);
+    let entries_total = read_u16_le(bytes, eocd + 10).unwrap_or(0);
+    let cd_size = read_u32_le(bytes, eocd + 12).unwrap_or(0) as usize;
+    let cd_offset = read_u32_le(bytes, eocd + 16).unwrap_or(0) as usize;
+    if disk != 0 || cd_disk != 0 || entries_disk != entries_total {
+        return Err("不支持分卷 ZIP".to_string());
+    }
+    if entries_total == 0 {
+        return Err("ZIP 为空".to_string());
+    }
+    if entries_total as usize > MAX_ZIP_ENTRIES {
+        return Err("ZIP 条目数超过上限".to_string());
+    }
+    let Some(cd_end) = cd_offset.checked_add(cd_size) else {
+        return Err("ZIP 中央目录越界".to_string());
+    };
+    if cd_end > len {
+        return Err("ZIP 中央目录越界".to_string());
+    }
+    let mut cursor = cd_offset;
+    let mut total_uncompressed: u64 = 0;
+    let mut names: BTreeSet<String> = BTreeSet::new();
+    let mut has_version = false;
+    let mut has_binary = false;
+    for _ in 0..entries_total {
+        if cursor + 46 > cd_end {
+            return Err("ZIP 中央目录条目不完整".to_string());
+        }
+        if read_u32_le(bytes, cursor) != Some(CENTRAL_SIG) {
+            return Err("ZIP 中央目录条目标记非法".to_string());
+        }
+        let method = read_u16_le(bytes, cursor + 10).unwrap_or(0xffff);
+        let comp_size = read_u32_le(bytes, cursor + 20).unwrap_or(u32::MAX) as u64;
+        let uncomp_size = read_u32_le(bytes, cursor + 24).unwrap_or(u32::MAX) as u64;
+        let name_len = read_u16_le(bytes, cursor + 28).unwrap_or(0) as usize;
+        let extra_len = read_u16_le(bytes, cursor + 30).unwrap_or(0) as usize;
+        let comment_len = read_u16_le(bytes, cursor + 32).unwrap_or(0) as usize;
+        let local_offset = read_u32_le(bytes, cursor + 42).unwrap_or(u32::MAX) as usize;
+        if comp_size == 0xFFFF_FFFF
+            || uncomp_size == 0xFFFF_FFFF
+            || local_offset == 0xFFFF_FFFF_usize
+        {
+            return Err("不支持 ZIP64".to_string());
+        }
+        let name_start = cursor + 46;
+        let Some(name_end) = name_start.checked_add(name_len) else {
+            return Err("ZIP 中央目录条目越界".to_string());
+        };
+        let Some(next) = name_end
+            .checked_add(extra_len)
+            .and_then(|value| value.checked_add(comment_len))
+        else {
+            return Err("ZIP 中央目录条目越界".to_string());
+        };
+        if name_len == 0 || next > cd_end {
+            return Err("ZIP 中央目录条目越界".to_string());
+        }
+        if method != 0 && method != 8 {
+            return Err("ZIP 使用不支持的压缩方式".to_string());
+        }
+        let name = std::str::from_utf8(&bytes[name_start..name_end])
+            .map_err(|_| "ZIP 条目名不是合法 UTF-8".to_string())?;
+        validate_zip_entry_name(name)?;
+        if !names.insert(name.to_ascii_lowercase()) {
+            return Err("ZIP 含重复条目名".to_string());
+        }
+        let Some(local_end) = local_offset.checked_add(30) else {
+            return Err("ZIP 本地文件头非法".to_string());
+        };
+        if local_end > len || read_u32_le(bytes, local_offset) != Some(LOCAL_SIG) {
+            return Err("ZIP 本地文件头非法".to_string());
+        }
+        if name == "VERSION" {
+            has_version = true;
+        }
+        if name == "hivepost-server" || name == "hivepost-server.exe" {
+            has_binary = true;
+        }
+        if name == "config/hivepost.json" {
+            return Err("更新包不得包含 config/hivepost.json".to_string());
+        }
+        for user_dir in ["data/", "backups/", "logs/"] {
+            if name.starts_with(user_dir) && name != user_dir {
+                return Err("更新包不得包含用户数据目录内容".to_string());
+            }
+        }
+        if !name.ends_with('/') {
+            if uncomp_size > MAX_ZIP_ENTRY_BYTES {
+                return Err("ZIP 单个条目解压大小超过上限".to_string());
+            }
+            if method == 8 && comp_size == 0 && uncomp_size > 0 {
+                return Err("ZIP 条目压缩数据非法".to_string());
+            }
+            if comp_size > 0
+                && uncomp_size > comp_size.saturating_mul(200).saturating_add(1_048_576)
+            {
+                return Err("ZIP 条目压缩比异常（疑似压缩炸弹）".to_string());
+            }
+            total_uncompressed = total_uncompressed
+                .checked_add(uncomp_size)
+                .filter(|value| *value <= MAX_ZIP_UNCOMPRESSED_BYTES)
+                .ok_or_else(|| "ZIP 解压总大小超过上限".to_string())?;
+        }
+        cursor = next;
+    }
+    if !has_version || !has_binary {
+        return Err("更新包缺少 VERSION 或 hivepost-server 程序".to_string());
+    }
+    Ok(PackageZipSummary {
+        entries: u64::from(entries_total),
+        uncompressed_bytes: total_uncompressed,
+    })
+}
+
+fn write_staged_package(dir: &Path, bytes: &[u8]) -> Result<(), String> {
+    fs::create_dir_all(dir).map_err(|e| format!("创建更新包暂存目录失败：{e}"))?;
+    let target = dir.join("package.zip");
+    let tmp = dir.join("package.zip.tmp");
+    fs::write(&tmp, bytes).map_err(|e| format!("写入暂存更新包失败：{e}"))?;
+    if target.exists() {
+        let _ = fs::remove_file(&target);
+    }
+    fs::rename(&tmp, &target).map_err(|e| format!("提交暂存更新包失败：{e}"))?;
+    Ok(())
+}
+
+fn remove_staged_package(data_dir: &Path, version: &str) -> bool {
+    if version.is_empty()
+        || version.len() > 32
+        || version.starts_with('.')
+        || version.ends_with('.')
+        || !version.bytes().all(|b| b.is_ascii_digit() || b == b'.')
+    {
+        return false;
+    }
+    let Some(root) = site_backup::site_root_from_data_dir(data_dir) else {
+        return false;
+    };
+    let dir = root.join("updates/staging").join(version);
+    dir.is_dir() && fs::remove_dir_all(&dir).is_ok()
+}
+
+enum StageInput {
+    Feed,
+    Upload(Vec<u8>),
+}
+
+async fn stage_fail(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    tx: Option<&UpgradeTransaction>,
+    source: &str,
+    failure: CheckFailure,
+) -> Response {
+    audit_upgrade(
+        state,
+        session,
+        request_ctx,
+        AUDIT_UPGRADE_START,
+        "failure",
+        json!({
+            "stage": "staging",
+            "op": "stage",
+            "code": failure.code,
+            "source": source,
+            "toVersion": tx.map(|value| value.to_version.as_str()),
+            "rollbackPointId": tx.and_then(|value| value.rollback_point_id.clone()),
+        }),
+    )
+    .await;
+    json_error(failure.status, failure.code, failure.message)
+}
+
+async fn upgrade_stage(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if !body.iter().all(|value| value.is_ascii_whitespace())
+        && serde_json::from_slice::<EmptyRequest>(&body).is_err()
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "update.request",
+            "暂存更新包不接受未知字段（请求体为 {} 或空）",
+        );
+    }
+    stage_upgrade_package(&state, &session, &request_ctx, StageInput::Feed).await
+}
+
+async fn upgrade_stage_upload(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    body: Bytes,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    if body.is_empty() {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "upgrade.package-size",
+            "上传的更新包为空",
+        );
+    }
+    stage_upgrade_package(
+        &state,
+        &session,
+        &request_ctx,
+        StageInput::Upload(body.to_vec()),
+    )
+    .await
+}
+
+async fn stage_upgrade_package(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    input: StageInput,
+) -> Response {
+    let _guard = match UpgradeOpGuard::acquire() {
+        Ok(guard) => guard,
+        Err(failure) => return json_error(failure.status, failure.code, failure.message),
+    };
+    let tx = match read_upgrade_tx(&state.data_dir) {
+        Ok(Some(tx)) => tx,
+        Ok(None) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "upgrade.none",
+                "当前没有进行中的升级准备",
+            )
+        }
+        Err(message) => return json_error(StatusCode::CONFLICT, "upgrade.transaction", message),
+    };
+    let (source, upload_bytes) = match input {
+        StageInput::Feed => ("feed", None),
+        StageInput::Upload(bytes) => ("offline", Some(bytes)),
+    };
+    if tx.stage == "package-staged" {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.state",
+                StatusCode::CONFLICT,
+                "更新包已暂存，等待后续升级阶段",
+            ),
+        )
+        .await;
+    }
+    if tx.stage != "rollback-point-ready" {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.state",
+                StatusCode::CONFLICT,
+                format!("当前升级事务处于 {}，尚不能暂存更新包", tx.stage),
+            ),
+        )
+        .await;
+    }
+    if tx.package_size_bytes == 0 || tx.package_size_bytes > MAX_PACKAGE_UPLOAD_BYTES as u64 {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.package-size",
+                StatusCode::CONFLICT,
+                "更新包大小超出本机暂存允许范围",
+            ),
+        )
+        .await;
+    }
+    if tx.to_version.is_empty()
+        || tx.to_version.len() > 32
+        || tx.to_version.starts_with('.')
+        || tx.to_version.ends_with('.')
+        || !tx
+            .to_version
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || byte == b'.')
+    {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.transaction",
+                StatusCode::CONFLICT,
+                "升级事务目标版本非法",
+            ),
+        )
+        .await;
+    }
+    let bytes = match upload_bytes {
+        Some(bytes) => bytes,
+        None => {
+            let Some(url) = tx.package_url.clone() else {
+                return stage_fail(
+                    state,
+                    session,
+                    request_ctx,
+                    Some(&tx),
+                    source,
+                    fail_code(
+                        "upgrade.source",
+                        StatusCode::CONFLICT,
+                        "更新清单未提供更新包地址，请使用离线包上传暂存",
+                    ),
+                )
+                .await;
+            };
+            match fetch_package(&url, tx.package_size_bytes as usize) {
+                Ok(bytes) => bytes,
+                Err(message) => {
+                    return stage_fail(
+                        state,
+                        session,
+                        request_ctx,
+                        Some(&tx),
+                        source,
+                        fail_code("upgrade.fetch", StatusCode::BAD_GATEWAY, message),
+                    )
+                    .await
+                }
+            }
+        }
+    };
+    if bytes.len() as u64 != tx.package_size_bytes {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.package-size",
+                StatusCode::CONFLICT,
+                format!(
+                    "更新包大小与清单不一致（期望 {} 字节，实际 {} 字节）",
+                    tx.package_size_bytes,
+                    bytes.len()
+                ),
+            ),
+        )
+        .await;
+    }
+    if sha256_hex(&bytes) != tx.sha256 {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.package-hash",
+                StatusCode::CONFLICT,
+                "更新包 SHA-256 与更新清单不一致",
+            ),
+        )
+        .await;
+    }
+    let zip_summary = match validate_package_zip(&bytes) {
+        Ok(summary) => summary,
+        Err(message) => {
+            return stage_fail(
+                state,
+                session,
+                request_ctx,
+                Some(&tx),
+                source,
+                fail_code(
+                    "upgrade.package",
+                    StatusCode::CONFLICT,
+                    format!("更新包不是可接受的发行包：{message}"),
+                ),
+            )
+            .await
+        }
+    };
+    let Some(root) = site_backup::site_root_from_data_dir(&state.data_dir) else {
+        return stage_fail(
+            state,
+            session,
+            request_ctx,
+            Some(&tx),
+            source,
+            fail_code(
+                "upgrade.config",
+                StatusCode::CONFLICT,
+                "升级暂存仅支持站点目录模式",
+            ),
+        )
+        .await;
+    };
+    let staging_dir = root.join("updates/staging").join(&tx.to_version);
+    if let Err(message) = write_staged_package(&staging_dir, &bytes) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "upgrade.io", message);
+    }
+    let staged_at_ms = site_backup::now_unix_ms();
+    let mut next = tx.clone();
+    next.stage = "package-staged".to_string();
+    next.updated_at_ms = staged_at_ms;
+    next.staged = Some(StagedPackage {
+        source: source.to_string(),
+        file: "package.zip".to_string(),
+        bytes: bytes.len() as u64,
+        sha256: tx.sha256.clone(),
+        entries: zip_summary.entries,
+        uncompressed_bytes: zip_summary.uncompressed_bytes,
+        staged_at_ms,
+    });
+    if write_private_upgrade_tx(&state.data_dir, &next).is_err() {
+        let _ = fs::remove_dir_all(&staging_dir);
+        return json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "upgrade.io",
+            "写入升级事务文件失败，已清理暂存更新包",
+        );
+    }
+    let stored = load_state(&state.data_dir);
+    let keys = update_trust_keys();
+    let channel = super::console::saved_update_channel(&state.data_dir);
+    audit_upgrade(
+        state,
+        session,
+        request_ctx,
+        AUDIT_UPGRADE_START,
+        "success",
+        json!({
+            "stage": "package-staged",
+            "op": "stage",
+            "source": source,
+            "fromVersion": next.from_version,
+            "toVersion": next.to_version,
+            "sha256": next.sha256,
+            "rollbackPointId": next.rollback_point_id,
+            "bytes": bytes.len() as u64,
+            "entries": zip_summary.entries,
+            "uncompressedBytes": zip_summary.uncompressed_bytes,
+        }),
+    )
+    .await;
+    Json(full_view(state, &channel, &keys, &stored)).into_response()
 }
 
 #[cfg(test)]
@@ -1696,12 +2343,20 @@ mod tests {
     fn http_response_parsing_handles_content_length_and_chunked_bodies() {
         let plain =
             b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 2\r\n\r\n{}";
-        assert_eq!(parse_http_response(plain).unwrap(), b"{}");
+        assert_eq!(
+            parse_http_response(plain, MAX_FEED_BYTES, "更新源").unwrap(),
+            b"{}"
+        );
 
         let chunked = b"HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n4\r\n{\"a\"\r\n3\r\n:1}\r\n0\r\n\r\n";
-        assert_eq!(parse_http_response(chunked).unwrap(), b"{\"a\":1}");
+        assert_eq!(
+            parse_http_response(chunked, MAX_FEED_BYTES, "更新源").unwrap(),
+            b"{\"a\":1}"
+        );
 
         let not_found = b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\n\r\n";
-        assert!(parse_http_response(not_found).unwrap_err().contains("404"));
+        assert!(parse_http_response(not_found, MAX_FEED_BYTES, "更新源")
+            .unwrap_err()
+            .contains("404"));
     }
 }

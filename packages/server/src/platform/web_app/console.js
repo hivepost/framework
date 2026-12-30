@@ -1451,11 +1451,58 @@
     render();
   }
 
+  async function stageUpgradePackage() {
+    if (state.upgradesBusy) return;
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      state.updates = await api('POST', '/api/console/updates/upgrade/stage', {});
+      toast('更新包已暂存并校验通过');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    state.upgradesBusy = false;
+    render();
+  }
+
+  async function uploadUpgradePackage(file, input) {
+    if (!file) return;
+    if (state.upgradesBusy) { if (input) input.value = ''; return; }
+    state.upgradesBusy = true;
+    state.updatesResultError = '';
+    render();
+    try {
+      var res = await fetch('/api/console/updates/upgrade/stage/upload', {
+        method: 'POST', credentials: 'same-origin',
+        headers: { 'Content-Type': 'application/zip', 'X-Hivepost-CSRF': state.csrf },
+        body: file
+      });
+      var data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      if (res.status === 401) { location.replace('/login?next=' + encodeURIComponent('/console')); throw new Error('未登录'); }
+      if (!res.ok) {
+        var err = new Error((data && (data.error || data.message)) || ('上传失败（' + res.status + '）'));
+        if (data && data.code) err.code = data.code;
+        throw err;
+      }
+      state.updates = data;
+      toast('离线更新包已暂存并校验通过');
+    } catch (err) {
+      state.updatesResultError = rollbackErrorText(err);
+      try { await loadUpdates(); } catch (_) {}
+    }
+    if (input) input.value = '';
+    state.upgradesBusy = false;
+    render();
+  }
+
   function upgradeCard(data) {
     var up = data.upgrade || {};
     if (!up.inProgress) return null;
     var tx = up.transaction || {};
-    var stageText = tx.stage === 'rollback-point-ready' ? '回滚点已就绪' : '准备中…';
+    var stageText = tx.stage === 'package-staged' ? '更新包已暂存' : (tx.stage === 'rollback-point-ready' ? '回滚点已就绪' : '准备中…');
     var abortBtn = h('button', {
       class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '取消升级准备',
       onclick: abortUpgrade
@@ -1475,6 +1522,31 @@
         kvRow('目标版本', 'v' + tx.toVersion, '当前 v' + (tx.fromVersion || '—')),
         kvRow('升级回滚点', tx.rollbackPointId || '—', tx.channel || ''),
         kvRow('开始时间', formatTimestamp(tx.startedAtMs))
+      ));
+    }
+    if (tx.staged) {
+      var staged = tx.staged;
+      card.appendChild(h('dl', { class: 'rows' },
+        kvRow('暂存更新包', formatBytes(staged.bytes), staged.source === 'offline' ? '离线包' : '官方源'),
+        kvRow('校验摘要', staged.sha256 || '—', String(staged.entries || 0) + ' 个条目'),
+        kvRow('暂存时间', formatTimestamp(staged.stagedAtMs))
+      ));
+      card.appendChild(h('div', { class: 'notice', text: '更新包已暂存并校验通过；解包替换、重启切换与健康检查在后续切片开放。' }));
+    } else if (tx.stage === 'rollback-point-ready') {
+      var stageBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: state.upgradesBusy ? '正在处理…' : '下载并暂存更新包',
+        onclick: stageUpgradePackage
+      });
+      stageBtn.disabled = !!state.upgradesBusy;
+      var uploadInput = h('input', {
+        class: 'input', id: 'upgrade-package-upload', type: 'file', accept: '.zip,application/zip',
+        onchange: function (event) { uploadUpgradePackage(event.target.files && event.target.files[0], event.target); }
+      });
+      uploadInput.disabled = !!state.upgradesBusy;
+      card.appendChild(h('div', { class: 'card-foot' },
+        h('label', { class: 'field-inline', for: 'upgrade-package-upload' }, h('span', { text: '离线更新包' }), uploadInput),
+        h('span', { class: 'spacer' }),
+        stageBtn
       ));
     }
     card.appendChild(h('div', { class: 'card-foot' },

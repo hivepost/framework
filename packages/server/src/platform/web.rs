@@ -636,9 +636,12 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
     {
         return true;
     }
-    // 备份导入是唯一允许的 application/zip 例外（仅该路由；仍需会话 + 实例管理员 + CSRF）。
+    // 备份导入与升级离线包上传是仅有的 application/zip 例外（仅该两条路由；仍需会话 + 实例管理员 + CSRF）。
     if *request.method() == Method::POST
-        && request.uri().path() == "/api/console/backups/upload"
+        && matches!(
+            request.uri().path(),
+            "/api/console/backups/upload" | "/api/console/updates/upgrade/stage/upload"
+        )
         && content_type.is_some_and(|value| {
             value
                 .split(';')

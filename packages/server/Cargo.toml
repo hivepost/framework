@@ -176,3 +176,8 @@ required-features = ["platform"]
 name = "upgrade_prepare"
 path = "tests/upgrade_prepare.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "upgrade_stage"
+path = "tests/upgrade_stage.rs"
+required-features = ["platform"]

@@ -1501,6 +1501,18 @@
     '离线清单需重新粘贴并校验后才能开始升级准备': 'Paste and verify the offline manifest again before starting upgrade preparation',
     '开始升级准备会重新校验更新清单，自动开启维护模式并创建升级回滚点。下载、应用与重启切换在后续版本开放；可随时取消升级准备并恢复维护状态。继续？': 'Starting upgrade preparation re-verifies the update manifest, enables maintenance mode and creates an upgrade rollback point. Download, apply and restart switching arrive in a later version; you can cancel preparation at any time to restore the maintenance state. Continue?',
     '取消升级准备会恢复准备前的维护状态并清除升级事务（已创建的升级回滚点保留）。继续？': 'Cancelling preparation restores the previous maintenance state and clears the upgrade transaction (the created upgrade rollback point is kept). Continue?',
+    /* 系统 · 更新 · 更新包暂存 */
+    '更新包已暂存': 'Package staged',
+    '下载并暂存更新包': 'Download and stage package',
+    '离线更新包': 'Offline package',
+    '暂存更新包': 'Staged package',
+    '离线包': 'Offline file',
+    '官方源': 'Official source',
+    '校验摘要': 'Checksum',
+    '暂存时间': 'Staged at',
+    '更新包已暂存并校验通过；解包替换、重启切换与健康检查在后续切片开放。': 'The update package is staged and verified; unpacking, replacement, restart switching and health checks arrive in a later slice.',
+    '更新包已暂存并校验通过': 'Update package staged and verified',
+    '离线更新包已暂存并校验通过': 'Offline update package staged and verified',
   };
 
   var lang = 'zh';
