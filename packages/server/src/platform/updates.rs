@@ -1028,6 +1028,50 @@ fn remove_upgrade_tx(data_dir: &Path) {
     let _ = fs::remove_file(upgrade_tx_path(data_dir));
 }
 
+fn upgrade_transaction_view(tx: &UpgradeTransaction) -> Value {
+    json!({
+        "stage": tx.stage,
+        "fromVersion": tx.from_version,
+        "toVersion": tx.to_version,
+        "channel": tx.channel,
+        "sha256": tx.sha256,
+        "keyFingerprint": tx.key_fingerprint,
+        "rollbackPointId": tx.rollback_point_id,
+        "packageSizeBytes": tx.package_size_bytes,
+        "staged": tx.staged,
+        "unpacked": tx.unpacked,
+        "appliedAtMs": tx.applied_at_ms,
+        "release": tx.release,
+        "switchedAtMs": tx.switched_at_ms,
+        "restart": tx.restart,
+        "startedAtMs": tx.started_at_ms,
+        "updatedAtMs": tx.updated_at_ms,
+    })
+}
+
+/// 切换响应专用视图：新进程可能在旧进程写响应前就完成 `finalize_restart_on_boot` 并清除事务，
+/// 因此这里直接以刚写入的 `switched` 事务为准返回，避免自重启竞态把 `transaction` 读成 null。
+fn full_view_after_switch(
+    state: &PlatformWebState,
+    channel: &str,
+    keys: &[String],
+    stored: &UpdateStateFile,
+    tx: &UpgradeTransaction,
+) -> Value {
+    let mut view = full_view(state, channel, keys, stored);
+    if let Some(object) = view.as_object_mut() {
+        object.insert(
+            "upgrade".to_string(),
+            json!({
+                "inProgress": true,
+                "transaction": upgrade_transaction_view(tx),
+                "lastRestart": deployment::read_restart_result(&state.data_dir),
+            }),
+        );
+    }
+    view
+}
+
 fn upgrade_view(data_dir: &Path) -> Value {
     let last_restart = deployment::read_restart_result(data_dir);
     match read_upgrade_tx(data_dir) {
@@ -1038,24 +1082,7 @@ fn upgrade_view(data_dir: &Path) -> Value {
         }),
         Ok(Some(tx)) => json!({
             "inProgress": true,
-            "transaction": {
-                "stage": tx.stage,
-                "fromVersion": tx.from_version,
-                "toVersion": tx.to_version,
-                "channel": tx.channel,
-                "sha256": tx.sha256,
-                "keyFingerprint": tx.key_fingerprint,
-                "rollbackPointId": tx.rollback_point_id,
-                "packageSizeBytes": tx.package_size_bytes,
-                "staged": tx.staged,
-                "unpacked": tx.unpacked,
-                "appliedAtMs": tx.applied_at_ms,
-                "release": tx.release,
-                "switchedAtMs": tx.switched_at_ms,
-                "restart": tx.restart,
-                "startedAtMs": tx.started_at_ms,
-                "updatedAtMs": tx.updated_at_ms,
-            },
+            "transaction": upgrade_transaction_view(&tx),
             "lastRestart": last_restart,
         }),
         Err(message) => json!({
@@ -3493,7 +3520,10 @@ async fn upgrade_switch(
         let stored = load_state(&state.data_dir);
         let keys = update_trust_keys();
         let channel = super::console::saved_update_channel(&state.data_dir);
-        return Json(full_view(&state, &channel, &keys, &stored)).into_response();
+        return Json(full_view_after_switch(
+            &state, &channel, &keys, &stored, &next,
+        ))
+        .into_response();
     }
 
     let previous = deployment::read_current_version(&root);
@@ -3633,7 +3663,10 @@ async fn upgrade_switch(
     let stored = load_state(&state.data_dir);
     let keys = update_trust_keys();
     let channel = super::console::saved_update_channel(&state.data_dir);
-    Json(full_view(&state, &channel, &keys, &stored)).into_response()
+    Json(full_view_after_switch(
+        &state, &channel, &keys, &stored, &next,
+    ))
+    .into_response()
 }
 
 /// 新进程启动收尾：若升级事务处于 `switched` 且 `current` 已指向目标发布，说明新版本已成功启动；
