@@ -220,6 +220,8 @@ pub struct PlatformWebState {
     pub mcp_token: Option<String>,
     /// 宿主内置只读工具注册表（`pluginId = "host"`，与插件动作共用待确认与审计链路）。
     pub host_tools: Arc<std::sync::Mutex<super::host_tools::HostToolRegistry>>,
+    /// Agent 第一方系统应用的本机状态（对话/运行，`data/ops/agent.json`）。
+    pub agent: Arc<std::sync::Mutex<super::agent::AgentStore>>,
 }
 
 #[derive(Clone, Debug)]
@@ -266,6 +268,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::quota::routes())
         .merge(super::capability_api::routes())
         .merge(super::event_api::routes())
+        .merge(super::agent::routes())
         .merge(super::apps::http::routes())
         .merge(super::apps::lifecycle_http::routes())
         .layer(axum::middleware::from_fn_with_state(

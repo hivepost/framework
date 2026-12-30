@@ -151,3 +151,8 @@ required-features = ["platform"]
 name = "site_restore"
 path = "tests/site_restore.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "agent_gateway"
+path = "tests/agent_gateway.rs"
+required-features = ["platform"]

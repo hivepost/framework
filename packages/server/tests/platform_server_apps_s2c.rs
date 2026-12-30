@@ -2111,6 +2111,7 @@ async fn sap_07_timeout_panic_boundary_rolls_back_and_keeps_process_healthy() {
         host_tools: Arc::new(std::sync::Mutex::new(
             hivepost_server::platform::host_tools::HostToolRegistry::load(&data_dir),
         )),
+        agent: hivepost_server::platform::agent::load_store(&data_dir),
     };
     let router = hivepost_server::platform::web::router(state);
     // 新管理员会话可先完成 TOTP 绑定（可选安全设置），随后访问受保护接口。

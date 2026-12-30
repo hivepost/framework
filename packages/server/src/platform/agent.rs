@@ -1,0 +1,1740 @@
+//! Agent 第一方系统应用最小运行时（对话 + 工具调用闭环）：
+//! - 不写进内核特权路径：模型经宿主模型网关（`model_gateway`）调用；工具来自统一能力面
+//!   （宿主内置只读工具 + 插件清单 `actions[]`），每次工具调用都先登记待确认（调用方 `source = model`、
+//!   `client = agent`），由控制台人工批准执行后，Agent 才把工具结果回填给模型继续对话；
+//! - 状态持久化在本机 `data/ops/agent.json`（0600、原子写、限长：最多 20 个对话、每对话 100 条消息）；
+//!   消息正文与工具输出不写平台审计与日志，审计只记动作、对话/运行 id、工具名与用量元信息；
+//! - 控制台接口均在会话守卫与实例管理员校验之后：网关设置（密钥只写不回显）/测试、对话增删查、
+//!   发送消息驱动一轮运行、在工具审批/执行后继续运行。
+
+use super::auth::PlatformSession;
+use super::console;
+use super::host_tools;
+use super::logging::RequestContext;
+use super::model_gateway::{self, ChatRequest};
+use super::web::PlatformWebState;
+use super::workspace::json_error;
+use axum::extract::{Path as AxumPath, State};
+use axum::http::StatusCode;
+use axum::response::{IntoResponse, Response};
+use axum::routing::{get, post};
+use axum::{Extension, Json, Router};
+use hivepost_core::action::ActionSource;
+use hivepost_core::capability::{CapabilityCaller, CapabilityInvocationRequest};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::Instant;
+
+const STATE_REL: &str = "ops/agent.json";
+const STATE_SCHEMA: u32 = 1;
+const MAX_STATE_BYTES: u64 = 2 * 1024 * 1024;
+pub const MAX_CONVERSATIONS: usize = 20;
+pub const MAX_MESSAGES_PER_CONVERSATION: usize = 100;
+const MAX_RUNS_PER_CONVERSATION: usize = 20;
+const MAX_USER_MESSAGE_CHARS: usize = 4000;
+const MAX_TITLE_CHARS: usize = 40;
+pub const MAX_TURNS_PER_RUN: u32 = 6;
+const MAX_TOOL_CALLS_PER_TURN: usize = 6;
+const MAX_TOOL_ARGUMENTS_BYTES: usize = 16 * 1024;
+const MAX_TOOL_RESULT_BYTES: usize = 12 * 1024;
+const MAX_PREVIEW_CHARS: usize = 300;
+const MAX_TOOL_CALL_ID_CHARS: usize = 64;
+const DEFAULT_TITLE: &str = "新对话";
+
+pub fn routes() -> Router<PlatformWebState> {
+    Router::new()
+        .route("/api/console/agent", get(agent_view))
+        .route(
+            "/api/console/agent/gateway",
+            get(gateway_get).post(gateway_set),
+        )
+        .route("/api/console/agent/gateway/test", post(gateway_test))
+        .route(
+            "/api/console/agent/conversations",
+            post(conversation_create),
+        )
+        .route(
+            "/api/console/agent/conversations/{conversation_id}",
+            get(conversation_get).delete(conversation_delete),
+        )
+        .route(
+            "/api/console/agent/conversations/{conversation_id}/messages",
+            post(conversation_send),
+        )
+        .route(
+            "/api/console/agent/conversations/{conversation_id}/runs/{run_id}/continue",
+            post(run_continue),
+        )
+}
+
+/* -------------------- 持久化状态 -------------------- */
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentMessage {
+    /// `user` | `assistant` | `tool`
+    role: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    content: String,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    tool_calls: Vec<AgentToolCall>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_call_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    tool_name: Option<String>,
+    at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct PendingInvocation {
+    invocation_id: String,
+    tool_call_id: String,
+    tool_name: String,
+    created_at_ms: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct RunUsage {
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentRun {
+    run_id: String,
+    /// `running` | `waiting_approval` | `completed` | `failed`
+    status: String,
+    started_at_ms: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    finished_at_ms: Option<u64>,
+    #[serde(default)]
+    turns: u32,
+    #[serde(default)]
+    pending: Vec<PendingInvocation>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error_message: Option<String>,
+    #[serde(default)]
+    usage: RunUsage,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+struct AgentConversation {
+    id: String,
+    title: String,
+    created_at_ms: u64,
+    updated_at_ms: u64,
+    #[serde(default)]
+    messages: Vec<AgentMessage>,
+    #[serde(default)]
+    runs: Vec<AgentRun>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentState {
+    #[serde(default)]
+    schema: u32,
+    #[serde(default)]
+    next_seq: u64,
+    #[serde(default)]
+    conversations: Vec<AgentConversation>,
+}
+
+pub struct AgentStore {
+    path: PathBuf,
+    state: AgentState,
+}
+
+fn now_ms() -> u64 {
+    super::site_backup::now_unix_ms()
+}
+
+fn truncate_chars(raw: &str, max: usize) -> String {
+    raw.chars().take(max).collect()
+}
+
+impl AgentStore {
+    pub fn load(data_dir: &Path) -> Self {
+        let path = data_dir.join(STATE_REL);
+        let state = match fs::metadata(&path) {
+            Ok(meta) if meta.is_file() && meta.len() <= MAX_STATE_BYTES => fs::read(&path)
+                .ok()
+                .and_then(|bytes| serde_json::from_slice::<AgentState>(&bytes).ok())
+                .filter(|state| state.schema == STATE_SCHEMA)
+                .unwrap_or_default(),
+            _ => AgentState::default(),
+        };
+        Self { path, state }
+    }
+
+    fn save(&self) {
+        let Some(parent) = self.path.parent() else {
+            return;
+        };
+        if fs::create_dir_all(parent).is_err() {
+            return;
+        }
+        let Ok(body) = serde_json::to_vec(&self.state) else {
+            return;
+        };
+        let tmp = self.path.with_extension("json.tmp");
+        if fs::write(&tmp, &body).is_err() {
+            return;
+        }
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        let _ = fs::rename(&tmp, &self.path);
+    }
+
+    fn conversation_index(&self, conv_id: &str) -> Option<usize> {
+        self.state
+            .conversations
+            .iter()
+            .position(|conv| conv.id == conv_id)
+    }
+
+    fn run_index(&self, conv_id: &str, run_id: &str) -> Option<usize> {
+        let conv_idx = self.conversation_index(conv_id)?;
+        self.state.conversations[conv_idx]
+            .runs
+            .iter()
+            .position(|run| run.run_id == run_id)
+    }
+
+    /// 追加一条消息；超过每对话上限时返回 `false` 且不修改状态。
+    fn push_message(&mut self, conv_idx: usize, message: AgentMessage) -> bool {
+        let conv = &mut self.state.conversations[conv_idx];
+        if conv.messages.len() >= MAX_MESSAGES_PER_CONVERSATION {
+            return false;
+        }
+        conv.messages.push(message);
+        conv.updated_at_ms = now_ms();
+        true
+    }
+}
+
+fn lock_store(state: &PlatformWebState) -> Result<MutexGuard<'_, AgentStore>, Response> {
+    state.agent.lock().map_err(|_| {
+        json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent.unavailable",
+            "Agent 状态锁不可用",
+        )
+    })
+}
+
+fn require_admin(session: &PlatformSession, message: &str) -> Result<(), Response> {
+    if session.instance_admin {
+        Ok(())
+    } else {
+        Err(json_error(
+            StatusCode::FORBIDDEN,
+            "console.forbidden",
+            message,
+        ))
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn audit_agent(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    action: &str,
+    outcome: &str,
+    target_type: Option<&str>,
+    target_id: Option<&str>,
+    detail: Value,
+) {
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            action,
+            outcome,
+            Some(&request_ctx.request_id),
+            target_type,
+            target_id,
+            detail,
+        )
+        .await;
+}
+
+/* -------------------- 工具目录（统一能力面） -------------------- */
+
+#[derive(Clone)]
+struct ToolSpec {
+    name: String,
+    plugin_id: String,
+    action_id: String,
+    host: bool,
+    title: String,
+    purpose: String,
+    input: Value,
+    side_effect: String,
+    source_type: String,
+}
+
+fn tool_catalog(state: &PlatformWebState) -> Result<Vec<ToolSpec>, String> {
+    let mut specs = Vec::new();
+    for view in host_tools::action_views() {
+        let action_id = view["actionId"].as_str().unwrap_or("").to_string();
+        if action_id.is_empty() {
+            continue;
+        }
+        specs.push(ToolSpec {
+            name: format!("host__{action_id}"),
+            plugin_id: host_tools::HOST_PLUGIN_ID.to_string(),
+            action_id,
+            host: true,
+            title: view["title"].as_str().unwrap_or("").to_string(),
+            purpose: view["purpose"].as_str().unwrap_or("").to_string(),
+            input: view["input"].clone(),
+            side_effect: "read".to_string(),
+            source_type: "builtin".to_string(),
+        });
+    }
+    let catalog = {
+        let kernel = state
+            .kernel
+            .lock()
+            .map_err(|_| "内核状态锁不可用".to_string())?;
+        kernel
+            .capability_catalog()
+            .map_err(|error| error.to_string())?
+    };
+    for action in catalog.actions {
+        if !action.available || !action.executable {
+            continue;
+        }
+        let name = format!("{}__{}", action.plugin_id, action.action_id);
+        if specs.iter().any(|spec| spec.name == name) {
+            continue;
+        }
+        specs.push(ToolSpec {
+            name,
+            plugin_id: action.plugin_id,
+            action_id: action.action_id,
+            host: false,
+            title: action.title,
+            purpose: action.purpose,
+            input: action.input,
+            side_effect: action.side_effect,
+            source_type: action.source_type,
+        });
+    }
+    Ok(specs)
+}
+
+fn tool_catalog_view(specs: &[ToolSpec]) -> Vec<Value> {
+    specs
+        .iter()
+        .map(|spec| {
+            json!({
+                "name": spec.name,
+                "pluginId": spec.plugin_id,
+                "actionId": spec.action_id,
+                "title": spec.title,
+                "purpose": spec.purpose,
+                "sideEffect": spec.side_effect,
+                "sourceType": spec.source_type,
+                "host": spec.host,
+            })
+        })
+        .collect()
+}
+
+fn tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
+    specs
+        .iter()
+        .map(|spec| {
+            json!({
+                "type": "function",
+                "function": {
+                    "name": spec.name,
+                    "description": format!(
+                        "{}：{}（每次调用都需要宿主用户在 HivePost 控制台批准后才会执行）",
+                        spec.title, spec.purpose
+                    ),
+                    "parameters": spec.input,
+                }
+            })
+        })
+        .collect()
+}
+
+/* -------------------- 消息与工具结果转换 -------------------- */
+
+fn build_model_messages(messages: &[AgentMessage]) -> Vec<Value> {
+    messages
+        .iter()
+        .map(|message| match message.role.as_str() {
+            "assistant" => {
+                let mut object = Map::new();
+                object.insert("role".into(), json!("assistant"));
+                if message.tool_calls.is_empty() {
+                    object.insert("content".into(), json!(message.content));
+                } else {
+                    object.insert(
+                        "content".into(),
+                        if message.content.is_empty() {
+                            Value::Null
+                        } else {
+                            json!(message.content)
+                        },
+                    );
+                    let calls: Vec<Value> = message
+                        .tool_calls
+                        .iter()
+                        .map(|call| {
+                            json!({
+                                "id": call.id,
+                                "type": "function",
+                                "function": { "name": call.name, "arguments": call.arguments }
+                            })
+                        })
+                        .collect();
+                    object.insert("tool_calls".into(), json!(calls));
+                }
+                Value::Object(object)
+            }
+            "tool" => json!({
+                "role": "tool",
+                "tool_call_id": message.tool_call_id.clone().unwrap_or_default(),
+                "content": message.content,
+            }),
+            _ => json!({ "role": "user", "content": message.content }),
+        })
+        .collect()
+}
+
+fn error_content(code: &str, message: &str) -> String {
+    json!({ "error": code, "message": truncate_chars(message, MAX_PREVIEW_CHARS) }).to_string()
+}
+
+fn tool_result_content(output: &Value) -> String {
+    let text = serde_json::to_string(output).unwrap_or_else(|_| "null".to_string());
+    if text.len() <= MAX_TOOL_RESULT_BYTES {
+        return text;
+    }
+    let preview: String = text.chars().take(MAX_TOOL_RESULT_BYTES / 3).collect();
+    json!({ "truncated": true, "preview": preview }).to_string()
+}
+
+fn tool_status_content(
+    status: &str,
+    output: Option<&Value>,
+    failure: Option<&str>,
+) -> Option<String> {
+    match status {
+        "executed" => Some(match output {
+            Some(value) => tool_result_content(value),
+            None => "null".to_string(),
+        }),
+        "denied" => Some(error_content("capability.denied", "用户拒绝了该工具调用")),
+        "failed" => Some(error_content(
+            "capability.failed",
+            failure.unwrap_or("工具执行失败"),
+        )),
+        _ => None,
+    }
+}
+
+enum ToolRegistration {
+    Pending(PendingInvocation),
+    ImmediateError { code: String, message: String },
+}
+
+fn register_tool_call(
+    state: &PlatformWebState,
+    spec: Option<&ToolSpec>,
+    call: &AgentToolCall,
+    caller: &CapabilityCaller,
+    run_id: &str,
+) -> ToolRegistration {
+    let Some(spec) = spec else {
+        return ToolRegistration::ImmediateError {
+            code: "capability.not-found".to_string(),
+            message: format!("工具不存在或当前不可用：{}", truncate_chars(&call.name, 80)),
+        };
+    };
+    if call.arguments.len() > MAX_TOOL_ARGUMENTS_BYTES {
+        return ToolRegistration::ImmediateError {
+            code: "capability.input-too-large".to_string(),
+            message: "工具参数过大".to_string(),
+        };
+    }
+    let trimmed = call.arguments.trim();
+    let input = if trimmed.is_empty() {
+        json!({})
+    } else {
+        match serde_json::from_str::<Value>(trimmed) {
+            Ok(Value::Object(map)) => Value::Object(map),
+            Ok(_) => {
+                return ToolRegistration::ImmediateError {
+                    code: "capability.input-invalid".to_string(),
+                    message: "工具参数必须是 JSON 对象".to_string(),
+                }
+            }
+            Err(_) => {
+                return ToolRegistration::ImmediateError {
+                    code: "capability.input-invalid".to_string(),
+                    message: "工具参数不是合法 JSON".to_string(),
+                }
+            }
+        }
+    };
+    let reason = format!("agent run {run_id}");
+    if spec.host {
+        match host_tools::request(
+            &state.host_tools,
+            &spec.action_id,
+            input,
+            caller.clone(),
+            Some(&reason),
+        ) {
+            Ok(view) => {
+                let invocation_id = view["invocationId"].as_str().unwrap_or("").to_string();
+                if invocation_id.is_empty() {
+                    return ToolRegistration::ImmediateError {
+                        code: "capability.failed".to_string(),
+                        message: "宿主工具未返回调用编号".to_string(),
+                    };
+                }
+                ToolRegistration::Pending(PendingInvocation {
+                    invocation_id,
+                    tool_call_id: call.id.clone(),
+                    tool_name: spec.name.clone(),
+                    created_at_ms: now_ms(),
+                })
+            }
+            Err(error) => ToolRegistration::ImmediateError {
+                code: error.code.to_string(),
+                message: truncate_chars(&error.message, MAX_PREVIEW_CHARS),
+            },
+        }
+    } else {
+        let request = CapabilityInvocationRequest {
+            plugin_id: spec.plugin_id.clone(),
+            action_id: spec.action_id.clone(),
+            input,
+            caller: caller.clone(),
+            reason: Some(reason),
+            ttl_ms: None,
+        };
+        let outcome = match state.kernel.lock() {
+            Ok(mut kernel) => kernel.request_capability(request),
+            Err(_) => {
+                return ToolRegistration::ImmediateError {
+                    code: "kernel.unavailable".to_string(),
+                    message: "内核状态锁不可用".to_string(),
+                }
+            }
+        };
+        match outcome {
+            Ok(invocation) => ToolRegistration::Pending(PendingInvocation {
+                invocation_id: invocation.invocation_id,
+                tool_call_id: call.id.clone(),
+                tool_name: spec.name.clone(),
+                created_at_ms: now_ms(),
+            }),
+            Err(error) => ToolRegistration::ImmediateError {
+                code: error.code().unwrap_or("capability.failed").to_string(),
+                message: truncate_chars(&error.to_string(), MAX_PREVIEW_CHARS),
+            },
+        }
+    }
+}
+
+struct ResolvedTool {
+    pending: PendingInvocation,
+    content: String,
+}
+
+/// 读取待审批调用的最新状态：仍在等待返回 `None`；已结束则给出回填给模型的工具结果。
+fn resolve_pending(state: &PlatformWebState, pending: &PendingInvocation) -> Option<ResolvedTool> {
+    if pending.invocation_id.starts_with("tool-") {
+        match host_tools::invocation_with_output(&state.host_tools, &pending.invocation_id) {
+            Ok((view, output)) => {
+                let status = view["status"].as_str().unwrap_or("");
+                let failure = view.get("failure").and_then(Value::as_str);
+                tool_status_content(status, output.as_ref(), failure).map(|content| ResolvedTool {
+                    pending: pending.clone(),
+                    content,
+                })
+            }
+            Err(error) => Some(ResolvedTool {
+                pending: pending.clone(),
+                content: error_content("capability.not-found", &error.message),
+            }),
+        }
+    } else {
+        let detail = match state.kernel.lock() {
+            Ok(kernel) => kernel.capability_invocation_detail(&pending.invocation_id),
+            Err(_) => {
+                return Some(ResolvedTool {
+                    pending: pending.clone(),
+                    content: error_content("kernel.unavailable", "内核状态锁不可用"),
+                })
+            }
+        };
+        match detail {
+            Ok(detail) => {
+                let status = detail.invocation.status.as_str();
+                let failure = detail.invocation.failure.as_deref();
+                tool_status_content(status, detail.output.as_ref(), failure).map(|content| {
+                    ResolvedTool {
+                        pending: pending.clone(),
+                        content,
+                    }
+                })
+            }
+            Err(error) => Some(ResolvedTool {
+                pending: pending.clone(),
+                content: error_content(
+                    error.code().unwrap_or("capability.not-found"),
+                    &error.to_string(),
+                ),
+            }),
+        }
+    }
+}
+
+/* -------------------- 运行状态辅助 -------------------- */
+
+fn mark_run_failed(
+    state: &PlatformWebState,
+    conv_id: &str,
+    run_id: &str,
+    code: &str,
+    message: &str,
+) -> Result<(), Response> {
+    let mut store = lock_store(state)?;
+    let Some(conv_idx) = store.conversation_index(conv_id) else {
+        return Ok(());
+    };
+    let Some(run_idx) = store.run_index(conv_id, run_id) else {
+        return Ok(());
+    };
+    let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+    run.status = "failed".to_string();
+    run.error = Some(code.to_string());
+    run.error_message = Some(truncate_chars(message, MAX_PREVIEW_CHARS));
+    run.finished_at_ms = Some(now_ms());
+    store.state.conversations[conv_idx].updated_at_ms = now_ms();
+    store.save();
+    Ok(())
+}
+
+fn conversation_response(state: &PlatformWebState, conv_id: &str) -> Response {
+    let store = match lock_store(state) {
+        Ok(store) => store,
+        Err(response) => return response,
+    };
+    let Some(conv) = store
+        .state
+        .conversations
+        .iter()
+        .find(|item| item.id == conv_id)
+    else {
+        return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+    };
+    match serde_json::to_value(conv) {
+        Ok(value) => Json(json!({ "conversation": value })).into_response(),
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent.internal",
+            "对话序列化失败",
+        ),
+    }
+}
+
+fn conversation_summaries(store: &AgentStore) -> Vec<Value> {
+    let mut list: Vec<&AgentConversation> = store.state.conversations.iter().collect();
+    list.sort_by_key(|conv| std::cmp::Reverse(conv.updated_at_ms));
+    list.into_iter()
+        .map(|conv| {
+            let last_run = conv.runs.last();
+            json!({
+                "id": conv.id,
+                "title": conv.title,
+                "createdAtMs": conv.created_at_ms,
+                "updatedAtMs": conv.updated_at_ms,
+                "messageCount": conv.messages.len(),
+                "status": last_run.map(|run| run.status.clone()).unwrap_or_else(|| "idle".to_string()),
+                "pendingCount": last_run.map(|run| run.pending.len()).unwrap_or(0),
+            })
+        })
+        .collect()
+}
+
+/* -------------------- 模型 → 工具 → 回填主循环 -------------------- */
+
+async fn drive_run(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conv_id: &str,
+    run_id: &str,
+) -> Result<(), Response> {
+    let specs = match tool_catalog(state) {
+        Ok(specs) => specs,
+        Err(message) => {
+            mark_run_failed(
+                state,
+                conv_id,
+                run_id,
+                "agent.catalog-unavailable",
+                &message,
+            )?;
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.run.failed",
+                "failure",
+                Some("agent_run"),
+                Some(run_id),
+                json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.catalog-unavailable" }),
+            )
+            .await;
+            return Ok(());
+        }
+    };
+    loop {
+        enum Snapshot {
+            Done,
+            MaxTurns,
+            Ready(Vec<AgentMessage>),
+        }
+        let snapshot = {
+            let store = lock_store(state)?;
+            let Some(conv_idx) = store.conversation_index(conv_id) else {
+                return Err(json_error(
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "对话不存在",
+                ));
+            };
+            let Some(run_idx) = store.run_index(conv_id, run_id) else {
+                return Err(json_error(
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "运行记录不存在",
+                ));
+            };
+            let run = &store.state.conversations[conv_idx].runs[run_idx];
+            if run.status != "running" {
+                Snapshot::Done
+            } else if run.turns >= MAX_TURNS_PER_RUN {
+                Snapshot::MaxTurns
+            } else {
+                Snapshot::Ready(store.state.conversations[conv_idx].messages.clone())
+            }
+        };
+        let messages = match snapshot {
+            Snapshot::Done => return Ok(()),
+            Snapshot::MaxTurns => {
+                let message = format!("单次运行最多调用模型 {MAX_TURNS_PER_RUN} 次");
+                mark_run_failed(state, conv_id, run_id, "agent.max-turns", &message)?;
+                audit_agent(
+                    state,
+                    session,
+                    request_ctx,
+                    "agent.run.failed",
+                    "failure",
+                    Some("agent_run"),
+                    Some(run_id),
+                    json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.max-turns" }),
+                )
+                .await;
+                return Ok(());
+            }
+            Snapshot::Ready(messages) => messages,
+        };
+        let Some(config) = console::saved_model_gateway_config(&state.data_dir) else {
+            mark_run_failed(
+                state,
+                conv_id,
+                run_id,
+                "agent.gateway-unconfigured",
+                "请先配置模型网关（Base URL 与模型名称）",
+            )?;
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.run.failed",
+                "failure",
+                Some("agent_run"),
+                Some(run_id),
+                json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.gateway-unconfigured" }),
+            )
+            .await;
+            return Ok(());
+        };
+        let request = ChatRequest {
+            messages: build_model_messages(&messages),
+            tools: tool_defs(&specs),
+        };
+        let outcome =
+            tokio::task::spawn_blocking(move || model_gateway::chat_completion(&config, &request))
+                .await;
+        let response = match outcome {
+            Ok(Ok(response)) => response,
+            Ok(Err(error)) => {
+                mark_run_failed(state, conv_id, run_id, error.code, &error.message)?;
+                audit_agent(
+                    state,
+                    session,
+                    request_ctx,
+                    "agent.run.failed",
+                    "failure",
+                    Some("agent_run"),
+                    Some(run_id),
+                    json!({ "conversationId": conv_id, "runId": run_id, "error": error.code }),
+                )
+                .await;
+                return Ok(());
+            }
+            Err(_) => {
+                mark_run_failed(
+                    state,
+                    conv_id,
+                    run_id,
+                    "agent.internal",
+                    "模型调用任务异常终止",
+                )?;
+                audit_agent(
+                    state,
+                    session,
+                    request_ctx,
+                    "agent.run.failed",
+                    "failure",
+                    Some("agent_run"),
+                    Some(run_id),
+                    json!({ "conversationId": conv_id, "runId": run_id, "error": "agent.internal" }),
+                )
+                .await;
+                return Ok(());
+            }
+        };
+
+        let caller = CapabilityCaller {
+            user_id: session.username.clone(),
+            client: "agent".to_string(),
+            source: ActionSource::Model,
+        };
+        let mut tool_request_audits: Vec<Value> = Vec::new();
+        let mut completed_usage: Option<(u32, u64, u64, u64)> = None;
+        let mut failure: Option<(String, String)> = None;
+        let mut status_after = String::new();
+        {
+            let mut store = lock_store(state)?;
+            let Some(conv_idx) = store.conversation_index(conv_id) else {
+                return Err(json_error(
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "对话不存在",
+                ));
+            };
+            let Some(run_idx) = store.run_index(conv_id, run_id) else {
+                return Err(json_error(
+                    StatusCode::NOT_FOUND,
+                    "agent.not-found",
+                    "运行记录不存在",
+                ));
+            };
+            if store.state.conversations[conv_idx].runs[run_idx].status != "running" {
+                return Ok(());
+            }
+            {
+                let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+                run.turns = run.turns.saturating_add(1);
+                run.usage.prompt_tokens = run
+                    .usage
+                    .prompt_tokens
+                    .saturating_add(response.prompt_tokens);
+                run.usage.completion_tokens = run
+                    .usage
+                    .completion_tokens
+                    .saturating_add(response.completion_tokens);
+                run.usage.total_tokens =
+                    run.usage.total_tokens.saturating_add(response.total_tokens);
+            }
+            let turn = store.state.conversations[conv_idx].runs[run_idx].turns;
+            let content = response.content.trim().to_string();
+            if response.tool_calls.is_empty() {
+                if content.is_empty() {
+                    failure = Some((
+                        "agent.empty-response".to_string(),
+                        "模型未返回内容".to_string(),
+                    ));
+                } else if !store.push_message(
+                    conv_idx,
+                    AgentMessage {
+                        role: "assistant".to_string(),
+                        content,
+                        tool_calls: Vec::new(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        at_ms: now_ms(),
+                    },
+                ) {
+                    failure = Some((
+                        "agent.conversation-full".to_string(),
+                        "对话消息已达上限，请新建对话".to_string(),
+                    ));
+                } else {
+                    let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+                    run.status = "completed".to_string();
+                    run.finished_at_ms = Some(now_ms());
+                    completed_usage = Some((
+                        turn,
+                        response.prompt_tokens,
+                        response.completion_tokens,
+                        response.total_tokens,
+                    ));
+                    status_after = "completed".to_string();
+                }
+            } else if response.tool_calls.len() > MAX_TOOL_CALLS_PER_TURN {
+                failure = Some((
+                    "agent.too-many-tool-calls".to_string(),
+                    format!("单轮模型回复最多 {MAX_TOOL_CALLS_PER_TURN} 个工具调用"),
+                ));
+            } else {
+                let mut normalized = Vec::new();
+                for (index, call) in response.tool_calls.iter().enumerate() {
+                    let raw_id = call.id.trim();
+                    let id = if raw_id.is_empty() {
+                        format!("call-{run_id}-{turn}-{index}")
+                    } else {
+                        truncate_chars(raw_id, MAX_TOOL_CALL_ID_CHARS)
+                    };
+                    normalized.push(AgentToolCall {
+                        id,
+                        name: truncate_chars(call.name.trim(), 96),
+                        arguments: if call.arguments.trim().is_empty() {
+                            "{}".to_string()
+                        } else {
+                            call.arguments.clone()
+                        },
+                    });
+                }
+                if !store.push_message(
+                    conv_idx,
+                    AgentMessage {
+                        role: "assistant".to_string(),
+                        content,
+                        tool_calls: normalized.clone(),
+                        tool_call_id: None,
+                        tool_name: None,
+                        at_ms: now_ms(),
+                    },
+                ) {
+                    failure = Some((
+                        "agent.conversation-full".to_string(),
+                        "对话消息已达上限，请新建对话".to_string(),
+                    ));
+                } else {
+                    let outcomes: Vec<(AgentToolCall, ToolRegistration)> = normalized
+                        .into_iter()
+                        .map(|call| {
+                            let spec = specs.iter().find(|item| item.name == call.name);
+                            let registration =
+                                register_tool_call(state, spec, &call, &caller, run_id);
+                            (call, registration)
+                        })
+                        .collect();
+                    for (call, registration) in outcomes {
+                        match registration {
+                            ToolRegistration::Pending(pending) => {
+                                tool_request_audits.push(json!({
+                                    "conversationId": conv_id,
+                                    "runId": run_id,
+                                    "invocationId": pending.invocation_id,
+                                    "tool": pending.tool_name,
+                                }));
+                                store.state.conversations[conv_idx].runs[run_idx]
+                                    .pending
+                                    .push(pending);
+                            }
+                            ToolRegistration::ImmediateError { code, message } => {
+                                let pushed = store.push_message(
+                                    conv_idx,
+                                    AgentMessage {
+                                        role: "tool".to_string(),
+                                        content: error_content(&code, &message),
+                                        tool_calls: Vec::new(),
+                                        tool_call_id: Some(call.id),
+                                        tool_name: Some(call.name),
+                                        at_ms: now_ms(),
+                                    },
+                                );
+                                if !pushed {
+                                    failure = Some((
+                                        "agent.conversation-full".to_string(),
+                                        "对话消息已达上限，请新建对话".to_string(),
+                                    ));
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                    if failure.is_none() {
+                        let pending_count = store.state.conversations[conv_idx].runs[run_idx]
+                            .pending
+                            .len();
+                        if pending_count > 0 {
+                            let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+                            run.status = "waiting_approval".to_string();
+                            status_after = "waiting_approval".to_string();
+                        } else if turn >= MAX_TURNS_PER_RUN {
+                            failure = Some((
+                                "agent.max-turns".to_string(),
+                                format!("单次运行最多调用模型 {MAX_TURNS_PER_RUN} 次"),
+                            ));
+                        } else {
+                            status_after = "running".to_string();
+                        }
+                    }
+                }
+            }
+            if let Some((code, message)) = &failure {
+                let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+                run.status = "failed".to_string();
+                run.finished_at_ms = Some(now_ms());
+                run.error = Some(code.clone());
+                run.error_message = Some(truncate_chars(message, MAX_PREVIEW_CHARS));
+                status_after = "failed".to_string();
+            }
+            store.state.conversations[conv_idx].updated_at_ms = now_ms();
+            store.save();
+        }
+        for detail in tool_request_audits {
+            let invocation_id = detail["invocationId"].as_str().map(str::to_string);
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.tool.request",
+                "success",
+                Some("capability"),
+                invocation_id.as_deref(),
+                detail,
+            )
+            .await;
+        }
+        if let Some((turns, prompt, completion, total)) = completed_usage {
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.run.completed",
+                "success",
+                Some("agent_run"),
+                Some(run_id),
+                json!({
+                    "conversationId": conv_id,
+                    "runId": run_id,
+                    "turns": turns,
+                    "promptTokens": prompt,
+                    "completionTokens": completion,
+                    "totalTokens": total,
+                }),
+            )
+            .await;
+        }
+        if let Some((code, _)) = &failure {
+            audit_agent(
+                state,
+                session,
+                request_ctx,
+                "agent.run.failed",
+                "failure",
+                Some("agent_run"),
+                Some(run_id),
+                json!({ "conversationId": conv_id, "runId": run_id, "error": code }),
+            )
+            .await;
+        }
+        if status_after != "running" {
+            return Ok(());
+        }
+    }
+}
+
+/* -------------------- HTTP 处理：总览与模型网关 -------------------- */
+
+async fn agent_view(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可使用 Agent") {
+        return response;
+    }
+    let specs = match tool_catalog(&state) {
+        Ok(specs) => specs,
+        Err(message) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "agent.catalog", message)
+        }
+    };
+    let config = console::saved_model_gateway_config(&state.data_dir);
+    let conversations = match lock_store(&state) {
+        Ok(store) => conversation_summaries(&store),
+        Err(response) => return response,
+    };
+    Json(json!({
+        "gateway": model_gateway::settings_view(config.as_ref()),
+        "tools": tool_catalog_view(&specs),
+        "conversations": conversations,
+        "limits": {
+            "maxConversations": MAX_CONVERSATIONS,
+            "maxMessagesPerConversation": MAX_MESSAGES_PER_CONVERSATION,
+            "maxTurnsPerRun": MAX_TURNS_PER_RUN,
+        },
+    }))
+    .into_response()
+}
+
+async fn gateway_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可查看模型网关") {
+        return response;
+    }
+    let config = console::saved_model_gateway_config(&state.data_dir);
+    Json(model_gateway::settings_view(config.as_ref())).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct GatewaySettingsRequest {
+    base_url: String,
+    model: String,
+    #[serde(default)]
+    api_key: Option<String>,
+    #[serde(default)]
+    clear_api_key: bool,
+    #[serde(default)]
+    timeout_ms: Option<u64>,
+}
+
+async fn gateway_set(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<GatewaySettingsRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可修改模型网关") {
+        return response;
+    }
+    let existing = console::saved_model_gateway_config(&state.data_dir);
+    let config = match model_gateway::apply_settings(
+        existing.as_ref(),
+        model_gateway::ModelGatewayInput {
+            base_url: request.base_url,
+            model: request.model,
+            api_key: request.api_key,
+            clear_api_key: request.clear_api_key,
+            timeout_ms: request.timeout_ms,
+        },
+    ) {
+        Ok(config) => config,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, "agent.gateway", message),
+    };
+    if let Err(message) = console::save_model_gateway_config(&state.data_dir, &config) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", message);
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.gateway.update",
+        "success",
+        Some("model_gateway"),
+        Some(&config.model),
+        json!({
+            "baseUrl": config.base_url,
+            "model": config.model,
+            "apiKeySet": config.api_key.is_some(),
+            "timeoutMs": config.timeout_ms,
+        }),
+    )
+    .await;
+    Json(model_gateway::settings_view(Some(&config))).into_response()
+}
+
+async fn gateway_test(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可测试模型网关") {
+        return response;
+    }
+    let Some(config) = console::saved_model_gateway_config(&state.data_dir) else {
+        return json_error(
+            StatusCode::CONFLICT,
+            "agent.gateway-unconfigured",
+            "请先保存模型网关设置后再测试",
+        );
+    };
+    let probe = ChatRequest {
+        messages: vec![
+            json!({ "role": "system", "content": "You are a connectivity probe. Reply with OK only." }),
+            json!({ "role": "user", "content": "ping" }),
+        ],
+        tools: Vec::new(),
+    };
+    let model_name = config.model.clone();
+    let started = Instant::now();
+    let outcome =
+        tokio::task::spawn_blocking(move || model_gateway::chat_completion(&config, &probe)).await;
+    match outcome {
+        Ok(Ok(response)) => {
+            let latency_ms = started.elapsed().as_millis() as u64;
+            let model = response.model.clone().unwrap_or_else(|| model_name.clone());
+            audit_agent(
+                &state,
+                &session,
+                &request_ctx,
+                "agent.gateway.test",
+                "success",
+                Some("model_gateway"),
+                Some(&model),
+                json!({
+                    "model": model,
+                    "latencyMs": latency_ms,
+                    "totalTokens": response.total_tokens,
+                }),
+            )
+            .await;
+            Json(json!({
+                "ok": true,
+                "model": model,
+                "latencyMs": latency_ms,
+                "preview": truncate_chars(response.content.trim(), 80),
+                "usage": {
+                    "promptTokens": response.prompt_tokens,
+                    "completionTokens": response.completion_tokens,
+                    "totalTokens": response.total_tokens,
+                },
+            }))
+            .into_response()
+        }
+        Ok(Err(error)) => {
+            audit_agent(
+                &state,
+                &session,
+                &request_ctx,
+                "agent.gateway.test",
+                "failure",
+                Some("model_gateway"),
+                Some(&model_name),
+                json!({ "model": model_name, "reason": error.code }),
+            )
+            .await;
+            let status = if error.code == "model.config" {
+                StatusCode::BAD_REQUEST
+            } else {
+                StatusCode::BAD_GATEWAY
+            };
+            json_error(status, error.code, error.message)
+        }
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent.internal",
+            "模型测试任务异常终止",
+        ),
+    }
+}
+
+/* -------------------- HTTP 处理：对话与运行 -------------------- */
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConversationCreateRequest {
+    #[serde(default)]
+    title: Option<String>,
+}
+
+async fn conversation_create(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<ConversationCreateRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 对话") {
+        return response;
+    }
+    let title = match request.title.as_deref().map(str::trim) {
+        Some("") => DEFAULT_TITLE.to_string(),
+        Some(raw) => {
+            if raw.chars().count() > MAX_TITLE_CHARS || raw.chars().any(char::is_control) {
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "agent.title",
+                    format!("对话标题需为 1–{MAX_TITLE_CHARS} 个字符且不含控制字符"),
+                );
+            }
+            raw.to_string()
+        }
+        None => DEFAULT_TITLE.to_string(),
+    };
+    let created = {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        if store.state.conversations.len() >= MAX_CONVERSATIONS {
+            let removable = store
+                .state
+                .conversations
+                .iter()
+                .enumerate()
+                .filter(|(_, conv)| {
+                    conv.runs
+                        .last()
+                        .map(|run| run.status != "running" && run.status != "waiting_approval")
+                        .unwrap_or(true)
+                })
+                .min_by_key(|(_, conv)| conv.updated_at_ms)
+                .map(|(index, _)| index);
+            match removable {
+                Some(index) => {
+                    store.state.conversations.remove(index);
+                }
+                None => {
+                    return json_error(
+                        StatusCode::CONFLICT,
+                        "agent.too-many-conversations",
+                        format!("对话数量已达上限（{MAX_CONVERSATIONS} 个），请先删除旧对话"),
+                    )
+                }
+            }
+        }
+        store.state.schema = STATE_SCHEMA;
+        store.state.next_seq = store.state.next_seq.saturating_add(1);
+        let id = format!("conv-{:06}", store.state.next_seq);
+        let now = now_ms();
+        store.state.conversations.push(AgentConversation {
+            id: id.clone(),
+            title,
+            created_at_ms: now,
+            updated_at_ms: now,
+            messages: Vec::new(),
+            runs: Vec::new(),
+        });
+        store.save();
+        id
+    };
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.conversation.create",
+        "success",
+        Some("agent_conversation"),
+        Some(&created),
+        json!({ "conversationId": created }),
+    )
+    .await;
+    conversation_response(&state, &created)
+}
+
+async fn conversation_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    AxumPath(conversation_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可查看 Agent 对话") {
+        return response;
+    }
+    conversation_response(&state, &conversation_id)
+}
+
+async fn conversation_delete(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(conversation_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 对话") {
+        return response;
+    }
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(index) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        let active = store.state.conversations[index]
+            .runs
+            .last()
+            .map(|run| run.status == "running" || run.status == "waiting_approval")
+            .unwrap_or(false);
+        if active {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.run-active",
+                "对话有进行中或待审批的运行，暂不能删除",
+            );
+        }
+        store.state.conversations.remove(index);
+        store.save();
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.conversation.delete",
+        "success",
+        Some("agent_conversation"),
+        Some(&conversation_id),
+        json!({ "conversationId": conversation_id }),
+    )
+    .await;
+    Json(json!({ "deleted": true, "conversationId": conversation_id })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SendMessageRequest {
+    text: String,
+}
+
+async fn conversation_send(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(conversation_id): AxumPath<String>,
+    Json(request): Json<SendMessageRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可使用 Agent") {
+        return response;
+    }
+    let text = request.text.trim().to_string();
+    if text.is_empty() {
+        return json_error(StatusCode::BAD_REQUEST, "agent.message", "消息内容不能为空");
+    }
+    if text.chars().count() > MAX_USER_MESSAGE_CHARS
+        || text
+            .chars()
+            .any(|c| c.is_control() && c != '\n' && c != '\t' && c != '\r')
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "agent.message",
+            format!("消息需为 1–{MAX_USER_MESSAGE_CHARS} 个字符且不含控制字符"),
+        );
+    }
+    if console::saved_model_gateway_config(&state.data_dir).is_none() {
+        return json_error(
+            StatusCode::CONFLICT,
+            "agent.gateway-unconfigured",
+            "请先配置模型网关（Base URL 与模型名称）后再发送消息",
+        );
+    }
+    let run_id = {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        let conv = &store.state.conversations[conv_idx];
+        if conv.messages.len() >= MAX_MESSAGES_PER_CONVERSATION {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.conversation-full",
+                "对话消息已达上限，请新建对话",
+            );
+        }
+        if let Some(last_run) = conv.runs.last() {
+            if last_run.status == "waiting_approval" {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "agent.run-active",
+                    "上一次运行正在等待工具审批，请先处理审批或继续该运行",
+                );
+            }
+            if last_run.status == "running" {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "agent.busy",
+                    "上一次运行仍在进行中，请稍候",
+                );
+            }
+        }
+        let first_user = !conv.messages.iter().any(|message| message.role == "user");
+        store.state.schema = STATE_SCHEMA;
+        store.state.next_seq = store.state.next_seq.saturating_add(1);
+        let run_id = format!("run-{:06}", store.state.next_seq);
+        if !store.push_message(
+            conv_idx,
+            AgentMessage {
+                role: "user".to_string(),
+                content: text.clone(),
+                tool_calls: Vec::new(),
+                tool_call_id: None,
+                tool_name: None,
+                at_ms: now_ms(),
+            },
+        ) {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.conversation-full",
+                "对话消息已达上限，请新建对话",
+            );
+        }
+        if first_user {
+            let conv = &mut store.state.conversations[conv_idx];
+            conv.title = truncate_chars(&text, MAX_TITLE_CHARS);
+        }
+        {
+            let conv = &mut store.state.conversations[conv_idx];
+            conv.runs.push(AgentRun {
+                run_id: run_id.clone(),
+                status: "running".to_string(),
+                started_at_ms: now_ms(),
+                finished_at_ms: None,
+                turns: 0,
+                pending: Vec::new(),
+                error: None,
+                error_message: None,
+                usage: RunUsage::default(),
+            });
+            while conv.runs.len() > MAX_RUNS_PER_CONVERSATION {
+                let removable = conv
+                    .runs
+                    .iter()
+                    .position(|run| run.status != "running" && run.status != "waiting_approval");
+                match removable {
+                    Some(index) => {
+                        conv.runs.remove(index);
+                    }
+                    None => break,
+                }
+            }
+            conv.updated_at_ms = now_ms();
+        }
+        store.save();
+        run_id
+    };
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.message.send",
+        "success",
+        Some("agent_conversation"),
+        Some(&conversation_id),
+        json!({
+            "conversationId": conversation_id,
+            "runId": run_id,
+            "chars": text.chars().count(),
+        }),
+    )
+    .await;
+    if let Err(response) =
+        drive_run(&state, &session, &request_ctx, &conversation_id, &run_id).await
+    {
+        return response;
+    }
+    conversation_response(&state, &conversation_id)
+}
+
+async fn run_continue(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可继续 Agent 运行") {
+        return response;
+    }
+    let pending = {
+        let store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        let Some(run) = store.state.conversations[conv_idx]
+            .runs
+            .iter()
+            .find(|item| item.run_id == run_id)
+        else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
+        };
+        match run.status.as_str() {
+            "waiting_approval" => Some(run.pending.clone()),
+            "running" => {
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "agent.busy",
+                    "该运行正在执行或等待模型响应，请稍候",
+                )
+            }
+            _ => None,
+        }
+    };
+    let Some(pending) = pending else {
+        // 运行已结束：幂等返回当前对话详情。
+        return conversation_response(&state, &conversation_id);
+    };
+    let mut resolved = Vec::new();
+    let mut still_pending = Vec::new();
+    for item in pending {
+        match resolve_pending(&state, &item) {
+            Some(done) => resolved.push(done),
+            None => still_pending.push(item),
+        }
+    }
+    let resolved_count = resolved.len();
+    let mut needs_drive = false;
+    let mut failure: Option<(String, String)> = None;
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        let Some(run_idx) = store.run_index(&conversation_id, &run_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
+        };
+        if store.state.conversations[conv_idx].runs[run_idx].status != "waiting_approval" {
+            return conversation_response(&state, &conversation_id);
+        }
+        for done in resolved {
+            if !store.push_message(
+                conv_idx,
+                AgentMessage {
+                    role: "tool".to_string(),
+                    content: done.content,
+                    tool_calls: Vec::new(),
+                    tool_call_id: Some(done.pending.tool_call_id),
+                    tool_name: Some(done.pending.tool_name),
+                    at_ms: now_ms(),
+                },
+            ) {
+                failure = Some((
+                    "agent.conversation-full".to_string(),
+                    "对话消息已达上限，请新建对话".to_string(),
+                ));
+                break;
+            }
+        }
+        if failure.is_none() {
+            let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+            run.pending = still_pending;
+            if run.pending.is_empty() {
+                if run.turns >= MAX_TURNS_PER_RUN {
+                    failure = Some((
+                        "agent.max-turns".to_string(),
+                        format!("单次运行最多调用模型 {MAX_TURNS_PER_RUN} 次"),
+                    ));
+                } else {
+                    run.status = "running".to_string();
+                    needs_drive = true;
+                }
+            }
+        }
+        if let Some((code, message)) = &failure {
+            let run = &mut store.state.conversations[conv_idx].runs[run_idx];
+            run.status = "failed".to_string();
+            run.finished_at_ms = Some(now_ms());
+            run.error = Some(code.clone());
+            run.error_message = Some(truncate_chars(message, MAX_PREVIEW_CHARS));
+        }
+        store.state.conversations[conv_idx].updated_at_ms = now_ms();
+        store.save();
+    }
+    if let Some((code, _)) = &failure {
+        audit_agent(
+            &state,
+            &session,
+            &request_ctx,
+            "agent.run.failed",
+            "failure",
+            Some("agent_run"),
+            Some(&run_id),
+            json!({ "conversationId": conversation_id, "runId": run_id, "error": code }),
+        )
+        .await;
+    } else {
+        audit_agent(
+            &state,
+            &session,
+            &request_ctx,
+            "agent.run.continue",
+            "success",
+            Some("agent_run"),
+            Some(&run_id),
+            json!({
+                "conversationId": conversation_id,
+                "runId": run_id,
+                "resolved": resolved_count,
+                "remaining": still_pending_count(&state, &conversation_id, &run_id),
+            }),
+        )
+        .await;
+    }
+    if needs_drive {
+        if let Err(response) =
+            drive_run(&state, &session, &request_ctx, &conversation_id, &run_id).await
+        {
+            return response;
+        }
+    }
+    conversation_response(&state, &conversation_id)
+}
+
+fn still_pending_count(state: &PlatformWebState, conv_id: &str, run_id: &str) -> usize {
+    lock_store(state)
+        .ok()
+        .and_then(|store| {
+            let conv_idx = store.conversation_index(conv_id)?;
+            let run = store.state.conversations[conv_idx]
+                .runs
+                .iter()
+                .find(|item| item.run_id == run_id)?;
+            Some(run.pending.len())
+        })
+        .unwrap_or(0)
+}
+
+/// 供平台装配持有：本机 Agent 状态存储（`data/ops/agent.json`）。
+pub fn load_store(data_dir: &Path) -> Arc<Mutex<AgentStore>> {
+    Arc::new(Mutex::new(AgentStore::load(data_dir)))
+}

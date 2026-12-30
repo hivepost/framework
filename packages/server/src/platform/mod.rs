@@ -3,6 +3,7 @@
 //! 工作区/插件适配（S0-3）与整实例备份恢复（S0-4）。不含业务域模型。
 
 pub mod admin_plugins;
+pub mod agent;
 pub mod apps;
 pub mod auth;
 pub mod backup;
@@ -18,6 +19,7 @@ pub mod host_tools;
 pub mod instance;
 pub mod metrics;
 pub mod migrations;
+pub mod model_gateway;
 pub mod notify;
 pub mod password_policy;
 pub mod public_site;

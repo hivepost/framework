@@ -43,7 +43,7 @@ HivePost 是**双面服务器**：
 | 邮件/通知 | SMTP 为宿主基础服务 + 测试发送 + 邀请/重置/备份失败/升级通知 | **缺** |
 | 调度与事件 | 通用任务调度 + 事件总线（不只备份）；仍允许系统定时器触发 | 已有外部定时驱动的任务调度、宿主事件总线与插件事件订阅投递（`tasks.rs` `events.rs` `event_api.rs`）；缺插件/Agent 事件发布 |
 | API/集成 | 作用域 Token、Webhook、**MCP 兼容工具协议**；复用设备密钥/MCP token | 部分 |
-| Agent 层 | 模型网关、工具注册表、任务/运行/调度、上下文检索、审批/审计、桌面桥 | **基本空白**；`agent-workbench` 为可选插件壳 |
+| Agent 层 | 模型网关、工具注册表、任务/运行/调度、上下文检索、审批/审计、桌面桥 | 第一方系统应用最小闭环已落地：模型网关（`model_gateway.rs`：OpenAI 兼容 `/chat/completions`、密钥只写不回显、固定错误码）、对话+运行与工具调用闭环（`agent.rs`：模型工具调用经统一能力面登记待确认 → 控制台批准执行 → 结果回填模型继续，未知/非法工具即时回填错误）、控制台「工作台 → Agent」页（网关配置/测试、对话列表、消息与审批操作）；缺任务/运行持久化调度、自动审批策略、上下文检索、桌面桥契约、Agent 事件发布；`agent-workbench` 仍为可选插件壳 |
 | i18n | UI 先中/英；内容多语言插件化 | 仅中文 |
 | 数据安全 | 三数据平面 + E2EE + 审计 + 限速 + 可选 TOTP + strict CSP/CSRF | `auth.rs` `totp.rs` `workspace_e2ee*.rs` `web.rs`；缺审计查看、自助隐私导出 |
 | 分发与生态 | 先本地/官方签名源 + 发布者信任根，市场后置；不开放任意来源 | `admin_plugins.rs` `apps/*` + 发布者注册表 |
@@ -113,6 +113,7 @@ HivePost 是**双面服务器**：
 - 入口/路由/认证壳：`packages/server/src/platform/web.rs`、`public_site.rs`、`console.rs`、`entry.rs`、`site_host.rs`
 - 公开页渲染：`packages/host/src/public_page.rs`、`theme.rs`；`packages/core/src/manifest.rs`（`publicPages`）、`kernel.rs`（`run_public_page`）
 - 事件契约：`packages/core/src/manifest.rs`（`events` / `HOST_EVENT_KINDS`）、`kernel.rs`（`event_catalog` / `dispatch_event` / `open_read_only`）；`packages/server/src/platform/events.rs`、`event_api.rs`
+- Agent：`packages/server/src/platform/model_gateway.rs`（模型网关）、`agent.rs`（第一方系统应用运行时：对话/运行、工具调用闭环、控制台 `/api/console/agent*`）、`web.rs` `PlatformWebState.agent`、`console.rs`（`console/settings.json` 的 `modelGateway`）、`web_app/console.js`（工作台 → Agent）
 - 身份/安全：`auth.rs`、`totp.rs`、`password_policy.rs`、`recovery_rate.rs`、`metrics.rs`
 - 工作区与加密：`workspace.rs`、`workspace_e2ee.rs`、`workspace_e2ee_http.rs`
 - 扩展/应用：`admin_plugins.rs`、`instance.rs`、`apps/`、`packages/core`、`packages/host`

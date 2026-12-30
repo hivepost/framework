@@ -9,6 +9,7 @@ use super::backup::{create_backup, verify_backup, CreateBackupOptions};
 use super::backup_schedule::{self, BackupScheduleConfig};
 use super::backup_status::load_backup_status;
 use super::logging::RequestContext;
+use super::model_gateway::ModelGatewayConfig;
 use super::notify;
 use super::site_backup;
 use super::smtp;
@@ -57,6 +58,9 @@ struct ConsoleSettingsFile {
     /// SMTP 宿主服务配置（口令只写不回显；用于测试发送与后续系统通知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     smtp: Option<smtp::SmtpConfig>,
+    /// Agent 模型网关配置（API Key 只写不回显；OpenAI 兼容 `/chat/completions`）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    model_gateway: Option<ModelGatewayConfig>,
 }
 
 fn default_schema() -> u32 {
@@ -84,6 +88,22 @@ fn load_settings(data_dir: &Path) -> ConsoleSettingsFile {
 /// 读取已保存的 SMTP 配置（供系统通知等宿主服务复用；不含任何对外视图）。
 pub(crate) fn saved_smtp_config(data_dir: &Path) -> Option<smtp::SmtpConfig> {
     load_settings(data_dir).smtp
+}
+
+/// 读取已保存的模型网关配置（供 Agent 运行时复用；不含任何对外视图）。
+pub(crate) fn saved_model_gateway_config(data_dir: &Path) -> Option<ModelGatewayConfig> {
+    load_settings(data_dir).model_gateway
+}
+
+/// 保存模型网关配置到控制台设置文件（保留其它设置项；Unix 0600）。
+pub(crate) fn save_model_gateway_config(
+    data_dir: &Path,
+    config: &ModelGatewayConfig,
+) -> Result<(), String> {
+    let mut next = load_settings(data_dir);
+    next.schema = CONSOLE_SETTINGS_SCHEMA;
+    next.model_gateway = Some(config.clone());
+    save_settings(data_dir, &next)
 }
 
 /// 读取已保存的定时备份计划（未配置时返回默认关闭值）。

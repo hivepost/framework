@@ -12,6 +12,7 @@
 
   var VIEWS = {
     overview: { title: '总览', section: '工作台' },
+    agent: { title: 'Agent', section: '工作台' },
     content: { title: '内容', section: '管理' },
     appearance: { title: '外观', section: '管理' },
     extensions: { title: '扩展', section: '管理' },
@@ -40,6 +41,7 @@
     tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     events: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a8 8 0 0 1 16 0"/><path d="M7.5 11a4.5 4.5 0 0 1 9 0"/><circle cx="12" cy="11" r="1.4"/><path d="M12 13v7"/></svg>',
     tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
+    agent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="12" cy="3" r="1"/><path d="M9 12.5h.01M15 12.5h.01"/><path d="M9.5 16h5"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
     moon: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5z"/></svg>',
     external: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14 4h6v6"/><path d="M20 4 10 14"/><path d="M19 14v5a1 1 0 0 1-1 1H5a1 1 0 0 1-1-1V6a1 1 0 0 1 1-1h5"/></svg>',
@@ -88,6 +90,15 @@
     toolDetails: {},
     toolDetail: null,
     toolForm: null,
+    agent: null,
+    agentError: '',
+    agentConvId: '',
+    agentConv: null,
+    agentGatewayForm: null,
+    agentDraft: '',
+    agentBusy: false,
+    agentTestResult: null,
+    agentDetails: {},
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -254,6 +265,44 @@
       }
     }
   }
+  function agentGatewayFormFrom(gateway) {
+    var cfg = (gateway && gateway.config) || {};
+    var defaults = (gateway && gateway.defaults) || {};
+    return {
+      baseUrl: cfg.baseUrl || '',
+      model: cfg.model || '',
+      apiKey: '',
+      clearApiKey: false,
+      timeoutMs: String(cfg.timeoutMs || defaults.timeoutMs || 30000)
+    };
+  }
+  async function loadAgent() {
+    var data = await api('GET', '/api/console/agent');
+    state.agent = data;
+    if (!state.agentGatewayForm) state.agentGatewayForm = agentGatewayFormFrom(data.gateway);
+    var list = (data && data.conversations) || [];
+    if (!state.agentConvId && list.length) state.agentConvId = list[0].id;
+    var exists = list.some(function (item) { return item.id === state.agentConvId; });
+    if (state.agentConvId && !exists) {
+      state.agentConvId = list.length ? list[0].id : '';
+      state.agentConv = null;
+      state.agentDetails = {};
+    }
+  }
+  async function loadAgentConversation(id) {
+    var data = await api('GET', '/api/console/agent/conversations/' + encodeURIComponent(id));
+    state.agentConv = data.conversation;
+    var details = {};
+    var runs = (data.conversation && data.conversation.runs) || [];
+    var last = runs.length ? runs[runs.length - 1] : null;
+    var pending = (last && last.pending) || [];
+    for (var i = 0; i < pending.length; i++) {
+      try {
+        details[pending[i].invocationId] = await api('GET', '/api/console/capabilities/invocations/' + encodeURIComponent(pending[i].invocationId));
+      } catch (_) {}
+    }
+    state.agentDetails = details;
+  }
   async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
   async function loadTasks() { state.tasks = await api('GET', '/api/console/tasks'); }
   async function loadEvents() { state.events = await api('GET', '/api/console/events'); }
@@ -295,6 +344,19 @@
         }
       }
       else if (route === 'section') { await loadSections(); }
+      else if (route === 'agent') {
+        state.agentError = '';
+        state.agentGatewayForm = null;
+        state.agentTestResult = null;
+        await loadAgent();
+        if (state.agentConvId) {
+          try { await loadAgentConversation(state.agentConvId); }
+          catch (convErr) { state.agentConv = null; state.agentDetails = {}; }
+        } else {
+          state.agentConv = null;
+          state.agentDetails = {};
+        }
+      }
       else if (route === 'tools') {
         state.toolsError = '';
         state.toolDetail = null;
@@ -363,7 +425,7 @@
       else others.push(item);
     });
     var groups = [
-      { label: '工作台', items: [{ kind: 'view', id: 'overview' }] },
+      { label: '工作台', items: [{ kind: 'view', id: 'overview' }, { kind: 'view', id: 'agent' }] },
       {
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
@@ -468,6 +530,7 @@
     if (state.route === 'appearance') return viewAppearance();
     if (state.route === 'extensions') return viewExtensions();
     if (state.route === 'tools') return viewTools();
+    if (state.route === 'agent') return viewAgent();
     if (state.route === 'settings') return viewSettings();
     if (state.route === 'tasks') return viewTasks();
     if (state.route === 'events') return viewEvents();
@@ -1541,6 +1604,440 @@
         )
       ));
     }
+    return wrap;
+  }
+
+  /* -------------------- 视图：Agent（模型网关 + 工具调用闭环） -------------------- */
+
+  function agentRunStatusInfo(status) {
+    var map = {
+      running: ['运行中', 'accent'],
+      waiting_approval: ['等待工具审批', 'warn'],
+      completed: ['已完成', 'ok'],
+      failed: ['失败', 'err'],
+      idle: ['空闲', 'muted']
+    };
+    return map[status] || [status || '—', 'muted'];
+  }
+
+  async function saveAgentGateway() {
+    var form = state.agentGatewayForm;
+    if (!form) return;
+    var payload = {
+      baseUrl: String(form.baseUrl || '').trim(),
+      model: String(form.model || '').trim(),
+      clearApiKey: Boolean(form.clearApiKey)
+    };
+    if (form.apiKey) payload.apiKey = form.apiKey;
+    var timeout = parseInt(String(form.timeoutMs || '').trim(), 10);
+    if (!isNaN(timeout)) payload.timeoutMs = timeout;
+    try {
+      var view = await api('POST', '/api/console/agent/gateway', payload);
+      state.agentTestResult = null;
+      await loadAgent();
+      state.agentGatewayForm = agentGatewayFormFrom(view);
+      toast('模型网关设置已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err && err.message ? err.message : String(err), 'error');
+    }
+  }
+
+  async function testAgentGateway() {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    try {
+      var res = await api('POST', '/api/console/agent/gateway/test', {});
+      state.agentTestResult = {
+        ok: true,
+        text: '连接成功：模型 ' + (res.model || '—') + ' · ' + res.latencyMs + ' ms' + (res.preview ? ' · 返回「' + res.preview + '」' : '')
+      };
+      toast('模型网关测试成功', 'success');
+    } catch (err) {
+      state.agentTestResult = { ok: false, text: '测试失败：' + ((err && err.message) || '未知错误') };
+      toast((err && err.message) || '测试失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function newAgentConversation() {
+    if (state.agentBusy) return;
+    try {
+      var res = await api('POST', '/api/console/agent/conversations', {});
+      state.agentConvId = res.conversation.id;
+      state.agentConv = res.conversation;
+      state.agentError = '';
+      state.agentDetails = {};
+      await loadAgent();
+      await loadAgentConversation(state.agentConvId);
+      render();
+    } catch (err) {
+      toast((err && err.message) || '新建对话失败', 'error');
+    }
+  }
+
+  async function selectAgentConversation(id) {
+    if (state.agentBusy || state.agentConvId === id) return;
+    state.agentConvId = id;
+    state.agentConv = null;
+    state.agentDetails = {};
+    render();
+    try {
+      await loadAgentConversation(id);
+    } catch (err) {
+      toast((err && err.message) || '读取对话失败', 'error');
+    }
+    render();
+  }
+
+  async function deleteAgentConversation(id) {
+    if (state.agentBusy) return;
+    if (!window.confirm('删除这个对话及其全部消息记录？')) return;
+    try {
+      await api('DELETE', '/api/console/agent/conversations/' + encodeURIComponent(id));
+      if (state.agentConvId === id) {
+        state.agentConvId = '';
+        state.agentConv = null;
+        state.agentDetails = {};
+      }
+      await loadAgent();
+      if (state.agentConvId) await loadAgentConversation(state.agentConvId);
+      render();
+    } catch (err) {
+      toast((err && err.message) || '删除对话失败', 'error');
+    }
+  }
+
+  async function sendAgentMessage() {
+    if (state.agentBusy) return;
+    var conv = state.agentConv;
+    if (!conv) return;
+    var text = String(state.agentDraft || '').trim();
+    if (!text) { toast('请输入消息内容', 'error'); return; }
+    state.agentBusy = true;
+    state.agentError = '';
+    render();
+    try {
+      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/messages', { text: text });
+      state.agentConv = res.conversation;
+      state.agentDraft = '';
+      await loadAgent();
+      await loadAgentConversation(conv.id);
+    } catch (err) {
+      state.agentError = (err && err.message) || '发送失败';
+      toast(state.agentError, 'error');
+      try { await loadAgentConversation(conv.id); } catch (_) {}
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function continueAgentRun() {
+    var conv = state.agentConv;
+    if (!conv) { state.agentBusy = false; render(); return; }
+    var runs = conv.runs || [];
+    var last = runs.length ? runs[runs.length - 1] : null;
+    if (!last) { state.agentBusy = false; render(); return; }
+    try {
+      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/runs/' + encodeURIComponent(last.runId) + '/continue', {});
+      state.agentConv = res.conversation;
+      await loadAgent();
+      await loadAgentConversation(conv.id);
+    } catch (err) {
+      toast((err && err.message) || '继续运行失败', 'error');
+      try { await loadAgentConversation(conv.id); } catch (_) {}
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function approveAgentInvocation(id) {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    var base = '/api/console/capabilities/invocations/' + encodeURIComponent(id);
+    try {
+      await api('POST', base + '/approve', {});
+      try {
+        await api('POST', base + '/execute', {});
+        toast('已批准并执行', 'success');
+      } catch (_) {
+        toast('已批准，但工具执行失败', 'error');
+      }
+      await continueAgentRun();
+    } catch (err) {
+      toast((err && err.message) || '审批失败', 'error');
+      state.agentBusy = false;
+      render();
+    }
+  }
+
+  async function denyAgentInvocation(id) {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    try {
+      await api('POST', '/api/console/capabilities/invocations/' + encodeURIComponent(id) + '/deny', {});
+      toast('已拒绝该调用', 'success');
+      await continueAgentRun();
+    } catch (err) {
+      toast((err && err.message) || '拒绝失败', 'error');
+      state.agentBusy = false;
+      render();
+    }
+  }
+
+  function renderAgentGatewayCard() {
+    var data = state.agent;
+    var gateway = (data && data.gateway) || {};
+    var form = state.agentGatewayForm || agentGatewayFormFrom(gateway);
+    var configured = Boolean(gateway.configured);
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '模型网关' }),
+          h('p', { class: 'card-desc', text: 'OpenAI 兼容 /chat/completions 接口（云端厂商或本地推理服务均可）。API Key 只写不回显；模型调用由宿主发起，错误不包含密钥。' })
+        ),
+        h('span', { class: 'badge ' + (configured ? 'ok' : 'muted'), text: configured ? '已配置' : '未配置' })
+      )
+    );
+    var baseInput = h('input', { class: 'input', id: 'agent-base-url', type: 'text', placeholder: 'https://api.example.com/v1', autocomplete: 'off', spellcheck: 'false' });
+    baseInput.value = form.baseUrl || '';
+    baseInput.addEventListener('input', function () { if (state.agentGatewayForm) state.agentGatewayForm.baseUrl = baseInput.value; });
+    var modelInput = h('input', { class: 'input', id: 'agent-model', type: 'text', placeholder: '例如 gpt-4o-mini / qwen2.5-7b-instruct', autocomplete: 'off', spellcheck: 'false' });
+    modelInput.value = form.model || '';
+    modelInput.addEventListener('input', function () { if (state.agentGatewayForm) state.agentGatewayForm.model = modelInput.value; });
+    var keyInput = h('input', { class: 'input', id: 'agent-api-key', type: 'password', autocomplete: 'new-password', placeholder: (gateway.config && gateway.config.apiKeySet) ? '已设置（留空保持原值）' : '未设置（本地服务可留空）' });
+    keyInput.value = form.apiKey || '';
+    keyInput.addEventListener('input', function () { if (state.agentGatewayForm) state.agentGatewayForm.apiKey = keyInput.value; });
+    var timeoutInput = h('input', { class: 'input', id: 'agent-timeout', type: 'number', min: '1000', max: '120000', step: '500' });
+    timeoutInput.value = form.timeoutMs || '';
+    timeoutInput.addEventListener('input', function () { if (state.agentGatewayForm) state.agentGatewayForm.timeoutMs = timeoutInput.value; });
+    var clearRow = null;
+    if (gateway.config && gateway.config.apiKeySet) {
+      var clearBox = h('input', { type: 'checkbox', id: 'agent-clear-key' });
+      clearBox.checked = Boolean(form.clearApiKey);
+      clearBox.addEventListener('change', function () { if (state.agentGatewayForm) state.agentGatewayForm.clearApiKey = clearBox.checked; });
+      clearRow = h('label', { class: 'agent-check', for: 'agent-clear-key' }, clearBox, h('span', { text: '清除已保存的 API Key' }));
+    }
+    card.appendChild(h('div', { class: 'field-grid' },
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-base-url', text: 'Base URL' }),
+        baseInput,
+        h('span', { class: 'help', text: '填到 /v1 路径即可，宿主自动追加 /chat/completions；仅支持 http:// 或 https://。' })
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-model', text: '模型名称' }),
+        modelInput,
+        h('span', { class: 'help', text: '传给模型服务的 model 字段。' })
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-api-key', text: 'API Key' }),
+        keyInput,
+        h('span', { class: 'help', text: '只写不回显；留空保存时保持原值。' }),
+        clearRow
+      ),
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-timeout', text: '超时（毫秒）' }),
+        timeoutInput,
+        h('span', { class: 'help', text: '1000–120000 毫秒，默认 30000。' })
+      )
+    ));
+    var testNote = null;
+    if (state.agentTestResult) {
+      testNote = h('div', { class: 'notice ' + (state.agentTestResult.ok ? '' : 'error'), text: state.agentTestResult.text });
+    }
+    if (testNote) card.appendChild(testNote);
+    card.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: configured ? ('当前模型：' + ((gateway.config && gateway.config.model) || '—')) : '尚未配置模型网关' }),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn btn-sm', type: 'button', text: state.agentBusy ? '测试中…' : '测试连接', disabled: state.agentBusy, onclick: testAgentGateway }),
+      h('button', { class: 'btn primary btn-sm', type: 'button', text: '保存设置', onclick: saveAgentGateway })
+    ));
+    return card;
+  }
+
+  function renderAgentMessages(conv) {
+    var box = h('div', { class: 'agent-messages' });
+    var messages = (conv && conv.messages) || [];
+    if (!messages.length) {
+      box.appendChild(h('div', { class: 'empty', text: '还没有消息。输入任务后，模型会通过工具调用闭环完成：登记待确认调用 → 控制台人工批准并执行 → 结果回填给模型继续生成回复。' }));
+      return box;
+    }
+    messages.forEach(function (msg) {
+      if (msg.role === 'user') {
+        box.appendChild(h('div', { class: 'agent-msg user' },
+          h('div', { class: 'agent-msg-role', text: '你 · ' + formatTimestamp(msg.atMs) }),
+          h('div', { class: 'agent-msg-text', text: msg.content || '' })
+        ));
+      } else if (msg.role === 'assistant') {
+        var body = h('div', { class: 'agent-msg assistant' },
+          h('div', { class: 'agent-msg-role', text: 'Agent · ' + formatTimestamp(msg.atMs) })
+        );
+        if (msg.content) body.appendChild(h('div', { class: 'agent-msg-text', text: msg.content }));
+        if (msg.toolCalls && msg.toolCalls.length) {
+          var calls = h('div', { class: 'agent-tool-calls' });
+          msg.toolCalls.forEach(function (call) {
+            calls.appendChild(h('span', { class: 'agent-tool-tag', text: '调用工具 ' + call.name }));
+          });
+          body.appendChild(calls);
+        }
+        box.appendChild(body);
+      } else if (msg.role === 'tool') {
+        var text = msg.content || '';
+        if (text.length > 1200) text = text.slice(0, 1200) + '\n…（已截断显示，完整结果保存在本机状态文件）';
+        box.appendChild(h('div', { class: 'agent-msg tool' },
+          h('div', { class: 'agent-msg-role', text: '工具结果 · ' + (msg.toolName || 'tool') }),
+          h('pre', { class: 'agent-tool-result', text: text })
+        ));
+      }
+    });
+    return box;
+  }
+
+  function renderAgentRunState(conv) {
+    var runs = (conv && conv.runs) || [];
+    var run = runs.length ? runs[runs.length - 1] : null;
+    if (!run) return null;
+    if (run.status === 'waiting_approval') {
+      var box = h('div', { class: 'agent-approval' },
+        h('div', { class: 'item-title-row' },
+          h('strong', { text: '等待工具审批' }),
+          h('span', { class: 'badge warn', text: (run.pending || []).length + ' 个待确认调用' })
+        ),
+        h('p', { class: 'help', text: '模型请求调用以下工具；批准后宿主执行工具，并把结果回填给模型继续生成回复。拒绝会告知模型调用被拒。' })
+      );
+      (run.pending || []).forEach(function (item) {
+        var detail = state.agentDetails && state.agentDetails[item.invocationId];
+        var itemBox = h('div', { class: 'agent-approval-item' },
+          h('div', { class: 'agent-approval-head' },
+            h('strong', { text: item.toolName }),
+            h('span', { class: 'item-meta', text: item.invocationId }),
+            h('span', { class: 'badge accent', text: '待确认' })
+          )
+        );
+        if (detail && detail.input !== undefined) {
+          itemBox.appendChild(toolJsonBlock('工具输入', detail.input));
+        } else {
+          itemBox.appendChild(h('p', { class: 'help', text: '工具输入载荷不可用或已清理。' }));
+        }
+        itemBox.appendChild(h('div', { class: 'card-foot' },
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'btn primary btn-sm', type: 'button', text: state.agentBusy ? '处理中…' : '批准并执行', disabled: state.agentBusy, onclick: function () { approveAgentInvocation(item.invocationId); } }),
+          h('button', { class: 'btn btn-sm ghost', type: 'button', text: '拒绝', disabled: state.agentBusy, onclick: function () { denyAgentInvocation(item.invocationId); } })
+        ));
+        box.appendChild(itemBox);
+      });
+      return box;
+    }
+    if (run.status === 'failed') {
+      var detailText = (run.error || 'agent.failed') + (run.errorMessage ? '：' + run.errorMessage : '');
+      return h('div', { class: 'notice error', text: '运行失败 · ' + detailText });
+    }
+    return null;
+  }
+
+  function viewAgent() {
+    var wrap = h('div', null, pageHead('工作台', 'Agent', '第一方系统应用：模型网关 + 工具调用闭环。模型经宿主能力面调用工具（宿主内置只读工具与已授权的插件动作），每次工具调用都先登记待确认，由控制台人工批准执行后回填结果。'));
+    if (state.agentError) wrap.appendChild(h('div', { class: 'notice error', text: state.agentError }));
+    var data = state.agent;
+    if (!data) {
+      wrap.appendChild(loadingCard('正在读取 Agent 状态…'));
+      return wrap;
+    }
+    wrap.appendChild(renderAgentGatewayCard());
+
+    var conversations = data.conversations || [];
+    var tools = data.tools || [];
+    var side = h('section', { class: 'card agent-side' },
+      h('div', { class: 'card-head' },
+        h('h2', { class: 'card-title', text: '对话' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '新建对话', disabled: state.agentBusy, onclick: newAgentConversation })
+      ),
+      h('p', { class: 'card-desc', text: '最多 ' + ((data.limits && data.limits.maxConversations) || 20) + ' 个对话；消息只保存在本机数据目录，不写审计正文。' })
+    );
+    var convList = h('div', { class: 'agent-conv-list' });
+    if (!conversations.length) {
+      convList.appendChild(h('div', { class: 'empty', text: '暂无对话，点击「新建对话」开始。' }));
+    }
+    conversations.forEach(function (item) {
+      var info = agentRunStatusInfo(item.status);
+      var active = item.id === state.agentConvId;
+      convList.appendChild(h('div', { class: 'agent-conv' + (active ? ' is-active' : '') },
+        h('button', {
+          class: 'agent-conv-body', type: 'button',
+          onclick: function () { selectAgentConversation(item.id); }
+        },
+          h('span', { class: 'agent-conv-title', text: item.title || item.id }),
+          h('span', { class: 'agent-conv-meta', text: item.messageCount + ' 条消息 · ' + info[0] })
+        ),
+        h('button', {
+          class: 'icon-btn', type: 'button', title: '删除对话', 'aria-label': '删除对话', text: '×',
+          onclick: function () { deleteAgentConversation(item.id); }
+        })
+      ));
+    });
+    side.appendChild(convList);
+    side.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '可用工具 ' + tools.length + ' 个' }),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn btn-sm ghost', type: 'button', text: '刷新', disabled: state.agentBusy, onclick: function () { ensureRouteData('agent').then(render); } })
+    ));
+    side.appendChild(h('div', { class: 'agent-tool-list' },
+      tools.map(function (tool) {
+        return h('div', { class: 'agent-tool-row' },
+          h('span', { class: 'mono', text: tool.name }),
+          h('span', { class: 'badge muted', text: tool.host ? '宿主内置' : (tool.sourceType || '插件') })
+        );
+      })
+    ));
+
+    var conv = state.agentConv;
+    var main = h('section', { class: 'card agent-main' });
+    if (!conv) {
+      main.appendChild(h('div', { class: 'empty', text: '新建或选择一个对话后即可与 Agent 对话。' }));
+    } else {
+      var runs = conv.runs || [];
+      var lastRun = runs.length ? runs[runs.length - 1] : null;
+      var info2 = agentRunStatusInfo(lastRun ? lastRun.status : 'idle');
+      main.appendChild(h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: conv.title || conv.id }),
+          h('p', { class: 'card-desc', text: conv.id + ' · ' + formatTimestamp(conv.updatedAtMs) })
+        ),
+        h('span', { class: 'badge ' + info2[1], text: info2[0] })
+      ));
+      if (lastRun && lastRun.status === 'completed') {
+        var usage = lastRun.usage || {};
+        main.appendChild(h('p', { class: 'help', text: '最近运行 ' + lastRun.runId + '：' + lastRun.turns + ' 次模型调用 · Token ' + (usage.totalTokens || 0) }));
+      }
+      main.appendChild(renderAgentMessages(conv));
+      var runState = renderAgentRunState(conv);
+      if (runState) main.appendChild(runState);
+      if (lastRun && lastRun.status === 'running') {
+        main.appendChild(h('div', { class: 'notice', text: '模型响应中…' }));
+      }
+      var composer = h('div', { class: 'agent-composer' });
+      var textarea = h('textarea', { class: 'input textarea agent-textarea', rows: '3', maxlength: '4000', placeholder: '输入任务，例如：检查站点健康并总结存在的问题…', 'aria-label': 'Agent 消息' });
+      textarea.value = state.agentDraft || '';
+      textarea.disabled = state.agentBusy;
+      textarea.addEventListener('input', function () { state.agentDraft = textarea.value; });
+      composer.appendChild(textarea);
+      var gatewayReady = Boolean(data.gateway && data.gateway.configured);
+      var waiting = Boolean(lastRun && lastRun.status === 'waiting_approval');
+      var sendDisabled = state.agentBusy || waiting || !gatewayReady;
+      var hint = !gatewayReady ? '请先配置并保存模型网关。' : (waiting ? '请先处理上方待审批的工具调用。' : '发送后模型可能请求工具调用；每次调用都会暂停等待你在上方批准。');
+      composer.appendChild(h('div', { class: 'agent-composer-foot' },
+        h('span', { class: 'help', text: hint }),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn primary', type: 'button', text: state.agentBusy ? '处理中…' : '发送', disabled: sendDisabled, onclick: sendAgentMessage })
+      ));
+      main.appendChild(composer);
+    }
+
+    wrap.appendChild(h('div', { class: 'agent-layout' }, side, main));
     return wrap;
   }
 
