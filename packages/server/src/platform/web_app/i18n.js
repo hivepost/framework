@@ -1674,6 +1674,9 @@
     '将重新校验清单、进入维护模式并自动创建升级回滚点；可随时取消升级准备。': 'Re-verifies the manifest, enters maintenance mode and automatically creates an upgrade rollback point; preparation can be cancelled at any time.',
     '开始升级准备会重新校验更新清单，自动开启维护模式并创建升级回滚点；可随时取消升级准备并恢复维护状态。继续？': 'Starting upgrade preparation re-verifies the update manifest, enables maintenance mode and creates an upgrade rollback point; you can cancel preparation at any time to restore the maintenance state. Continue?',
     '升级准备已重新校验更新清单；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。': 'Upgrade preparation re-verified the update manifest; the site stays in maintenance mode and an upgrade rollback point was created automatically. You can cancel preparation at any time to restore the previous maintenance state.',
+    '本次升级由「自动安全更新」任务在维护窗口内自动完成门控、回滚点与应用到站点（仅 security 通道）；切换到新发布并重启由服务端在收到切换请求后自动执行，也可由管理员手动确认。': 'This upgrade was automatically gated, rollback-pointed and applied by the automatic security update task inside the maintenance window (security channel only); the server performs the release switch and restart after receiving the switch request, or an administrator can confirm it manually.',
+    '已请求切换重启：服务端即将自动切换发布并重启（新进程启动后自动收尾）；页面会自动刷新，也可点击下方按钮立即切换。': 'Switch and restart requested: the server will automatically switch the release and restart (the new process finalizes on boot); the page refreshes automatically, or click the button below to switch now.',
+    '已请求切换重启：服务端 watcher 会自动切换发布并重启服务': 'Switch and restart requested: the server watcher will switch the release and restart the service automatically',
   };
 
   var lang = 'zh';

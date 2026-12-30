@@ -53,7 +53,7 @@ const TASKS: &[TaskDescriptor] = &[
     TaskDescriptor {
         id: TASK_UPDATE_AUTO,
         title: "自动安全更新",
-        description: "实例管理员显式开启自动安全更新且处于维护窗口时，检查 security 通道官方签名清单，复用全量门控、升级锁、升级前回滚点、暂存/解包/应用与健康检查，只自动安装 security 通道安全更新；应用后等待管理员切换发布并重启。",
+        description: "实例管理员显式开启自动安全更新且处于维护窗口时，检查 security 通道官方签名清单，复用全量门控、升级锁、升级前回滚点、暂存/解包/应用与健康检查，只自动安装 security 通道安全更新；应用成功后写入切换请求，由服务端自动切换发布并重启（容器/systemd 形态保持 manual-deploy 提示）。",
         needs_password: false,
     },
 ];
@@ -573,7 +573,7 @@ pub fn tasks_view(data_dir: &Path, now_ms: u64) -> Value {
                 "口令文件只保存在服务器本机（建议权限 600），不要写入控制台、脚本或版本库。",
                 "修改控制台「设置 → 备份」的间隔或保留份数后无需改写定时器命令。",
                 "Agent 定时任务（agent.scheduled）由同一 task-run 每小时检查：有启用的定时任务时按各自间隔判断到期并在专属对话中运行；模型需已配置，工具调用受 Agent 工具审批策略约束（等待审批的运行会让该任务在下次检查时跳过直到处理完成）。",
-                "自动安全更新（update.auto）仅当实例管理员显式开启后启用：只检查 security 通道官方签名清单，且仅在维护窗口内执行（窗口未启用时不限时间）；复用全量门控、升级锁、升级前自动回滚点、暂存/解包/应用与健康检查，应用后仍需管理员在更新页切换到新发布并重启。"
+                "自动安全更新（update.auto）仅当实例管理员显式开启后启用：只检查 security 通道官方签名清单，且仅在维护窗口内执行（窗口未启用时不限时间）；复用全量门控、升级锁、升级前自动回滚点、暂存/解包/应用与健康检查，应用成功后原子写入切换请求（data/ops/upgrade-switch-request.json），由运行中的服务端 watcher 校验后自动切换发布并重启（新进程启动收尾到 restarted）；容器/systemd 形态不原地改文件，保持 manual-deploy 提示。"
             ]
         },
         "recentEvents": events::recent_events(data_dir, 10),

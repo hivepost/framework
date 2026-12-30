@@ -62,9 +62,19 @@ pub const UPDATE_FEED_URL_ENV: &str = "HIVEPOST_UPDATE_FEED_URL";
 const AUDIT_ACTION: &str = "system.update.check";
 const AUDIT_UPGRADE_START: &str = "system.upgrade.start";
 const AUDIT_UPGRADE_FAIL: &str = "system.upgrade.fail";
+const AUDIT_SWITCH_REQUEST: &str = "system.upgrade.switch-request";
 const UPGRADE_TX_REL: &str = "ops/upgrade-transaction.json";
 const UPGRADE_TX_SCHEMA: u32 = 1;
 const UPGRADE_TX_MAX_BYTES: u64 = 64 * 1024;
+const SWITCH_REQUEST_REL: &str = "ops/upgrade-switch-request.json";
+const SWITCH_REQUEST_SCHEMA: u32 = 1;
+const SWITCH_REQUEST_MAX_BYTES: u64 = 16 * 1024;
+const SWITCH_REQUEST_TTL_MS: u64 = 24 * 3_600_000;
+const SWITCH_REQUEST_FUTURE_SKEW_MS: u64 = 60_000;
+const AUTO_SWITCH_REQUEST_ID: &str = "auto-switch-request";
+const SWITCH_REQUEST_WATCHER_DEFAULT_MS: u64 = 2_000;
+const SWITCH_REQUEST_WATCHER_MIN_MS: u64 = 50;
+pub const SWITCH_REQUEST_POLL_ENV: &str = "HIVEPOST_SWITCH_REQUEST_POLL_MS";
 const UPGRADE_MAINTENANCE_NOTICE: &str = "站点正在升级，请稍候。";
 const MAX_PACKAGE_UPLOAD_BYTES: usize = 512 * 1024 * 1024;
 const PACKAGE_FETCH_TIMEOUT: Duration = Duration::from_secs(120);
@@ -1203,6 +1213,56 @@ struct RestartInfo {
     plan_file: Option<String>,
 }
 
+/// 自动安全更新应用成功后由 ops 进程写入的切换重启请求（`data/ops/upgrade-switch-request.json`）：
+/// 服务端 watcher 校验当前事务（applied、trigger=auto、security、令牌/目标版本一致、站点形态、未过期）
+/// 后消费并复用 `POST /api/console/updates/upgrade/switch` 的切换重启实现，由新进程启动收尾。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SwitchRequest {
+    schema: u32,
+    token: String,
+    to_version: String,
+    requested_at_ms: u64,
+    source: String,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum SwitchRequestReject {
+    Invalid,
+    Expired,
+    Deployment,
+    Stale,
+    Mismatch,
+}
+
+impl SwitchRequestReject {
+    fn reason(self) -> &'static str {
+        match self {
+            SwitchRequestReject::Invalid => "switch-request-invalid",
+            SwitchRequestReject::Expired => "switch-request-expired",
+            SwitchRequestReject::Deployment => "switch-request-deployment",
+            SwitchRequestReject::Stale => "switch-request-stale",
+            SwitchRequestReject::Mismatch => "switch-request-mismatch",
+        }
+    }
+
+    fn code(self) -> &'static str {
+        match self {
+            SwitchRequestReject::Invalid => "upgrade.switch-request-invalid",
+            SwitchRequestReject::Expired => "upgrade.switch-request-expired",
+            SwitchRequestReject::Deployment => "upgrade.switch-request-deployment",
+            SwitchRequestReject::Stale => "upgrade.switch-request-stale",
+            SwitchRequestReject::Mismatch => "upgrade.switch-request-mismatch",
+        }
+    }
+}
+
+enum SwitchRequestOutcome {
+    None,
+    Dropped,
+    Consumed,
+}
+
 #[derive(Debug, Deserialize, Default)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EmptyRequest {}
@@ -1304,6 +1364,127 @@ fn remove_upgrade_tx(data_dir: &Path) {
     let _ = fs::remove_file(upgrade_tx_path(data_dir));
 }
 
+fn switch_request_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(SWITCH_REQUEST_REL)
+}
+
+fn read_switch_request(data_dir: &Path) -> Result<Option<SwitchRequest>, String> {
+    let path = switch_request_path(data_dir);
+    let meta = match fs::metadata(&path) {
+        Ok(meta) => meta,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err("读取切换请求文件失败".to_string()),
+    };
+    if meta.len() > SWITCH_REQUEST_MAX_BYTES {
+        return Err("切换请求文件超过大小上限".to_string());
+    }
+    let raw = fs::read_to_string(&path).map_err(|_| "读取切换请求文件失败".to_string())?;
+    let request: SwitchRequest =
+        serde_json::from_str(&raw).map_err(|_| "切换请求文件损坏".to_string())?;
+    if request.schema != SWITCH_REQUEST_SCHEMA {
+        return Err("切换请求文件版本不受支持".to_string());
+    }
+    if request.source.trim().is_empty() || request.source.len() > 32 {
+        return Err("切换请求来源非法".to_string());
+    }
+    Ok(Some(request))
+}
+
+/// 原子写入切换重启请求（0600）：仅由 `update.auto` 在应用成功并处于 `applied` 后调用。
+fn write_switch_request(
+    data_dir: &Path,
+    tx: &UpgradeTransaction,
+    source: &str,
+    requested_at_ms: u64,
+) -> Result<(), String> {
+    let request = SwitchRequest {
+        schema: SWITCH_REQUEST_SCHEMA,
+        token: tx.token.clone(),
+        to_version: tx.to_version.clone(),
+        requested_at_ms,
+        source: source.to_string(),
+    };
+    let path = switch_request_path(data_dir);
+    let Some(parent) = path.parent() else {
+        return Err("切换请求路径非法".to_string());
+    };
+    fs::create_dir_all(parent).map_err(|e| format!("创建切换请求目录失败：{e}"))?;
+    let body =
+        serde_json::to_vec_pretty(&request).map_err(|e| format!("序列化切换请求失败：{e}"))?;
+    let tmp = path.with_extension("json.tmp");
+    fs::write(&tmp, &body).map_err(|e| format!("写入切换请求失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("替换切换请求失败：{e}"))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(())
+}
+
+/// 删除待处理的切换重启请求；返回是否确实删除了旧文件（清理路径与回滚点恢复共用）。
+pub(crate) fn remove_switch_request(data_dir: &Path) -> bool {
+    fs::remove_file(switch_request_path(data_dir)).is_ok()
+}
+
+fn validate_switch_request(
+    request: &SwitchRequest,
+    tx: Option<&UpgradeTransaction>,
+    now_ms: u64,
+    form: DeploymentForm,
+) -> Result<(), SwitchRequestReject> {
+    if request.schema != SWITCH_REQUEST_SCHEMA || request.source != "auto" {
+        return Err(SwitchRequestReject::Invalid);
+    }
+    if request.requested_at_ms == 0
+        || request.requested_at_ms > now_ms.saturating_add(SWITCH_REQUEST_FUTURE_SKEW_MS)
+        || now_ms.saturating_sub(request.requested_at_ms) > SWITCH_REQUEST_TTL_MS
+    {
+        return Err(SwitchRequestReject::Expired);
+    }
+    if form != DeploymentForm::Site {
+        return Err(SwitchRequestReject::Deployment);
+    }
+    let Some(tx) = tx else {
+        return Err(SwitchRequestReject::Stale);
+    };
+    if tx.stage != "applied" {
+        return Err(SwitchRequestReject::Stale);
+    }
+    if tx.trigger.as_deref() != Some("auto")
+        || tx.channel != "security"
+        || tx.token != request.token
+        || tx.to_version != request.to_version
+    {
+        return Err(SwitchRequestReject::Mismatch);
+    }
+    Ok(())
+}
+
+/// 更新视图里的待处理切换请求摘要（不回显令牌）：只有与当前 applied 自动事务匹配且未过期才算 `pending`。
+fn upgrade_switch_request_view(data_dir: &Path, tx: Option<&UpgradeTransaction>) -> Value {
+    match read_switch_request(data_dir) {
+        Ok(None) => Value::Null,
+        Ok(Some(request)) => {
+            let now_ms = site_backup::now_unix_ms();
+            let form = deployment::detect_deployment_form();
+            let valid = validate_switch_request(&request, tx, now_ms, form).is_ok();
+            json!({
+                "toVersion": request.to_version,
+                "requestedAtMs": request.requested_at_ms,
+                "source": request.source,
+                "pending": valid,
+            })
+        }
+        Err(_) => json!({ "pending": false, "invalid": true }),
+    }
+}
+
 fn upgrade_transaction_view(tx: &UpgradeTransaction) -> Value {
     json!({
         "stage": tx.stage,
@@ -1343,6 +1524,7 @@ fn full_view_after_switch(
                 "inProgress": true,
                 "transaction": upgrade_transaction_view(tx),
                 "lastRestart": deployment::read_restart_result(&state.data_dir),
+                "switchRequest": Value::Null,
             }),
         );
     }
@@ -1356,17 +1538,20 @@ fn upgrade_view(data_dir: &Path) -> Value {
             "inProgress": false,
             "transaction": null,
             "lastRestart": last_restart,
+            "switchRequest": upgrade_switch_request_view(data_dir, None),
         }),
         Ok(Some(tx)) => json!({
             "inProgress": true,
             "transaction": upgrade_transaction_view(&tx),
             "lastRestart": last_restart,
+            "switchRequest": upgrade_switch_request_view(data_dir, Some(&tx)),
         }),
         Err(message) => json!({
             "inProgress": true,
             "transaction": null,
             "error": message,
             "lastRestart": last_restart,
+            "switchRequest": upgrade_switch_request_view(data_dir, None),
         }),
     }
 }
@@ -1593,6 +1778,7 @@ async fn prepare_upgrade_inner(
                     || switched_to_current(&state.data_dir, &existing) =>
             {
                 remove_upgrade_tx(&state.data_dir);
+                remove_switch_request(&state.data_dir);
             }
             _ => {
                 return Err(PrepareFailure::plain(fail_code(
@@ -1672,7 +1858,10 @@ async fn prepare_upgrade_from_evaluated(
         updated_at_ms: now_ms,
     };
     match create_upgrade_tx_exclusive(&state.data_dir, &tx) {
-        Ok(()) => {}
+        Ok(()) => {
+            // 新事务使用新令牌：旧切换请求立即失效并清理，避免 watcher 误消费。
+            remove_switch_request(&state.data_dir);
+        }
         Err(true) => {
             return Err(PrepareFailure::plain(fail_code(
                 "upgrade.in-progress",
@@ -1798,6 +1987,7 @@ async fn upgrade_abort(
     let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
     let removed_unpacked = remove_unpacked_package(&state.data_dir, &tx.to_version);
     remove_upgrade_tx(&state.data_dir);
+    let removed_switch_request = remove_switch_request(&state.data_dir);
     audit_upgrade(
         &state,
         &session,
@@ -1812,6 +2002,7 @@ async fn upgrade_abort(
             "rollbackPointId": tx.rollback_point_id,
             "stagedRemoved": removed_staged,
             "unpackedRemoved": removed_unpacked,
+            "switchRequestRemoved": removed_switch_request,
             "maintenanceRestored": true,
         }),
     )
@@ -3405,6 +3596,7 @@ async fn apply_fail(
         })
         .unwrap_or(false);
     remove_upgrade_tx(&state.data_dir);
+    let removed_switch_request = remove_switch_request(&state.data_dir);
     let rolled_back = rollback_result.is_ok();
     if rolled_back {
         super::rollback_points::audit_rollback(
@@ -3436,6 +3628,7 @@ async fn apply_fail(
             "stagedRemoved": removed_staged,
             "unpackedRemoved": removed_unpacked,
             "releaseRemoved": removed_release,
+            "switchRequestRemoved": removed_switch_request,
         }),
     )
     .await;
@@ -3620,6 +3813,8 @@ async fn upgrade_apply(
     }
     let _ = remove_staged_package(&state.data_dir, &tx.to_version);
     let _ = remove_unpacked_package(&state.data_dir, &tx.to_version);
+    // 旧的切换请求随本次应用成功失效；自动安全更新会在响应返回后写入新的切换请求。
+    remove_switch_request(&state.data_dir);
     let _ = super::console::set_maintenance_status(
         &state.data_dir,
         tx.maintenance_prev_enabled,
@@ -3633,6 +3828,7 @@ async fn upgrade_apply(
         "success",
         json!({
             "stage": "applied",
+            "trigger": tx.trigger,
             "fromVersion": tx.from_version,
             "toVersion": tx.to_version,
             "sha256": tx.sha256,
@@ -3686,10 +3882,25 @@ async fn upgrade_switch(
             "切换发布不接受未知字段（请求体为 {} 或空）",
         );
     }
+    switch_release_inner(&state, &session, &request_ctx).await
+}
+
+/// 发布切换与重启的共享实现：控制台手动切换与自动安全更新的切换请求 watcher 共用同一路径
+/// （审计身份由传入会话决定：系统会话 `account_id` 为空时记为 `system` 且 `auto: true`）。
+async fn switch_release_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+) -> Response {
+    let state = state.clone();
+    let session = session.clone();
+    let request_ctx = request_ctx.clone();
     let _guard = match UpgradeOpGuard::acquire() {
         Ok(guard) => guard,
         Err(failure) => return json_error(failure.status, failure.code, failure.message),
     };
+    // 一旦进入切换流程（手动或 watcher 消费），旧的切换请求立即失效，避免重入或被二次消费。
+    remove_switch_request(&state.data_dir);
     let tx = match read_upgrade_tx(&state.data_dir) {
         Ok(Some(tx)) => tx,
         Ok(None) => {
@@ -3833,6 +4044,7 @@ async fn upgrade_switch(
             "success",
             json!({
                 "stage": "switched",
+                "trigger": tx.trigger,
                 "fromVersion": tx.from_version,
                 "toVersion": tx.to_version,
                 "sha256": tx.sha256,
@@ -3940,6 +4152,7 @@ async fn upgrade_switch(
             "success",
             json!({
                 "stage": "switched",
+                "trigger": tx.trigger,
                 "fromVersion": tx.from_version,
                 "toVersion": tx.to_version,
                 "sha256": tx.sha256,
@@ -3978,6 +4191,7 @@ async fn upgrade_switch(
             "success",
             json!({
                 "stage": "switched",
+                "trigger": tx.trigger,
                 "fromVersion": tx.from_version,
                 "toVersion": tx.to_version,
                 "sha256": tx.sha256,
@@ -4028,6 +4242,7 @@ pub(crate) async fn finalize_restart_on_boot(data_dir: &Path, auth: &PlatformAut
         deployment::write_restart_result(data_dir, &result);
     }
     remove_upgrade_tx(data_dir);
+    remove_switch_request(data_dir);
     auth.record_instance_audit(
         None,
         "system",
@@ -4045,6 +4260,8 @@ pub(crate) async fn finalize_restart_on_boot(data_dir: &Path, auth: &PlatformAut
             "rollbackPointId": tx.rollback_point_id,
             "release": format!("releases/{}", tx.to_version),
             "restartMode": tx.restart.as_ref().map(|info| info.mode.clone()),
+            "trigger": tx.trigger,
+            "auto": tx.trigger.as_deref() == Some("auto"),
             "prunedReleases": pruned_releases,
         }),
     )
@@ -4052,6 +4269,123 @@ pub(crate) async fn finalize_restart_on_boot(data_dir: &Path, auth: &PlatformAut
 }
 
 /* -------------------- 自动安全更新（4F-3 · update.auto 内置任务） -------------------- */
+
+async fn audit_switch_request_system(state: &PlatformWebState, outcome: &str, detail: Value) {
+    record_upgrade_audit(state, None, None, AUDIT_SWITCH_REQUEST, outcome, detail).await;
+}
+
+/// 服务端 watcher 的单次检查：读取并校验 `upgrade-switch-request.json`。
+/// - 无效/过期/部署形态不符/事务不匹配 → 删除请求并审计 `system.upgrade.switch-request`（failure），
+///   不重试、不改动事务（保持 applied）；
+/// - 有效 → 先删请求防重入，再以系统会话（actorType=system、auto: true、固定 request id
+///   `auto-switch-request`）调用与手动切换相同的 `switch_release_inner` 实现（切换并重启）。
+async fn process_switch_request_once(state: &PlatformWebState) -> SwitchRequestOutcome {
+    let path = switch_request_path(&state.data_dir);
+    if !path.is_file() {
+        return SwitchRequestOutcome::None;
+    }
+    let now_ms = site_backup::now_unix_ms();
+    let request = match read_switch_request(&state.data_dir) {
+        Ok(Some(request)) => request,
+        _ => {
+            let _ = fs::remove_file(&path);
+            audit_switch_request_system(
+                state,
+                "failure",
+                json!({
+                    "reason": SwitchRequestReject::Invalid.reason(),
+                    "code": SwitchRequestReject::Invalid.code(),
+                }),
+            )
+            .await;
+            return SwitchRequestOutcome::Dropped;
+        }
+    };
+    let form = deployment::detect_deployment_form();
+    let current_tx = read_upgrade_tx(&state.data_dir).ok().flatten();
+    if let Err(reject) = validate_switch_request(&request, current_tx.as_ref(), now_ms, form) {
+        let _ = fs::remove_file(&path);
+        let mut detail = json!({
+            "reason": reject.reason(),
+            "code": reject.code(),
+            "toVersion": request.to_version,
+            "source": request.source,
+            "requestedAtMs": request.requested_at_ms,
+        });
+        if let Some(tx) = current_tx.as_ref() {
+            if let Some(object) = detail.as_object_mut() {
+                object.insert("stage".to_string(), json!(tx.stage));
+            }
+        }
+        if reject == SwitchRequestReject::Deployment {
+            if let Some(object) = detail.as_object_mut() {
+                object.insert("deployment".to_string(), json!(form.as_str()));
+            }
+        }
+        audit_switch_request_system(state, "failure", detail).await;
+        return SwitchRequestOutcome::Dropped;
+    }
+    // 消费请求：先删除请求文件再执行切换，确保不会重入或重复消费。
+    if fs::remove_file(&path).is_err() {
+        audit_switch_request_system(
+            state,
+            "failure",
+            json!({
+                "reason": "switch-request-consume-failed",
+                "code": "upgrade.switch-request-io",
+                "toVersion": request.to_version,
+            }),
+        )
+        .await;
+        return SwitchRequestOutcome::Consumed;
+    }
+    audit_switch_request_system(
+        state,
+        "success",
+        json!({
+            "toVersion": request.to_version,
+            "source": request.source,
+            "requestedAtMs": request.requested_at_ms,
+            "trigger": "auto",
+            "requestId": AUTO_SWITCH_REQUEST_ID,
+        }),
+    )
+    .await;
+    let session = auto_system_session();
+    let request_ctx = RequestContext {
+        request_id: AUTO_SWITCH_REQUEST_ID.to_string(),
+    };
+    // 切换失败保留 applied（由切换实现写 system.upgrade.fail 审计），不重建请求、不循环重试。
+    let _ = switch_release_inner(state, &session, &request_ctx).await;
+    SwitchRequestOutcome::Consumed
+}
+
+/// 启动平台路由后挂载的轻量切换请求 watcher（轮询 `data/ops/upgrade-switch-request.json`）。
+/// 间隔由 `HIVEPOST_SWITCH_REQUEST_POLL_MS` 控制（默认 2000ms；0 关闭 watcher，供测试禁用）。
+pub(crate) fn spawn_switch_request_watcher(state: PlatformWebState) {
+    let poll_ms = env::var(SWITCH_REQUEST_POLL_ENV)
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .unwrap_or(SWITCH_REQUEST_WATCHER_DEFAULT_MS);
+    if poll_ms == 0 {
+        return;
+    }
+    if tokio::runtime::Handle::try_current().is_err() {
+        return;
+    }
+    let interval_ms = poll_ms.max(SWITCH_REQUEST_WATCHER_MIN_MS);
+    tokio::spawn(async move {
+        let mut ticker = tokio::time::interval(Duration::from_millis(interval_ms));
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        loop {
+            ticker.tick().await;
+            match process_switch_request_once(&state).await {
+                SwitchRequestOutcome::None | SwitchRequestOutcome::Dropped => continue,
+                SwitchRequestOutcome::Consumed => break,
+            }
+        }
+    });
+}
 
 const AUTO_RETRY_COOLDOWN_MS: u64 = 6 * 3_600_000;
 const AUTO_UPGRADE_REQUEST_ID: &str = "auto-security-update";
@@ -4170,6 +4504,7 @@ async fn cleanup_auto_failed_upgrade(
     let removed_staged = remove_staged_package(&state.data_dir, &tx.to_version);
     let removed_unpacked = remove_unpacked_package(&state.data_dir, &tx.to_version);
     remove_upgrade_tx(&state.data_dir);
+    let removed_switch_request = remove_switch_request(&state.data_dir);
     audit_upgrade_system(
         state,
         AUDIT_UPGRADE_FAIL,
@@ -4185,6 +4520,7 @@ async fn cleanup_auto_failed_upgrade(
             "maintenanceRestored": true,
             "stagedRemoved": removed_staged,
             "unpackedRemoved": removed_unpacked,
+            "switchRequestRemoved": removed_switch_request,
             "message": message,
         }),
     )
@@ -4207,8 +4543,9 @@ async fn cleanup_auto_failed_upgrade(
 
 /// `tasks.rs` 的 `update.auto` 任务实现：仅当实例管理员显式开启、处于维护窗口（或窗口未启用）、
 /// 站点目录部署且无进行中升级事务时，只检查 `security` 通道官方签名清单；通过 4A 全量门控后复用
-/// 升级事务（升级锁、维护模式、自动回滚点）、暂存、解包、应用与健康检查；只自动应用到 `applied`
-/// （文件与发布目录已安装、健康检查通过），发布切换与重启重启仍由管理员在更新页确认。
+/// 升级事务（升级锁、维护模式、自动回滚点）、暂存、解包、应用与健康检查；应用成功到 `applied`
+/// 后写入 `upgrade-switch-request.json`，由服务端 watcher 自动执行发布切换与重启并由新进程收尾；
+/// 容器/systemd 形态保持 manual-deploy 提示。
 pub(crate) async fn run_auto_security_in_ops(
     ctx: &super::tasks::TaskRunContext<'_>,
 ) -> Result<(String, Option<Value>), super::PlatformError> {
@@ -4597,12 +4934,37 @@ pub(crate) async fn run_auto_security_in_ops(
         return Err(PlatformError::new(auto_code_static(code), message));
     }
     let applied_at = site_backup::now_unix_ms();
+    // 应用成功且事务为 applied/trigger=auto/security（站点形态）时写入切换重启请求，
+    // 由运行中的服务端 watcher 校验后自动执行发布切换与重启，新进程启动收尾到 restarted。
+    let applied_tx = match read_upgrade_tx(&state.data_dir) {
+        Ok(Some(current))
+            if current.stage == "applied"
+                && current.trigger.as_deref() == Some("auto")
+                && current.channel == "security"
+                && form == DeploymentForm::Site =>
+        {
+            Some(current)
+        }
+        _ => None,
+    };
+    let switch_requested = match applied_tx.as_ref() {
+        Some(current) => write_switch_request(&state.data_dir, current, "auto", applied_at).is_ok(),
+        None => false,
+    };
     record_auto_attempt(&state.data_dir, &tx.to_version, "applied", None, applied_at);
-    Ok((
+    let summary = if switch_requested {
+        format!(
+            "已自动安装安全更新 v{}（当前运行 v{}），已请求服务端切换发布并重启",
+            tx.to_version, tx.from_version
+        )
+    } else {
         format!(
             "已自动安装安全更新 v{}（当前运行 v{}），等待管理员在更新页切换到新发布并重启",
             tx.to_version, tx.from_version
-        ),
+        )
+    };
+    Ok((
+        summary,
         Some(json!({
             "status": "applied",
             "trigger": "auto",
@@ -4612,6 +4974,7 @@ pub(crate) async fn run_auto_security_in_ops(
             "rollbackPointId": tx.rollback_point_id,
             "release": format!("releases/{}", tx.to_version),
             "restartPending": true,
+            "switchRequested": switch_requested,
         })),
     ))
 }
@@ -4762,6 +5125,134 @@ mod tests {
         assert_eq!(bad_settings.channel, "stable");
         assert!(!bad_settings.auto_security_enabled);
         assert!(!bad_settings.maintenance_window.enabled);
+    }
+
+    #[test]
+    fn switch_request_validation_checks_schema_time_deployment_and_transaction_match() {
+        let now = 100_000_000u64;
+        let tx = UpgradeTransaction {
+            schema: UPGRADE_TX_SCHEMA,
+            token: "a".repeat(32),
+            stage: "applied".to_string(),
+            from_version: "0.3.2".to_string(),
+            to_version: "0.4.0".to_string(),
+            channel: "security".to_string(),
+            trigger: Some("auto".to_string()),
+            sha256: "b".repeat(64),
+            key_fingerprint: "c".repeat(16),
+            rollback_point_id: Some("rp-1".to_string()),
+            package_url: None,
+            package_size_bytes: 10,
+            staged: None,
+            unpacked: None,
+            applied_at_ms: Some(now - 1000),
+            release: None,
+            switched_at_ms: None,
+            restart: None,
+            maintenance_prev_enabled: false,
+            maintenance_prev_message: None,
+            started_at_ms: now - 5000,
+            updated_at_ms: now - 1000,
+        };
+        let valid = SwitchRequest {
+            schema: SWITCH_REQUEST_SCHEMA,
+            token: "a".repeat(32),
+            to_version: "0.4.0".to_string(),
+            requested_at_ms: now - 500,
+            source: "auto".to_string(),
+        };
+        assert_eq!(
+            validate_switch_request(&valid, Some(&tx), now, DeploymentForm::Site),
+            Ok(())
+        );
+        // 无效来源/版本。
+        let mut bad_source = valid.clone();
+        bad_source.source = "manual".to_string();
+        assert_eq!(
+            validate_switch_request(&bad_source, Some(&tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Invalid)
+        );
+        let mut bad_schema = valid.clone();
+        bad_schema.schema = 2;
+        assert_eq!(
+            validate_switch_request(&bad_schema, Some(&tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Invalid)
+        );
+        // 过期（超过 TTL）与未来时间（超过允许偏差）均丢弃。
+        let mut expired = valid.clone();
+        expired.requested_at_ms = now - SWITCH_REQUEST_TTL_MS - 1;
+        assert_eq!(
+            validate_switch_request(&expired, Some(&tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Expired)
+        );
+        let mut future = valid.clone();
+        future.requested_at_ms = now + SWITCH_REQUEST_FUTURE_SKEW_MS + 1;
+        assert_eq!(
+            validate_switch_request(&future, Some(&tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Expired)
+        );
+        // 非站点部署形态不原地切换。
+        assert_eq!(
+            validate_switch_request(&valid, Some(&tx), now, DeploymentForm::Container),
+            Err(SwitchRequestReject::Deployment)
+        );
+        // 事务不存在或不在 applied 阶段 → stale。
+        assert_eq!(
+            validate_switch_request(&valid, None, now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Stale)
+        );
+        let mut prepared = tx.clone();
+        prepared.stage = "package-unpacked".to_string();
+        assert_eq!(
+            validate_switch_request(&valid, Some(&prepared), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Stale)
+        );
+        // 令牌/目标版本/触发来源/通道不匹配 → mismatch。
+        let mut mismatch_token = valid.clone();
+        mismatch_token.token = "d".repeat(32);
+        assert_eq!(
+            validate_switch_request(&mismatch_token, Some(&tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Mismatch)
+        );
+        let mut mismatch_version = valid.clone();
+        mismatch_version.to_version = "0.4.1".to_string();
+        assert_eq!(
+            validate_switch_request(&mismatch_version, Some(&tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Mismatch)
+        );
+        let mut manual_tx = tx.clone();
+        manual_tx.trigger = None;
+        assert_eq!(
+            validate_switch_request(&valid, Some(&manual_tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Mismatch)
+        );
+        let mut stable_tx = tx;
+        stable_tx.channel = "stable".to_string();
+        assert_eq!(
+            validate_switch_request(&valid, Some(&stable_tx), now, DeploymentForm::Site),
+            Err(SwitchRequestReject::Mismatch)
+        );
+
+        // 读写删往返 + 0600（Unix）。
+        let tmp = tempfile::tempdir().unwrap();
+        let data_dir = tmp.path();
+        assert!(read_switch_request(data_dir).unwrap().is_none());
+        write_switch_request(data_dir, &stable_tx, "auto", now - 10).unwrap();
+        let stored = read_switch_request(data_dir).unwrap().unwrap();
+        assert_eq!(stored.to_version, "0.4.0");
+        assert_eq!(stored.source, "auto");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(switch_request_path(data_dir))
+                .unwrap()
+                .permissions()
+                .mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        assert!(remove_switch_request(data_dir));
+        assert!(!remove_switch_request(data_dir));
+        assert!(read_switch_request(data_dir).unwrap().is_none());
     }
 
     #[test]

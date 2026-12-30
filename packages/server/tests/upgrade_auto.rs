@@ -146,6 +146,8 @@ fn spawn_site(site: &Path, update_key: &str, feed_url: &str) -> (ServerGuard, u1
         .env("HIVEPOST_DEPLOYMENT", "site")
         .env("HIVEPOST_UPDATE_PUBLIC_KEY", update_key)
         .env("HIVEPOST_UPDATE_FEED_URL", feed_url)
+        // 该用例只验证自动应用到 applied（待管理员确认），关闭 watcher 避免服务端抢先切换重启。
+        .env("HIVEPOST_SWITCH_REQUEST_POLL_MS", "0")
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -385,6 +387,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     let pkg = release_package("0.4.0");
     pkg_server.set(pkg.clone());
     let tx_path = site.join("data/ops/upgrade-transaction.json");
+    let switch_request_path = site.join("data/ops/upgrade-switch-request.json");
 
     // 1) 默认关闭：任务视图默认不启用，ops task-run 跳过且无任何副作用。
     let tasks_view = http_get("/api/console/tasks");
@@ -405,6 +408,10 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(report["tasks"][0]["ran"], false);
     assert_eq!(report["tasks"][0]["skippedReason"], "disabled");
     assert!(!tx_path.exists());
+    assert!(
+        !switch_request_path.exists(),
+        "自动安全更新关闭时不应产生切换请求"
+    );
 
     // 2) 实例管理员显式开启（窗口未启用 = 不限时间）。
     let enable = json!({
@@ -434,6 +441,10 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
         "{stdout}"
     );
     assert!(!tx_path.exists());
+    assert!(
+        !switch_request_path.exists(),
+        "stable 清单被跳过时不应产生切换请求"
+    );
     assert!(http_get("/api/console/updates/rollback-points")["points"]
         .as_array()
         .unwrap()
@@ -450,6 +461,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
         "{stdout}"
     );
     assert!(!tx_path.exists());
+    assert!(!switch_request_path.exists());
     let view = http_get("/api/console/updates");
     assert_eq!(view["lastError"]["code"], "update.signature");
     assert_eq!(view["lastError"]["auto"], true);
@@ -521,7 +533,29 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(tx["channel"], "security");
     assert_eq!(tx["rollbackPointId"], rollback_point_id.as_str());
     assert_eq!(tx["maintenancePrevEnabled"], false);
+    assert_eq!(task_report["detail"]["switchRequested"], true, "{stdout}");
     assert!(site.join("releases/0.4.0").is_dir());
+    // 应用成功后写入切换请求（schema 1、0600、含事务令牌/目标版本/时间/来源），不含多余字段。
+    let request_raw = fs::read_to_string(&switch_request_path).expect("应写入切换请求文件");
+    let switch_request: Value = serde_json::from_str(&request_raw).unwrap();
+    assert_eq!(switch_request["schema"], 1);
+    assert_eq!(switch_request["token"], tx["token"]);
+    assert_eq!(switch_request["toVersion"], "0.4.0");
+    assert_eq!(switch_request["source"], "auto");
+    assert!(
+        switch_request["requestedAtMs"].as_u64().unwrap() > 0,
+        "{request_raw}"
+    );
+    assert_eq!(switch_request.as_object().unwrap().len(), 5);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&switch_request_path)
+            .unwrap()
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600, "切换请求文件应为 0600");
+    }
     let version = fs::read_to_string(site.join("VERSION")).unwrap_or_default();
     if !version.is_empty() {
         assert!(version.contains("0.4.0"), "{version}");
@@ -539,6 +573,14 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(view["upgrade"]["transaction"]["trigger"], "auto");
     assert_eq!(view["autoUpdate"]["lastAttempt"]["outcome"], "applied");
     assert_eq!(view["autoUpdate"]["lastAttempt"]["version"], "0.4.0");
+    assert_eq!(view["upgrade"]["switchRequest"]["pending"], true);
+    assert_eq!(view["upgrade"]["switchRequest"]["toVersion"], "0.4.0");
+    assert_eq!(view["upgrade"]["switchRequest"]["source"], "auto");
+    let view_text = view.to_string();
+    assert!(
+        !view_text.contains(tx["token"].as_str().unwrap()),
+        "更新视图不应回显事务令牌"
+    );
 
     // 审计：system 身份、start 成功覆盖准备/暂存/解包、success applied、rollback create。
     let (status, _, body) = http(

@@ -1497,6 +1497,8 @@ async fn restore_point_inner(
         };
     // 6) 还原恢复前的维护模式状态（文件/数据库快照里的旧状态不生效）。
     restore_maintenance();
+    // 7) 旧升级事务的待切换请求随恢复失效，避免 watcher 在恢复后误切换发布。
+    super::updates::remove_switch_request(&state.data_dir);
     Ok(RestoreOutcome {
         files_restored: opened.files.len(),
         files_removed,

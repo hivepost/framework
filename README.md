@@ -389,6 +389,33 @@ non-instance-admins.
   in-window automatic apply to `applied` (rollback point, system audits,
   events, notices) and skipping when a transaction already exists.
 
+- Automatic security update hand-off to switched (upgrade system stage 4G-1):
+  after `update.auto` applies successfully (transaction `applied`,
+  `trigger: auto`, `channel: security`, site deployment), the ops process
+  atomically writes `data/ops/upgrade-switch-request.json` (schema 1, mode
+  0600: transaction token, target version, `requestedAtMs`, source `auto`).
+  The server mounts a lightweight watcher after platform routes are built
+  (`HIVEPOST_SWITCH_REQUEST_POLL_MS`, default 2000ms; `0` disables it, which
+  tests use). A request is consumed only when it matches the current
+  transaction (stage `applied`, `trigger: auto`, `security` channel, equal
+  token/toVersion, site deployment, within a 24-hour TTL); the watcher deletes
+  the request before switching and calls the same implementation as
+  `POST /api/console/updates/upgrade/switch` with a system session
+  (`actorType: system`, `auto: true`, request id `auto-switch-request`):
+  Unix self-restart or Windows updater helper, followed by the new process's
+  `finalize_restart_on_boot` finishing at `restarted`. Invalid, expired,
+  non-site-deployment and stale/mismatched requests are deleted and audited as
+  `system.upgrade.switch-request` (failure) without retry; switch failures
+  keep `applied` and leave the switch failure audit. Apply-failure rollback,
+  abort, new preparation, manual switch, boot finalization and rollback-point
+  restore remove or invalidate old requests. `GET /api/console/updates`
+  exposes `upgrade.switchRequest` (without the token) and the Updates page
+  shows the pending switch/restart state. Integration test
+  `tests/upgrade_switch_request.rs` covers invalid/expired/mismatch drops with
+  audit and the full request → switch/restart → system finalize chain;
+  `tests/upgrade_auto.rs` asserts the request file (schema/0600/token/fields)
+  and that disabled, non-security and bad-signature paths never create one.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -629,7 +656,9 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 **维护窗口与自动安全更新开关（升级系统 4F-2）**：`console/settings.json` 的 `updates` 扩展为 `{ channel, autoSecurityEnabled, maintenanceWindow }`：自动安全更新默认关闭，只有实例管理员可通过新增保护接口 `POST /api/console/updates/settings`（仅实例管理员 + CSRF）显式开启；`maintenanceWindow` 为 UTC 周计划（`enabled`、`weekdays` 1=周一…7=周日、`startMinute` 0–1439、`durationMinutes` 15–720，可跨午夜），默认未启用（未启用时不限制时间，启用后自动安全更新只在窗口内运行）。非法通道返回 `400 update.channel`、非法窗口返回 `400 update.window`；保存写入 `console/settings.json`（0600）并审计 `system.update.settings`（不记敏感值）；更新通道切换保留自动安全更新开关与维护窗口设置；旧设置或损坏值安全归一化为稳定版/关闭/默认窗口。`GET /api/console/updates` 新增 `settings`、`window: { enabled, allowedNow, inWindow, timezone: "UTC", nextStartAtMs, windowEndsAtMs }`，`autoUpdate` 变为 `{ supported: true, enabled, channel: "security", onlySecurity: true, windowEnabled, windowAllowsNow }`；控制台「系统 → 更新」新增「自动安全更新与维护窗口」卡（显式开启确认对话框、开关、UTC 星期/开始时间/持续时长表单、窗口运行态与下次窗口展示）并同步中英词条；自动安装执行任务留待 4F-3。
 
-**自动安全更新任务（升级系统 4F-3）**：新增内置任务 `update.auto`（每小时检查一次，仅当 `updates.autoSecurityEnabled = true` 时启用；默认关闭、仅实例管理员可显式开启）；维护窗口启用时仅在窗口内允许执行，窗口外 `task-run` 跳过（`skippedReason: outside-maintenance-window`），显式 `--task update.auto` 同样受窗口约束。任务实现 `updates::run_auto_security_in_ops`：在 ops 进程构造最小平台状态，只从官方源 `HIVEPOST_UPDATE_FEED_URL` 拉取签名清单并强制 `security` 通道（`stable` 清单跳过且不落任何副作用），执行完整 4A 门控（验签/平台/降级/最低来源版本/站点 schema/扩展兼容；阻断记 `update.incompatible` 并失败）；通过后复用升级准备（升级锁事务 `trigger: "auto"`、维护模式、自动创建 `trigger: upgrade` 回滚点）、暂存（官方源下载）、解包校验与应用（含发布目录安装、健康检查与失败自动回滚），审计为 `system` 身份（`system.update.check`、`system.upgrade.start`、`system.upgrade.rollback`、`system.upgrade.success/fail`，阶段记录带 `auto: true`，请求 id 固定 `auto-security-update`）；应用成功发布 `system.upgrade.succeeded` 并写站内提醒；状态记录 `data/ops/update-state.json` 的 `autoLastAttempt`（失败后同版本 6 小时冷却）。应用后事务停在 `applied`（文件与 `releases/<version>/` 已安装、健康检查通过），发布切换与重启仍由管理员在更新页确认（按当前部署/进程模型，ops 进程不执行对运行中服务端的自重启）。更新页展示最近自动安全更新结果与「自动安全更新」触发标记；`GET /api/console/tasks` 含 `update.auto` 描述与「最近自动安全更新」状态；集成测试 `tests/upgrade_auto.rs` 覆盖默认关闭、仅 security 通道、错签名拒绝、维护窗口外跳过、窗口内全链路自动应用到 `applied`（回滚点/系统审计/事件/提醒）与已有事务跳过。
+**自动安全更新任务（升级系统 4F-3）**：新增内置任务 `update.auto`（每小时检查一次，仅当 `updates.autoSecurityEnabled = true` 时启用；默认关闭、仅实例管理员可显式开启）；维护窗口启用时仅在窗口内允许执行，窗口外 `task-run` 跳过（`skippedReason: outside-maintenance-window`），显式 `--task update.auto` 同样受窗口约束。任务实现 `updates::run_auto_security_in_ops`：在 ops 进程构造最小平台状态，只从官方源 `HIVEPOST_UPDATE_FEED_URL` 拉取签名清单并强制 `security` 通道（`stable` 清单跳过且不落任何副作用），执行完整 4A 门控（验签/平台/降级/最低来源版本/站点 schema/扩展兼容；阻断记 `update.incompatible` 并失败）；通过后复用升级准备（升级锁事务 `trigger: "auto"`、维护模式、自动创建 `trigger: upgrade` 回滚点）、暂存（官方源下载）、解包校验与应用（含发布目录安装、健康检查与失败自动回滚），审计为 `system` 身份（`system.update.check`、`system.upgrade.start`、`system.upgrade.rollback`、`system.upgrade.success/fail`，阶段记录带 `auto: true`，请求 id 固定 `auto-security-update`）；应用成功发布 `system.upgrade.succeeded` 并写站内提醒；状态记录 `data/ops/update-state.json` 的 `autoLastAttempt`（失败后同版本 6 小时冷却）。应用后事务进入 `applied`（文件与 `releases/<version>/` 已安装、健康检查通过），并写入切换重启请求交由服务端自动收尾到 `switched`/`restarted`（见 4G-1）。更新页展示最近自动安全更新结果与「自动安全更新」触发标记；`GET /api/console/tasks` 含 `update.auto` 描述与「最近自动安全更新」状态；集成测试 `tests/upgrade_auto.rs` 覆盖默认关闭、仅 security 通道、错签名拒绝、维护窗口外跳过、窗口内全链路自动应用到 `applied`（回滚点/系统审计/事件/提醒）与已有事务跳过。
+
+**自动安全更新闭环到 switched（升级系统 4G-1）**：`update.auto` 应用成功（事务 `applied`、`trigger: auto`、`channel: security`、部署形态 `site`）后，ops 进程原子写入 `data/ops/upgrade-switch-request.json`（schema 1、0600，含事务令牌、目标版本、`requestedAtMs`、来源 `auto`）。服务端启动平台路由后挂载轻量 watcher（轮询间隔由 `HIVEPOST_SWITCH_REQUEST_POLL_MS` 控制，默认 2000ms，`0` 关闭供测试使用）：仅当请求与当前事务匹配（阶段 `applied`、`trigger: auto`、`security` 通道、令牌与目标版本一致、部署形态为站点目录、24 小时内未过期）时消费请求（先删除请求防重入），以系统会话（`actorType: system`、`auto: true`、固定请求 id `auto-switch-request`）调用与 `POST /api/console/updates/upgrade/switch` 相同的切换实现：Unix 自重启 / Windows updater helper，新进程启动时 `finalize_restart_on_boot` 收尾到 `restarted`（审计 `stage: restarted` 且 `trigger: auto`、`auto: true`）。无效/过期/部署形态不符/不匹配请求删除并审计 `system.upgrade.switch-request`（failure），不重试、不改动事务；切换失败保留 `applied` 并留下切换失败审计；应用失败回滚、取消、新的升级准备、手动切换、启动收尾与回滚点恢复都会清理或使旧请求失效。`GET /api/console/updates` 的 `upgrade.switchRequest` 暴露待切换请求摘要（不回显令牌），更新页显示「已请求切换重启」状态；集成测试 `tests/upgrade_switch_request.rs` 覆盖无效/过期/不匹配请求丢弃与审计、有效请求触发真实切换重启并由新进程系统身份收尾，`tests/upgrade_auto.rs` 断言切换请求文件（schema/0600/令牌/字段）以及关闭/非 security/错签名路径不产生请求。
 
 ### CI 与发布
 

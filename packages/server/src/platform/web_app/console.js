@@ -1998,7 +1998,11 @@
       h('p', { class: 'card-desc', text: '升级准备已重新校验更新清单；期间站点处于维护模式、已自动创建升级回滚点。可随时取消升级准备并恢复准备前的维护状态。' })
     );
     if (tx.trigger === 'auto') {
-      card.appendChild(h('div', { class: 'notice', text: '本次升级由「自动安全更新」任务在维护窗口内自动完成门控、回滚点与应用到站点（仅 security 通道）；切换到新发布并重启仍需管理员确认。' }));
+      card.appendChild(h('div', { class: 'notice', text: '本次升级由「自动安全更新」任务在维护窗口内自动完成门控、回滚点与应用到站点（仅 security 通道）；切换到新发布并重启由服务端在收到切换请求后自动执行，也可由管理员手动确认。' }));
+    }
+    var pendingSwitchRequest = data.upgrade && data.upgrade.switchRequest && data.upgrade.switchRequest.pending === true;
+    if (pendingSwitchRequest) {
+      card.appendChild(h('div', { class: 'notice', text: '已请求切换重启：服务端即将自动切换发布并重启（新进程启动后自动收尾）；页面会自动刷新，也可点击下方按钮立即切换。' }));
     }
     if (up.error) {
       card.appendChild(h('div', { class: 'notice error', text: up.error }));
@@ -2084,7 +2088,7 @@
         });
         switchBtn.disabled = !!state.upgradesBusy;
         card.appendChild(h('div', { class: 'card-foot' },
-          h('span', { class: 'saved-note', text: '切换会把 current 指向 releases/' + (tx.toVersion || '') + ' 并自动重启服务' }),
+          h('span', { class: 'saved-note', text: pendingSwitchRequest ? '已请求切换重启：服务端 watcher 会自动切换发布并重启服务' : '切换会把 current 指向 releases/' + (tx.toVersion || '') + ' 并自动重启服务' }),
           h('span', { class: 'spacer' }),
           switchBtn
         ));
