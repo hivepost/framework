@@ -1677,6 +1677,15 @@
     '本次升级由「自动安全更新」任务在维护窗口内自动完成门控、回滚点与应用到站点（仅 security 通道）；切换到新发布并重启由服务端在收到切换请求后自动执行，也可由管理员手动确认。': 'This upgrade was automatically gated, rollback-pointed and applied by the automatic security update task inside the maintenance window (security channel only); the server performs the release switch and restart after receiving the switch request, or an administrator can confirm it manually.',
     '已请求切换重启：服务端即将自动切换发布并重启（新进程启动后自动收尾）；页面会自动刷新，也可点击下方按钮立即切换。': 'Switch and restart requested: the server will automatically switch the release and restart (the new process finalizes on boot); the page refreshes automatically, or click the button below to switch now.',
     '已请求切换重启：服务端 watcher 会自动切换发布并重启服务': 'Switch and restart requested: the server watcher will switch the release and restart the service automatically',
+    '有待处理的更新': 'Updates need attention',
+    '前往更新页': 'Go to Updates',
+    '发布已切换，等待重启完成': 'Release switched; waiting for restart to finish',
+    '发布已切换，等待重启完成（v{version}）': 'Release switched; waiting for restart to finish (v{version})',
+    '服务正在重启或等待新进程启动收尾，完成后待切换提示会自动消失。': 'The service is restarting or waiting for the new process to finalize; this pending banner clears automatically when done.',
+    '新版本已应用，等待切换到新发布并重启': 'A new version has been applied; waiting to switch to the new release and restart',
+    '新版本 v{version} 已应用，等待切换到新发布并重启': 'New version v{version} has been applied; waiting to switch to the new release and restart',
+    '已请求切换重启，服务端即将自动切换发布并重启；页面会自动刷新，也可前往更新页查看进度。': 'Switch and restart requested; the server will switch the release and restart automatically. The page refreshes automatically, or open Updates to follow progress.',
+    '请前往更新页确认切换到新发布并重启服务。': 'Open Updates to confirm switching to the new release and restarting the service.',
   };
 
   var lang = 'zh';

@@ -494,6 +494,26 @@ async fn upgrade_unpack_apply_health_check_and_auto_rollback() {
     assert_eq!(view["deployment"]["inPlaceUpgrade"], true);
     assert_eq!(view["deployment"]["currentRelease"], Value::Null);
     assert_eq!(view["deployment"]["releases"], json!(["0.4.0"]));
+    // 更新徽标：应用成功进入 applied（待切换发布），非管理员路由不可读。
+    let (status, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["pendingSwitch"], true, "{body}");
+    assert_eq!(badge["pendingRestart"], false, "{body}");
+    assert_eq!(badge["upgradeInProgress"], true, "{body}");
+    assert_eq!(badge["transactionStage"], "applied", "{body}");
+    assert_eq!(badge["transactionToVersion"], "0.4.0", "{body}");
+    assert_eq!(badge["tone"], "danger", "{body}");
+    assert!(badge["count"].as_u64().unwrap() >= 1, "{body}");
+    let tx_raw = fs::read_to_string(site.join("data/ops/upgrade-transaction.json")).unwrap();
+    let tx_token = json_body(&tx_raw)["token"].as_str().unwrap().to_string();
+    assert!(!body.contains(&tx_token), "徽标不得泄露事务令牌");
     let (status, body) = http(
         port,
         "GET",

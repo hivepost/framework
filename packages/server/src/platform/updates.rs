@@ -117,6 +117,7 @@ impl Drop for UpgradeOpGuard {
 pub fn console_routes() -> Router<PlatformWebState> {
     Router::new()
         .route("/api/console/updates", get(updates_get))
+        .route("/api/console/updates/badge", get(updates_badge))
         .route("/api/console/updates/check", post(updates_check))
         .route("/api/console/updates/settings", post(updates_settings_set))
         .route(
@@ -645,6 +646,93 @@ async fn updates_settings_set(
     let keys = update_trust_keys();
     let stored = load_state(&state.data_dir);
     Json(full_view(&state, &next.channel, &keys, &stored)).into_response()
+}
+
+/// 轻量更新徽标（仅实例管理员：控制台侧栏红点与待切换提示；不含令牌/公钥/路径等敏感信息）。
+pub(crate) fn badge_view(data_dir: &Path) -> Value {
+    let stored = load_state(data_dir);
+    let last = stored.last_check.as_ref();
+    let status = last
+        .and_then(|check| check.get("status"))
+        .and_then(Value::as_str)
+        .unwrap_or("");
+    let available = status == "available";
+    let blocked = status == "blocked";
+    let available_version = if available {
+        last.and_then(|check| check.pointer("/manifest/version"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+    } else {
+        None
+    };
+    let blocked_count = if blocked {
+        last.and_then(|check| check.get("blockers"))
+            .and_then(Value::as_array)
+            .map(Vec::len)
+            .unwrap_or(0)
+    } else {
+        0
+    };
+    let (in_progress, stage, to_version, trigger, tx_ref) = match read_upgrade_tx(data_dir) {
+        Ok(Some(tx)) => (
+            true,
+            Some(tx.stage.clone()),
+            Some(tx.to_version.clone()),
+            tx.trigger.clone(),
+            Some(tx),
+        ),
+        Ok(None) => (false, None, None, None, None),
+        Err(_) => (true, None, None, None, None),
+    };
+    let pending_switch = stage.as_deref() == Some("applied");
+    let pending_restart = stage.as_deref() == Some("switched");
+    let switch_requested = upgrade_switch_request_view(data_dir, tx_ref.as_ref())
+        .get("pending")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
+    let unread_notices = super::notices::summary(data_dir, 1)
+        .get("unread")
+        .and_then(Value::as_u64)
+        .unwrap_or(0);
+    let mut count = 0u64;
+    for flag in [available, blocked, pending_switch, pending_restart] {
+        if flag {
+            count += 1;
+        }
+    }
+    let tone = if pending_switch || pending_restart || available {
+        "danger"
+    } else if blocked {
+        "warn"
+    } else {
+        "muted"
+    };
+    json!({
+        "available": available,
+        "availableVersion": available_version,
+        "blocked": blocked,
+        "blockedCount": blocked_count,
+        "pendingSwitch": pending_switch,
+        "pendingRestart": pending_restart,
+        "switchRequested": switch_requested,
+        "upgradeInProgress": in_progress,
+        "transactionStage": stage,
+        "transactionToVersion": to_version,
+        "transactionTrigger": trigger,
+        "unreadNotices": unread_notices,
+        "count": count,
+        "tone": tone,
+    })
+}
+
+async fn updates_badge(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_admin(&session) {
+        return response;
+    }
+    Json(badge_view(&state.data_dir)).into_response()
 }
 
 async fn updates_get(

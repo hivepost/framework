@@ -559,3 +559,20 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
 .field-inline { display: inline-flex; align-items: center; gap: 8px; font-size: 12.5px; color: var(--ink-2); }
 .field-inline .select { width: auto; min-width: 150px; }
 .update-notes { margin: 6px 0 0; white-space: pre-line; color: var(--ink-2); line-height: 1.6; }
+
+/* 更新徽标与待切换发布提示 */
+.nav-badge {
+  margin-left: auto; min-width: 18px; height: 18px; padding: 0 5px;
+  display: inline-flex; align-items: center; justify-content: center;
+  border-radius: 999px; font-size: 10.5px; font-weight: 700; line-height: 1;
+  background: var(--danger); color: #fff;
+}
+.nav-badge.warn { background: var(--warn); color: #fff; }
+.update-banner {
+  display: flex; align-items: center; gap: 12px; flex-wrap: wrap;
+  margin: 0 0 14px; padding: 11px 14px; border-radius: var(--radius);
+  border: 1px solid transparent; background: var(--danger-soft); color: var(--danger);
+  font-size: 12.5px;
+}
+.update-banner-body { flex: 1; min-width: 220px; display: flex; flex-direction: column; gap: 2px; }
+.update-banner-body span { color: var(--ink-2); }

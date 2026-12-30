@@ -1799,6 +1799,7 @@ async fn overview(
             "apps": apps_count,
             "activeThemeId": themes["activeThemeId"],
         },
+        "updateBadge": if session.instance_admin { super::updates::badge_view(&state.data_dir) } else { Value::Null },
         "links": {
             "workspace": "/",
             "console": "/console",

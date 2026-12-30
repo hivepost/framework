@@ -386,6 +386,40 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
     assert!(view["lastCheck"].is_null());
     assert!(view["lastError"].is_null());
 
+    // 1a) 更新徽标（仅实例管理员）：初始无可用/阻断更新与待切换事务；总览内嵌同一徽标。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["available"], false);
+    assert_eq!(badge["blocked"], false);
+    assert_eq!(badge["blockedCount"], 0);
+    assert_eq!(badge["pendingSwitch"], false);
+    assert_eq!(badge["pendingRestart"], false);
+    assert_eq!(badge["switchRequested"], false);
+    assert_eq!(badge["upgradeInProgress"], false);
+    assert_eq!(badge["count"], 0);
+    assert_eq!(badge["tone"], "muted");
+    assert!(!body.contains(official.public_key_spki()));
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["updateBadge"]["count"],
+        0,
+        "总览应内嵌更新徽标：{body}"
+    );
+
     // 1b) 更新设置：默认关闭自动安全更新；非法通道/窗口拒绝；实例管理员显式保存并审计。
     let bad_channel = json!({
         "channel": "nightly",
@@ -587,6 +621,20 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         .unwrap();
     assert_eq!(extension_check["ok"], false);
     assert!(parsed["lastCheck"]["keyFingerprint"] == official.fingerprint());
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["blocked"], true, "{body}");
+    assert_eq!(badge["blockedCount"], 1, "{body}");
+    assert_eq!(badge["available"], false, "{body}");
+    assert_eq!(badge["count"], 1, "{body}");
+    assert_eq!(badge["tone"], "warn", "{body}");
     let events_log = fs::read_to_string(site.join("data/ops/events.jsonl")).unwrap_or_default();
     assert!(
         !events_log.contains("system.upgrade.available"),
@@ -615,6 +663,20 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         parsed["lastCheck"]["manifest"]["package"]["sha256"],
         PACKAGE_SHA
     );
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["available"], true, "{body}");
+    assert_eq!(badge["availableVersion"], "0.4.0", "{body}");
+    assert_eq!(badge["blocked"], false, "{body}");
+    assert_eq!(badge["count"], 1, "{body}");
+    assert_eq!(badge["tone"], "danger", "{body}");
     let events_log = fs::read_to_string(site.join("data/ops/events.jsonl")).unwrap();
     let available_events = events_log
         .lines()
@@ -878,6 +940,24 @@ async fn update_contract_verification_and_compatibility_gates_end_to_end() {
         &[("Cookie", member_cookie.as_str())],
     );
     assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "普通成员不得读取更新徽标：{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/overview",
+        None,
+        &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "普通成员不得访问控制台总览：{body}");
     assert_eq!(json_body(&body)["code"], "console.forbidden");
     let member_headers = [
         ("Cookie", member_cookie.as_str()),

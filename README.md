@@ -416,6 +416,20 @@ non-instance-admins.
   `tests/upgrade_auto.rs` asserts the request file (schema/0600/token/fields)
   and that disabled, non-security and bad-signature paths never create one.
 
+- Update navigation badge and pending-switch banner (upgrade system stage 4G-2):
+  `GET /api/console/updates/badge` (instance admins only; members get 403) and
+  `updateBadge` embedded in `GET /api/console/overview` expose lightweight
+  state and counts: available update (+version), blocked update (+blocker
+  count), pending switch (`applied`), pending restart (`switched`), pending
+  switch request, upgrade transaction stage/version/trigger, unread update
+  notices, attention count and tone — never tokens, keys or paths. The console
+  sidebar "System → Updates" entry shows a red/warn numeric badge; every
+  console page shows a prominent banner when a release is pending switch or
+  restart with a "Go to Updates" action; the badge refreshes on console boot,
+  when entering Updates, after update/rollback/extension actions, after
+  marking notices read and after a restart. The Updates page also schedules a
+  refresh when an automatic switch request is pending.
+
 - UI language: `/assets/i18n.*.js` (served as `/i18n.js` on the install wizard) provides a
   shared Chinese/English layer. The chosen language is stored in `localStorage` (`hivepost.lang`)
   and can be toggled from the console top bar, login page, install wizard and workspace status
@@ -659,6 +673,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 **自动安全更新任务（升级系统 4F-3）**：新增内置任务 `update.auto`（每小时检查一次，仅当 `updates.autoSecurityEnabled = true` 时启用；默认关闭、仅实例管理员可显式开启）；维护窗口启用时仅在窗口内允许执行，窗口外 `task-run` 跳过（`skippedReason: outside-maintenance-window`），显式 `--task update.auto` 同样受窗口约束。任务实现 `updates::run_auto_security_in_ops`：在 ops 进程构造最小平台状态，只从官方源 `HIVEPOST_UPDATE_FEED_URL` 拉取签名清单并强制 `security` 通道（`stable` 清单跳过且不落任何副作用），执行完整 4A 门控（验签/平台/降级/最低来源版本/站点 schema/扩展兼容；阻断记 `update.incompatible` 并失败）；通过后复用升级准备（升级锁事务 `trigger: "auto"`、维护模式、自动创建 `trigger: upgrade` 回滚点）、暂存（官方源下载）、解包校验与应用（含发布目录安装、健康检查与失败自动回滚），审计为 `system` 身份（`system.update.check`、`system.upgrade.start`、`system.upgrade.rollback`、`system.upgrade.success/fail`，阶段记录带 `auto: true`，请求 id 固定 `auto-security-update`）；应用成功发布 `system.upgrade.succeeded` 并写站内提醒；状态记录 `data/ops/update-state.json` 的 `autoLastAttempt`（失败后同版本 6 小时冷却）。应用后事务进入 `applied`（文件与 `releases/<version>/` 已安装、健康检查通过），并写入切换重启请求交由服务端自动收尾到 `switched`/`restarted`（见 4G-1）。更新页展示最近自动安全更新结果与「自动安全更新」触发标记；`GET /api/console/tasks` 含 `update.auto` 描述与「最近自动安全更新」状态；集成测试 `tests/upgrade_auto.rs` 覆盖默认关闭、仅 security 通道、错签名拒绝、维护窗口外跳过、窗口内全链路自动应用到 `applied`（回滚点/系统审计/事件/提醒）与已有事务跳过。
 
 **自动安全更新闭环到 switched（升级系统 4G-1）**：`update.auto` 应用成功（事务 `applied`、`trigger: auto`、`channel: security`、部署形态 `site`）后，ops 进程原子写入 `data/ops/upgrade-switch-request.json`（schema 1、0600，含事务令牌、目标版本、`requestedAtMs`、来源 `auto`）。服务端启动平台路由后挂载轻量 watcher（轮询间隔由 `HIVEPOST_SWITCH_REQUEST_POLL_MS` 控制，默认 2000ms，`0` 关闭供测试使用）：仅当请求与当前事务匹配（阶段 `applied`、`trigger: auto`、`security` 通道、令牌与目标版本一致、部署形态为站点目录、24 小时内未过期）时消费请求（先删除请求防重入），以系统会话（`actorType: system`、`auto: true`、固定请求 id `auto-switch-request`）调用与 `POST /api/console/updates/upgrade/switch` 相同的切换实现：Unix 自重启 / Windows updater helper，新进程启动时 `finalize_restart_on_boot` 收尾到 `restarted`（审计 `stage: restarted` 且 `trigger: auto`、`auto: true`）。无效/过期/部署形态不符/不匹配请求删除并审计 `system.upgrade.switch-request`（failure），不重试、不改动事务；切换失败保留 `applied` 并留下切换失败审计；应用失败回滚、取消、新的升级准备、手动切换、启动收尾与回滚点恢复都会清理或使旧请求失效。`GET /api/console/updates` 的 `upgrade.switchRequest` 暴露待切换请求摘要（不回显令牌），更新页显示「已请求切换重启」状态；集成测试 `tests/upgrade_switch_request.rs` 覆盖无效/过期/不匹配请求丢弃与审计、有效请求触发真实切换重启并由新进程系统身份收尾，`tests/upgrade_auto.rs` 断言切换请求文件（schema/0600/令牌/字段）以及关闭/非 security/错签名路径不产生请求。
+
+**更新导航红点与待切换发布提示（升级系统 4G-2）**：新增轻量接口 `GET /api/console/updates/badge`（仅实例管理员，普通成员 403），并在 `GET /api/console/overview` 内嵌 `updateBadge`：返回是否有可用更新（含版本）/被阻断更新（含阻断数）/待切换发布（事务 `applied`）/待重启（事务 `switched`）/待处理切换请求/升级事务阶段与目标版本/未读更新提醒数/关注计数与色调，不泄露令牌、密钥或路径。控制台侧栏「系统 → 更新」显示红色/警示数字徽标；控制台任意页面顶部在有待切换/待重启发布时显示醒目横幅与「前往更新页」入口；进入控制台、进入更新页、执行更新/回滚/扩展动作、标记提醒已读与重启收尾后都会刷新徽标；更新页在存在待处理自动切换请求时自动定时刷新。补中英词条与 CSS。
 
 ### CI 与发布
 

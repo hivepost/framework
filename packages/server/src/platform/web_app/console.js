@@ -92,6 +92,8 @@
     extensionsBusy: false,
     extensionsManifestText: '',
     updatesLastManifestRaw: null,
+    updateBadge: null,
+    switchWatchTimer: null,
     events: null,
     eventsError: '',
     audit: null,
@@ -237,7 +239,18 @@
     return null;
   }
 
-  async function loadOverview() { state.overview = await api('GET', '/api/console/overview'); }
+  async function loadOverview() {
+    var data = await api('GET', '/api/console/overview');
+    state.overview = data;
+    if (data && data.updateBadge) state.updateBadge = data.updateBadge;
+  }
+  function isInstanceAdmin() {
+    return !!(state.overview && state.overview.account && state.overview.account.instanceAdmin);
+  }
+  async function refreshUpdateBadge() {
+    if (!isInstanceAdmin()) { state.updateBadge = null; return; }
+    try { state.updateBadge = await api('GET', '/api/console/updates/badge'); } catch (_) {}
+  }
   async function loadThemes() { state.themes = await api('GET', '/api/themes'); }
   async function loadApps() { state.apps = await api('GET', '/api/apps'); }
   async function loadKernel() { state.kernel = await api('GET', '/api/state'); }
@@ -335,7 +348,10 @@
   }
   async function loadHealth() { state.health = await api('GET', '/api/console/health'); }
   async function loadTasks() { state.tasks = await api('GET', '/api/console/tasks'); }
-  async function loadUpdates() { state.updates = await api('GET', '/api/console/updates'); }
+  async function loadUpdates() {
+    state.updates = await api('GET', '/api/console/updates');
+    await refreshUpdateBadge();
+  }
   async function loadEvents() { state.events = await api('GET', '/api/console/events'); }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
@@ -454,8 +470,36 @@
   function render() {
     clear(root);
     root.appendChild(renderSide());
-    var main = h('div', { class: 'main' }, renderTopbar(), h('div', { class: 'content' }, renderView()));
+    var main = h('div', { class: 'main' }, renderTopbar(), h('div', { class: 'content' }, updateBanner(), renderView()));
     root.appendChild(main);
+  }
+
+  function updateBanner() {
+    if (!isInstanceAdmin()) return null;
+    var badge = state.updateBadge || {};
+    if (!badge.pendingSwitch && !badge.pendingRestart) return null;
+    var version = badge.transactionToVersion || '';
+    var title;
+    var desc;
+    if (badge.pendingRestart || badge.transactionStage === 'switched') {
+      title = version ? '发布已切换，等待重启完成（v' + version + '）' : '发布已切换，等待重启完成';
+      desc = '服务正在重启或等待新进程启动收尾，完成后待切换提示会自动消失。';
+    } else {
+      title = version ? '新版本 v' + version + ' 已应用，等待切换到新发布并重启' : '新版本已应用，等待切换到新发布并重启';
+      desc = badge.switchRequested
+        ? '已请求切换重启，服务端即将自动切换发布并重启；页面会自动刷新，也可前往更新页查看进度。'
+        : '请前往更新页确认切换到新发布并重启服务。';
+    }
+    return h('div', { class: 'update-banner', role: 'status' },
+      h('div', { class: 'update-banner-body' },
+        h('strong', { text: title }),
+        h('span', { text: desc })
+      ),
+      h('button', {
+        class: 'btn btn-sm primary', type: 'button', text: '前往更新页',
+        onclick: function () { navigate('updates'); }
+      })
+    );
   }
 
   function navGroups() {
@@ -503,11 +547,23 @@
           }, svgIcon(sec.slot === 'users' ? 'users' : 'content'), h('span', { text: sec.title })));
           return;
         }
+        var navChildren = [svgIcon(item.id), h('span', { text: VIEWS[item.id].title })];
+        if (item.id === 'updates') {
+          var badge = state.updateBadge || {};
+          var badgeCount = typeof badge.count === 'number' ? badge.count : 0;
+          if (isInstanceAdmin() && badgeCount > 0) {
+            navChildren.push(h('span', {
+              class: 'nav-badge ' + (badge.tone === 'warn' ? 'warn' : 'danger'),
+              text: String(badgeCount),
+              title: '有待处理的更新'
+            }));
+          }
+        }
         scroll.appendChild(h('button', {
           class: 'nav-item' + (state.route === item.id ? ' is-active' : ''),
           type: 'button',
           onclick: function () { navigate(item.id); }
-        }, svgIcon(item.id), h('span', { text: VIEWS[item.id].title })));
+        }, navChildren));
       });
     });
     side.appendChild(scroll);
@@ -1303,6 +1359,7 @@
       state.updatesResultError = message;
       try { await loadUpdates(); } catch (_) {}
     }
+    await refreshUpdateBadge();
     state.updatesBusy = false;
     render();
   }
@@ -1432,6 +1489,7 @@
       state.updatesResultError = rollbackErrorText(err);
       try { await loadUpdates(); } catch (_) {}
     }
+    await refreshUpdateBadge();
     state.upgradesBusy = false;
     render();
   }
@@ -1449,6 +1507,7 @@
       state.updatesResultError = rollbackErrorText(err);
       try { await loadUpdates(); } catch (_) {}
     }
+    await refreshUpdateBadge();
     state.upgradesBusy = false;
     render();
   }
@@ -1465,6 +1524,7 @@
       state.updatesResultError = rollbackErrorText(err);
       try { await loadUpdates(); } catch (_) {}
     }
+    await refreshUpdateBadge();
     state.upgradesBusy = false;
     render();
   }
@@ -1496,6 +1556,7 @@
       try { await loadUpdates(); } catch (_) {}
     }
     if (input) input.value = '';
+    await refreshUpdateBadge();
     state.upgradesBusy = false;
     render();
   }
@@ -1512,6 +1573,7 @@
       state.updatesResultError = rollbackErrorText(err);
       try { await loadUpdates(); } catch (_) {}
     }
+    await refreshUpdateBadge();
     state.upgradesBusy = false;
     render();
   }
@@ -1529,6 +1591,7 @@
       state.updatesResultError = rollbackErrorText(err);
       try { await loadUpdates(); } catch (_) {}
     }
+    await refreshUpdateBadge();
     state.upgradesBusy = false;
     render();
   }
@@ -1747,6 +1810,7 @@
       await api('POST', '/api/console/notices/' + encodeURIComponent(id) + '/read', {});
       if (state.route === 'updates') await loadUpdates();
       else if (state.route === 'agent') await loadAgent();
+      await refreshUpdateBadge();
       toast('提醒已标记为已读', 'success');
       render();
     } catch (err) {
@@ -1759,6 +1823,7 @@
       await api('POST', '/api/console/notices/read-all', {});
       if (state.route === 'updates') await loadUpdates();
       else if (state.route === 'agent') await loadAgent();
+      await refreshUpdateBadge();
       toast('全部提醒已标记为已读', 'success');
       render();
     } catch (err) {
@@ -2242,6 +2307,7 @@
     } catch (err) {
       state.updatesResultError = rollbackErrorText(err);
     }
+    await refreshUpdateBadge();
     state.updatesBusy = false;
     render();
   }
@@ -2353,6 +2419,12 @@
     if (!data) {
       wrap.appendChild(loadingCard('正在读取更新状态…'));
       return wrap;
+    }
+    if (data.upgrade && data.upgrade.switchRequest && data.upgrade.switchRequest.pending === true && !state.switchWatchTimer) {
+      state.switchWatchTimer = setTimeout(function () {
+        state.switchWatchTimer = null;
+        refreshAfterRestart();
+      }, 3000);
     }
     var trust = data.trustRoot || {};
     var feed = data.feed || {};
@@ -5631,7 +5703,12 @@
       var initial = parseHash();
       state.route = initial.route;
       state.sectionId = initial.sectionId;
-      await Promise.all([ensureRouteData(state.route), loadSections().catch(function () {})]);
+      await Promise.all([
+        ensureRouteData(state.route),
+        loadSections().catch(function () {}),
+        state.overview ? null : loadOverview().catch(function () {})
+      ]);
+      if (isInstanceAdmin()) await refreshUpdateBadge();
       render();
     } catch (err) {
       clear(root);

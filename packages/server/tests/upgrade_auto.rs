@@ -576,6 +576,20 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(view["upgrade"]["switchRequest"]["pending"], true);
     assert_eq!(view["upgrade"]["switchRequest"]["toVersion"], "0.4.0");
     assert_eq!(view["upgrade"]["switchRequest"]["source"], "auto");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["pendingSwitch"], true, "{body}");
+    assert_eq!(badge["switchRequested"], true, "{body}");
+    assert_eq!(badge["transactionStage"], "applied", "{body}");
+    assert_eq!(badge["transactionTrigger"], "auto", "{body}");
+    assert_eq!(badge["tone"], "danger", "{body}");
     let view_text = view.to_string();
     assert!(
         !view_text.contains(tx["token"].as_str().unwrap()),

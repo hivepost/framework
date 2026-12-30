@@ -340,6 +340,21 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     assert_eq!(parsed["rollback"]["latest"]["trigger"], "upgrade");
     assert_eq!(parsed["rollback"]["points"][0]["trigger"], "upgrade");
     assert!(!body.contains("\"token\""), "视图不得暴露升级事务令牌");
+    // 更新徽标：升级事务进行中（rollback-point-ready），未到待切换阶段。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["upgradeInProgress"], true, "{body}");
+    assert_eq!(badge["transactionStage"], "rollback-point-ready", "{body}");
+    assert_eq!(badge["transactionToVersion"], "0.4.0", "{body}");
+    assert_eq!(badge["pendingSwitch"], false, "{body}");
+    assert_eq!(badge["pendingRestart"], false, "{body}");
 
     assert!(tx_path.is_file(), "升级事务文件应落盘");
     #[cfg(unix)]
@@ -353,6 +368,12 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     assert_eq!(tx_json["schema"], 1);
     assert_eq!(tx_json["token"].as_str().unwrap().len(), 32);
     assert_eq!(tx_json["rollbackPointId"], point_id);
+    assert!(
+        !badge
+            .to_string()
+            .contains(tx_json["token"].as_str().unwrap()),
+        "徽标不得泄露事务令牌"
+    );
     assert!(
         !tx_raw.contains(NOTES_MARKER),
         "升级事务文件不保存更新日志正文"
@@ -407,6 +428,18 @@ async fn upgrade_prepare_auto_creates_rollback_point_and_abort_restores_state() 
     assert_eq!(aborted["rollback"]["count"], 1);
     assert_eq!(aborted["rollback"]["latest"]["pointId"], point_id);
     assert!(!tx_path.exists(), "取消后升级事务文件应清除");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/updates/badge",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let badge = json_body(&body);
+    assert_eq!(badge["upgradeInProgress"], false, "{body}");
+    assert!(badge["transactionStage"].is_null(), "{body}");
+    assert_eq!(badge["pendingSwitch"], false, "{body}");
     assert_eq!(
         settings(port, &admin_cookie)["maintenance"]["enabled"],
         false
