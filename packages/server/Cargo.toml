@@ -156,3 +156,8 @@ required-features = ["platform"]
 name = "agent_gateway"
 path = "tests/agent_gateway.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "agent_bridge"
+path = "tests/agent_bridge.rs"
+required-features = ["platform"]

@@ -454,6 +454,9 @@ struct ToolSpec {
     plugin_id: String,
     action_id: String,
     host: bool,
+    /// 桌面桥本地能力（`plugin_id = nodeId`、`action_id = capabilityId`）。
+    bridge: bool,
+    vault: bool,
     title: String,
     purpose: String,
     input: Value,
@@ -473,6 +476,8 @@ fn tool_catalog(state: &PlatformWebState) -> Result<Vec<ToolSpec>, String> {
             plugin_id: host_tools::HOST_PLUGIN_ID.to_string(),
             action_id,
             host: true,
+            bridge: false,
+            vault: false,
             title: view["title"].as_str().unwrap_or("").to_string(),
             purpose: view["purpose"].as_str().unwrap_or("").to_string(),
             input: view["input"].clone(),
@@ -502,12 +507,35 @@ fn tool_catalog(state: &PlatformWebState) -> Result<Vec<ToolSpec>, String> {
             plugin_id: action.plugin_id,
             action_id: action.action_id,
             host: false,
+            bridge: false,
+            vault: false,
             title: action.title,
             purpose: action.purpose,
             input: action.input,
             side_effect: action.side_effect,
             source_type: action.source_type,
         });
+    }
+    if let Ok(bridge) = state.bridge.lock() {
+        for tool in super::agent_bridge::desktop_tool_specs(&bridge) {
+            let name = tool.tool_name;
+            if specs.iter().any(|spec| spec.name == name) {
+                continue;
+            }
+            specs.push(ToolSpec {
+                name,
+                plugin_id: tool.node_id,
+                action_id: tool.capability_id,
+                host: false,
+                bridge: true,
+                vault: tool.vault,
+                title: format!("桌面节点：{}", tool.title),
+                purpose: tool.purpose,
+                input: tool.input,
+                side_effect: tool.side_effect,
+                source_type: "desktop".to_string(),
+            });
+        }
     }
     Ok(specs)
 }
@@ -525,6 +553,8 @@ fn tool_catalog_view(specs: &[ToolSpec]) -> Vec<Value> {
                 "sideEffect": spec.side_effect,
                 "sourceType": spec.source_type,
                 "host": spec.host,
+                "bridge": spec.bridge,
+                "vault": spec.vault,
             })
         })
         .collect()
@@ -539,8 +569,14 @@ fn tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
                 "function": {
                     "name": spec.name,
                     "description": format!(
-                        "{}：{}（每次调用都需要宿主用户在 HivePost 控制台批准后才会执行）",
-                        spec.title, spec.purpose
+                        "{}：{}{}（每次调用都需要宿主用户在 HivePost 控制台批准后才会执行）",
+                        spec.title,
+                        spec.purpose,
+                        if spec.vault {
+                            "（保险柜能力：由桌面节点本地解密执行，只回传脱敏摘要）"
+                        } else {
+                            ""
+                        }
                     ),
                     "parameters": spec.input,
                 }
@@ -671,6 +707,29 @@ fn register_tool_call(
         }
     };
     let reason = format!("agent run {run_id}");
+    if spec.bridge {
+        return match super::agent_bridge::request_job(
+            &state.bridge,
+            &spec.plugin_id,
+            &spec.action_id,
+            &spec.name,
+            input,
+            caller.clone(),
+            Some(&reason),
+        ) {
+            super::agent_bridge::BridgeRegistration::Job { job_id } => {
+                ToolRegistration::Pending(PendingInvocation {
+                    invocation_id: job_id,
+                    tool_call_id: call.id.clone(),
+                    tool_name: spec.name.clone(),
+                    created_at_ms: now_ms(),
+                })
+            }
+            super::agent_bridge::BridgeRegistration::Error { code, message } => {
+                ToolRegistration::ImmediateError { code, message }
+            }
+        };
+    }
     if spec.host {
         match host_tools::request(
             &state.host_tools,
@@ -739,6 +798,14 @@ struct ResolvedTool {
 
 /// 读取待审批调用的最新状态：仍在等待返回 `None`；已结束则给出回填给模型的工具结果。
 fn resolve_pending(state: &PlatformWebState, pending: &PendingInvocation) -> Option<ResolvedTool> {
+    if pending.invocation_id.starts_with("bridge-") {
+        return super::agent_bridge::resolve_job(&state.bridge, &pending.invocation_id).map(
+            |content| ResolvedTool {
+                pending: pending.clone(),
+                content,
+            },
+        );
+    }
     if pending.invocation_id.starts_with("tool-") {
         match host_tools::invocation_with_output(&state.host_tools, &pending.invocation_id) {
             Ok((view, output)) => {
@@ -2376,7 +2443,9 @@ async fn run_cancel(
         pending
     };
     for item in &pending {
-        if item.invocation_id.starts_with("tool-") {
+        if item.invocation_id.starts_with("bridge-") {
+            super::agent_bridge::cancel_job(&state.bridge, &item.invocation_id, &session.username);
+        } else if item.invocation_id.starts_with("tool-") {
             let _ = host_tools::decide(
                 &state.host_tools,
                 &item.invocation_id,
@@ -3057,6 +3126,7 @@ async fn build_ops_state(
             ctx.data_dir,
         ))),
         agent: load_store(ctx.data_dir),
+        bridge: super::agent_bridge::load_store(ctx.data_dir),
     })
 }
 

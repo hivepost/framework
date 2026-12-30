@@ -100,6 +100,9 @@
     agentTestResult: null,
     agentPolicyChoice: 'manual',
     agentSchedForm: null,
+    agentBridge: null,
+    agentBridgeForm: { name: '' },
+    agentBridgeToken: '',
     agentDetails: {},
     palette: { open: false, query: '', index: 0 }
   };
@@ -279,8 +282,13 @@
     };
   }
   async function loadAgent() {
-    var data = await api('GET', '/api/console/agent');
+    var results = await Promise.all([
+      api('GET', '/api/console/agent'),
+      api('GET', '/api/console/agent/bridge')
+    ]);
+    var data = results[0];
     state.agent = data;
+    state.agentBridge = results[1];
     state.agentPolicyChoice = (data.toolPolicy && data.toolPolicy.mode) || 'manual';
     if (!state.agentGatewayForm) state.agentGatewayForm = agentGatewayFormFrom(data.gateway);
     if (!state.agentSchedForm) state.agentSchedForm = { title: '', prompt: '', intervalHours: '24', enabled: true };
@@ -301,8 +309,13 @@
     var last = runs.length ? runs[runs.length - 1] : null;
     var pending = (last && last.pending) || [];
     for (var i = 0; i < pending.length; i++) {
+      var invId = pending[i].invocationId || '';
       try {
-        details[pending[i].invocationId] = await api('GET', '/api/console/capabilities/invocations/' + encodeURIComponent(pending[i].invocationId));
+        if (invId.indexOf('bridge-') === 0) {
+          details[invId] = await api('GET', '/api/console/agent/bridge/jobs/' + encodeURIComponent(invId));
+        } else {
+          details[invId] = await api('GET', '/api/console/capabilities/invocations/' + encodeURIComponent(invId));
+        }
       } catch (_) {}
     }
     state.agentDetails = details;
@@ -352,6 +365,8 @@
         state.agentError = '';
         state.agentGatewayForm = null;
         state.agentSchedForm = null;
+        state.agentBridgeForm = { name: '' };
+        state.agentBridgeToken = '';
         state.agentTestResult = null;
         await loadAgent();
         if (state.agentConvId) {
@@ -1899,6 +1914,89 @@
     render();
   }
 
+  function startAgentContinue() {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    continueAgentRun();
+  }
+
+  async function refreshAgentConversation() {
+    if (state.agentBusy || !state.agentConv) return;
+    state.agentBusy = true;
+    render();
+    try {
+      await loadAgent();
+      await loadAgentConversation(state.agentConv.id);
+    } catch (err) {
+      toast((err && err.message) || '刷新失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function bridgeApproveJob(jobId) {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    try {
+      await api('POST', '/api/console/agent/bridge/jobs/' + encodeURIComponent(jobId) + '/approve', {});
+      toast('已批准，等待桌面节点领取执行', 'success');
+      await loadAgent();
+      if (state.agentConv && state.agentConv.id) await loadAgentConversation(state.agentConv.id);
+    } catch (err) {
+      toast((err && err.message) || '批准失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function bridgeDenyJob(jobId) {
+    if (state.agentBusy) return;
+    state.agentBusy = true;
+    render();
+    try {
+      await api('POST', '/api/console/agent/bridge/jobs/' + encodeURIComponent(jobId) + '/deny', {});
+      toast('已拒绝该桌面能力调用', 'success');
+      await loadAgent();
+      if (state.agentConv && state.agentConv.id) await loadAgentConversation(state.agentConv.id);
+    } catch (err) {
+      toast((err && err.message) || '拒绝失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  async function createAgentBridgeNode() {
+    if (state.agentBusy) return;
+    var form = state.agentBridgeForm || { name: '' };
+    try {
+      var res = await api('POST', '/api/console/agent/bridge/nodes', { name: String(form.name || '').trim() });
+      state.agentBridgeToken = res.token || '';
+      state.agentBridgeForm = { name: '' };
+      await loadAgent();
+      toast('桌面节点已创建，请保存只显示一次的节点令牌', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '创建桌面节点失败', 'error');
+    }
+  }
+
+  async function deleteAgentBridgeNode(nodeId) {
+    if (state.agentBusy) return;
+    if (!window.confirm('撤销这个桌面节点？待处理与排队中的桥任务会失败，节点令牌立即失效。')) return;
+    try {
+      await api('DELETE', '/api/console/agent/bridge/nodes/' + encodeURIComponent(nodeId));
+      state.agentBridgeToken = '';
+      await loadAgent();
+      if (state.agentConv && state.agentConv.id) await loadAgentConversation(state.agentConv.id);
+      toast('桌面节点已撤销', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '撤销桌面节点失败', 'error');
+    }
+  }
+
   async function saveAgentPolicy(mode) {
     if (state.agentBusy) return;
     try {
@@ -2196,36 +2294,76 @@
     return box;
   }
 
+  function bridgeJobStatusInfo(status) {
+    var map = {
+      pending_confirmation: ['待确认', 'accent'],
+      queued: ['已批准，等待节点领取', 'warn'],
+      claimed: ['桌面节点执行中', 'warn'],
+      completed: ['节点已完成', 'ok'],
+      failed: ['节点执行失败', 'err'],
+      denied: ['已拒绝', 'muted'],
+      expired: ['已过期', 'muted']
+    };
+    return map[status] || ['等待节点', 'warn'];
+  }
+
   function renderAgentRunState(conv) {
     var runs = (conv && conv.runs) || [];
     var run = runs.length ? runs[runs.length - 1] : null;
     if (!run) return null;
     if (run.status === 'waiting_approval') {
+      var pendingList = run.pending || [];
+      var bridgeOnly = pendingList.length > 0 && pendingList.every(function (item) { return (item.invocationId || '').indexOf('bridge-') === 0; });
       var box = h('div', { class: 'agent-approval' },
         h('div', { class: 'item-title-row' },
-          h('strong', { text: '等待工具审批' }),
-          h('span', { class: 'badge warn', text: (run.pending || []).length + ' 个待确认调用' })
+          h('strong', { text: bridgeOnly ? '等待桌面节点' : '等待工具审批' }),
+          h('span', { class: 'badge warn', text: pendingList.length + ' 个待处理调用' })
         ),
-        h('p', { class: 'help', text: '模型请求调用以下工具；批准后宿主执行工具，并把结果回填给模型继续生成回复。拒绝会告知模型调用被拒。' })
+        h('p', { class: 'help', text: bridgeOnly
+          ? '模型请求调用桌面节点本地能力（保险柜能力由桌面节点本地解密执行并只回传脱敏摘要）。批准后任务进入节点队列，节点领取并提交结果后点击「继续运行」把结果回填给模型。'
+          : '模型请求调用以下工具；批准后宿主执行工具，并把结果回填给模型继续生成回复。拒绝会告知模型调用被拒。' })
       );
-      (run.pending || []).forEach(function (item) {
+      pendingList.forEach(function (item) {
         var detail = state.agentDetails && state.agentDetails[item.invocationId];
+        var isBridge = (item.invocationId || '').indexOf('bridge-') === 0;
+        var job = isBridge && detail ? detail.job : null;
+        var jobStatus = job ? job.status : 'pending_confirmation';
+        var info = bridgeJobStatusInfo(jobStatus);
         var itemBox = h('div', { class: 'agent-approval-item' },
           h('div', { class: 'agent-approval-head' },
             h('strong', { text: item.toolName }),
             h('span', { class: 'item-meta', text: item.invocationId }),
-            h('span', { class: 'badge accent', text: '待确认' })
+            job && job.vault ? h('span', { class: 'badge warn', text: '保险柜' }) : null,
+            h('span', { class: 'badge ' + (isBridge ? info[1] : 'accent'), text: isBridge ? info[0] : '待确认' })
           )
         );
-        if (detail && detail.input !== undefined) {
-          itemBox.appendChild(toolJsonBlock('工具输入', detail.input));
+        if (isBridge && job && job.failureMessage) {
+          itemBox.appendChild(h('p', { class: 'help', text: '节点说明：' + job.failureMessage }));
+        }
+        if (!isBridge || jobStatus === 'pending_confirmation') {
+          if (detail && detail.input !== undefined) {
+            itemBox.appendChild(toolJsonBlock('工具输入', detail.input));
+          } else {
+            itemBox.appendChild(h('p', { class: 'help', text: '工具输入载荷不可用或已清理。' }));
+          }
+        }
+        var actions = [];
+        if (isBridge) {
+          if (jobStatus === 'pending_confirmation') {
+            actions.push(h('button', { class: 'btn primary btn-sm', type: 'button', text: state.agentBusy ? '处理中…' : '批准', disabled: state.agentBusy, onclick: function () { bridgeApproveJob(item.invocationId); } }));
+            actions.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '拒绝', disabled: state.agentBusy, onclick: function () { bridgeDenyJob(item.invocationId); } }));
+          } else if (jobStatus === 'completed' || jobStatus === 'failed' || jobStatus === 'denied' || jobStatus === 'expired') {
+            actions.push(h('button', { class: 'btn primary btn-sm', type: 'button', text: state.agentBusy ? '处理中…' : '继续运行', disabled: state.agentBusy, onclick: startAgentContinue }));
+          } else {
+            actions.push(h('button', { class: 'btn btn-sm', type: 'button', text: '刷新状态', disabled: state.agentBusy, onclick: refreshAgentConversation }));
+          }
         } else {
-          itemBox.appendChild(h('p', { class: 'help', text: '工具输入载荷不可用或已清理。' }));
+          actions.push(h('button', { class: 'btn primary btn-sm', type: 'button', text: state.agentBusy ? '处理中…' : '批准并执行', disabled: state.agentBusy, onclick: function () { approveAgentInvocation(item.invocationId); } }));
+          actions.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '拒绝', disabled: state.agentBusy, onclick: function () { denyAgentInvocation(item.invocationId); } }));
         }
         itemBox.appendChild(h('div', { class: 'card-foot' },
           h('span', { class: 'spacer' }),
-          h('button', { class: 'btn primary btn-sm', type: 'button', text: state.agentBusy ? '处理中…' : '批准并执行', disabled: state.agentBusy, onclick: function () { approveAgentInvocation(item.invocationId); } }),
-          h('button', { class: 'btn btn-sm ghost', type: 'button', text: '拒绝', disabled: state.agentBusy, onclick: function () { denyAgentInvocation(item.invocationId); } })
+          actions
         ));
         box.appendChild(itemBox);
       });
@@ -2236,6 +2374,95 @@
       return h('div', { class: 'notice error', text: '运行失败 · ' + detailText });
     }
     return null;
+  }
+
+  function renderAgentBridgeCard() {
+    var data = state.agentBridge || { nodes: [], jobs: [], endpoints: {}, limits: {} };
+    var nodes = data.nodes || [];
+    var jobs = data.jobs || [];
+    var form = state.agentBridgeForm || { name: '' };
+    var card = h('section', { class: 'card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '桌面桥' }),
+          h('p', { class: 'card-desc', text: '桌面节点配对后以 Bearer 节点令牌轮询本地能力任务（/api/agent-bridge/v1/register、poll、jobs/{jobId}/result）；Agent 可把本地能力与保险柜解密动作路由给节点执行。保险柜能力只回传脱敏摘要对象，明文留在桌面；状态与审计只记元信息与哈希/字节数，不记输入与结果正文。' })
+        ),
+        h('span', { class: 'badge muted', text: nodes.length + ' 个节点 · ' + jobs.length + ' 条任务' })
+      )
+    );
+    if (state.agentBridgeToken) {
+      card.appendChild(h('div', { class: 'notice' },
+        h('div', { class: 'item-title-row' }, h('strong', { text: '新节点令牌（只显示这一次，请立即保存到桌面节点）' })),
+        h('pre', { class: 'agent-tool-result bridge-token', text: state.agentBridgeToken })
+      ));
+    }
+    if (nodes.length) {
+      var nodeList = h('div', { class: 'item-list' });
+      nodes.forEach(function (node) {
+        var caps = node.capabilities || [];
+        var capsBox = h('div', { class: 'agent-tool-calls' });
+        caps.forEach(function (cap) {
+          capsBox.appendChild(h('span', { class: 'agent-tool-tag', text: cap.title + (cap.vault ? ' · 保险柜' : '') + ' · ' + cap.sideEffect }));
+        });
+        nodeList.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: node.name }),
+              h('span', { class: 'item-meta', text: node.nodeId }),
+              h('span', { class: 'badge ' + (node.registered ? 'ok' : 'muted'), text: node.registered ? '已注册' : '未注册' }),
+              node.lastSeenAtMs ? h('span', { class: 'item-meta', text: '最近活跃 ' + formatTimestamp(node.lastSeenAtMs) }) : null
+            ),
+            caps.length ? capsBox : h('p', { class: 'help', text: '节点尚未调用 register 声明本地能力。' })
+          ),
+          h('div', { class: 'item-actions' },
+            h('button', { class: 'btn btn-sm ghost danger', type: 'button', text: '撤销', disabled: state.agentBusy, onclick: function () { deleteAgentBridgeNode(node.nodeId); } })
+          )
+        ));
+      });
+      card.appendChild(nodeList);
+    } else {
+      card.appendChild(h('div', { class: 'empty', text: '尚未配对桌面节点。生成节点令牌并在桌面节点配置后，节点即可注册本地能力。' }));
+    }
+    var nameInput = h('input', { class: 'input', id: 'agent-bridge-name', type: 'text', maxlength: '60', placeholder: '节点名称，例如：设计师的 MacBook', autocomplete: 'off' });
+    nameInput.value = form.name || '';
+    nameInput.addEventListener('input', function () { if (state.agentBridgeForm) state.agentBridgeForm.name = nameInput.value; });
+    card.appendChild(h('div', { class: 'field-grid' },
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-bridge-name', text: '节点名称' }),
+        nameInput,
+        h('span', { class: 'help', text: '最多 8 个节点；每个节点最多 16 个本地能力。' })
+      )
+    ));
+    card.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn btn-sm', type: 'button', text: '生成节点令牌', disabled: state.agentBusy, onclick: createAgentBridgeNode })
+    ));
+    if (jobs.length) {
+      var jobList = h('div', { class: 'item-list' });
+      jobs.slice(0, 10).forEach(function (job) {
+        var info = bridgeJobStatusInfo(job.status);
+        var actions = [];
+        if (job.status === 'pending_confirmation') {
+          actions.push(h('button', { class: 'btn btn-sm', type: 'button', text: '批准', disabled: state.agentBusy, onclick: function () { bridgeApproveJob(job.jobId); } }));
+          actions.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '拒绝', disabled: state.agentBusy, onclick: function () { bridgeDenyJob(job.jobId); } }));
+        }
+        jobList.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('span', { class: 'mono', text: job.jobId }),
+              h('span', { class: 'item-meta', text: job.toolName }),
+              job.vault ? h('span', { class: 'badge warn', text: '保险柜' }) : null,
+              h('span', { class: 'badge ' + info[1], text: info[0] }),
+              h('span', { class: 'item-meta', text: formatTimestamp(job.createdAtMs) })
+            ),
+            h('p', { class: 'item-desc', text: '节点 ' + job.nodeId + ' · 输入 ' + job.inputBytes + ' 字节' + (job.resultBytes ? ' · 结果 ' + job.resultBytes + ' 字节' : '') + (job.failure ? ' · 失败 ' + job.failure : '') })
+          ),
+          actions.length ? h('div', { class: 'item-actions' }, actions) : null
+        ));
+      });
+      card.appendChild(jobList);
+    }
+    return card;
   }
 
   function viewAgent() {
@@ -2249,6 +2476,7 @@
     wrap.appendChild(renderAgentGatewayCard());
     wrap.appendChild(renderAgentPolicyCard());
     wrap.appendChild(renderAgentScheduledCard());
+    wrap.appendChild(renderAgentBridgeCard());
 
     var conversations = data.conversations || [];
     var tools = data.tools || [];

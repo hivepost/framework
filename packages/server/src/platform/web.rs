@@ -222,6 +222,8 @@ pub struct PlatformWebState {
     pub host_tools: Arc<std::sync::Mutex<super::host_tools::HostToolRegistry>>,
     /// Agent 第一方系统应用的本机状态（对话/运行，`data/ops/agent.json`）。
     pub agent: Arc<std::sync::Mutex<super::agent::AgentStore>>,
+    /// Agent 桌面桥状态（配对节点与本地能力任务，`data/ops/agent-bridge.json`）。
+    pub bridge: Arc<std::sync::Mutex<super::agent_bridge::AgentBridgeStore>>,
 }
 
 #[derive(Clone, Debug)]
@@ -269,6 +271,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::capability_api::routes())
         .merge(super::event_api::routes())
         .merge(super::agent::routes())
+        .merge(super::agent_bridge::console_routes())
         .merge(super::apps::http::routes())
         .merge(super::apps::lifecycle_http::routes())
         .layer(axum::middleware::from_fn_with_state(
@@ -292,6 +295,7 @@ pub fn router(state: PlatformWebState) -> Router {
         )
         .route("/metrics", get(super::metrics::metrics_handler))
         .route("/mcp", post(super::capability_api::mcp_endpoint))
+        .merge(super::agent_bridge::node_routes())
         .merge(super::public_site::routes());
     public
         .merge(protected)

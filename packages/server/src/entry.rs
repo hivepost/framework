@@ -579,6 +579,7 @@ pub(crate) async fn build_platform_router(
             crate::platform::host_tools::HostToolRegistry::load(boot.data_dir),
         )),
         agent: crate::platform::agent::load_store(boot.data_dir),
+        bridge: crate::platform::agent_bridge::load_store(boot.data_dir),
     };
     let routes = platform_web::router(web_state);
     let db_health = boot.db.clone();

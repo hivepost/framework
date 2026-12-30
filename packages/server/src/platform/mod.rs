@@ -4,6 +4,7 @@
 
 pub mod admin_plugins;
 pub mod agent;
+pub mod agent_bridge;
 pub mod apps;
 pub mod auth;
 pub mod backup;
