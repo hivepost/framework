@@ -33,6 +33,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "always-online",
     "pick-write",
     "network",
+    "public-entry",
 ];
 
 /// 服务器参考宿主 profile（主程序与 ops CLI 共用；默认插件 fact-log/user-admin）。

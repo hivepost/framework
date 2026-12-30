@@ -24,6 +24,7 @@ pub const SERVER_CAPABILITIES: &[&str] = &[
     "always-online",
     "pick-write",
     "network",
+    "public-entry",
 ];
 
 pub fn desktop_profile() -> HostProfile {

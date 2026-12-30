@@ -19,6 +19,7 @@ pub mod metrics;
 pub mod migrations;
 pub mod notify;
 pub mod password_policy;
+pub mod public_site;
 pub mod quota;
 pub mod recovery_rate;
 pub mod site_backup;

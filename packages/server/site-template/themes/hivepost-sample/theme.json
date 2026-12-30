@@ -36,6 +36,18 @@
       ]
     }
   },
+  "publicLayout": {
+    "schema": 1,
+    "root": {
+      "type": "stack",
+      "props": { "gap": "lg" },
+      "children": [
+        { "type": "heading", "props": { "text": "{{settings.title}}", "level": 1 } },
+        { "type": "text", "props": { "text": "{{settings.subtitle}}", "tone": "muted" } },
+        { "type": "page" }
+      ]
+    }
+  },
   "settings": [
     {
       "key": "title",

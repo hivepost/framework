@@ -135,6 +135,31 @@ non-instance-admins.
   Platform audit records `capability.request/approve/deny/execute` metadata only — never input
   or output bodies.
 
+### Public read-only pages
+
+- Plugin manifests can declare `publicPages[]` entries `{ "path": "/p/<path>", "title": "...",
+  "action": "<action-id>" }` (up to 8 per plugin; paths live under the `/p/` namespace). Declaring a
+  public page requires `needs.public-entry` (which maps to the `network` permission), a local plugin
+  with `main` + `needs.js-runtime`, and a referenced action that is read-only (`sideEffect: "read"`,
+  `confirm: false`, `binding.entry: "app"`).
+- The host serves `GET /p/<path>` without login. The public service layer matches the declared
+  route, checks plugin enablement, host capabilities, publisher policy and required permissions
+  (`network` + `read-local` + the action's permission), then invokes the action with
+  `{"path": "/p/<path>"}`. Missing, disabled, policy-blocked or unlicensed pages fail closed with a
+  themed 404 (never a login redirect); maintenance mode returns the 503 maintenance page.
+- Actions return a structured page document (`title`, optional `description`, up to 50 blocks:
+  `heading`, `paragraph`, `list`, `cards`, `note`). The host validates it strictly and renders it
+  server-side using the active theme's `publicLayout` (`schema: 1`; nodes `stack` / `heading` /
+  `text` / `page`; placeholders `{{site.name}}`, `{{theme.name}}`, `{{page.title}}`,
+  `{{settings.<key>}}`; themes without `publicLayout` use the built-in default shell). All text is
+  HTML-escaped; responses carry strict CSP (`default-src 'none'; style-src 'self'; ...`, no
+  scripts), `Cache-Control: no-store` and a content-addressed stylesheet at
+  `/assets/public.<hash>.css`.
+- Built-in sample plugin `public-notice` declares `/p/notice` (`render-notice`). Install and
+  enable it, then grant `read-local` + `network` in the console to serve it publicly. Invalid page
+  documents or action failures return a generic 500 page without leaking details; revoking
+  `network`, disabling or uninstalling the plugin immediately returns 404.
+
 ### Scheduled tasks and events
 
 - Generic host scheduler without an in-process daemon: an external system timer calls
@@ -302,6 +327,13 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 - 界面中英：内置 `web_app/i18n.js` 双语层（安装页以 `/i18n.js` 提供），语言偏好存 `localStorage`（`hivepost.lang`），控制台顶栏、登录页、安装向导与工作区状态栏均可切换中/英；静态文案、表单占位、标题与 aria 标签自动翻译，词典已覆盖控制台/登录/安装/工作区的长尾文案与错误提示，并支持 `{name}` 占位模板（如「每 {n} 小时」「最近 {shown} 条（共 {total} 条）」）翻译拼接句、计数、状态徽标与确认对话框，原生 `confirm`/`alert` 也会本地化；未收录文案回退中文。内容多语言仍由插件负责。
 - 工具与 MCP：控制台「管理 → 工具」列出已安装插件清单声明的能力动作（`actions[]`），展示副作用、所需权限与可用性；并内置只读宿主工具（`host__system-health` 站点健康、`host__audit-query` 审计查询、`host__backup-status` 备份状态、`host__users-list` 账号列表，复用现有宿主服务）；控制台「试运行」或 MCP `tools/call` 都只先登记待确认调用，在「待确认调用」中批准后才执行，拒绝或过期会清理输入载荷。设置环境变量 `HIVEPOST_MCP_TOKEN` 后启用兼容 MCP 的 `POST /mcp` 端点（Bearer 令牌；`initialize` / `tools/list` / `tools/call` / `resources/*`），只暴露当前可用的动作（工具名 `<pluginId>__<actionId>`）；`tools/call` 等待控制台确认（请求头 `x-hivepost-wait-ms`，默认 30 秒、上限 300 秒），超时先返回 `pending_confirmation`，批准后自动执行并把结果返回调用方。平台审计记录 `capability.request/approve/deny/execute` 元信息，不记录输入/输出正文。
+
+### 公开只读页
+
+- 插件清单可声明 `publicPages[]`：`{ "path": "/p/<路径>", "title": "...", "action": "<动作 id>" }`（每插件最多 8 项，路径限定在 `/p/` 命名空间）。声明公开页需同时声明 `needs.public-entry`（按映射同时声明 `network` 权限），且必须是声明 `main` 与 `needs.js-runtime` 的本机插件；引用的动作必须只读（`sideEffect: "read"`、`confirm: false`、`binding.entry: "app"`）。
+- 宿主提供无需登录的 `GET /p/<路径>`：公开服务层匹配路由，检查插件启用状态、宿主能力、发布者策略与所需权限（`network` + `read-local` + 动作权限），再以 `{"path": "/p/<路径>"}` 调用只读动作。未声明、未启用、策略阻断或未授权统一 fail-closed 返回主题化 404（不跳登录）；维护模式返回 503 维护提示页。
+- 动作返回结构化页面文档（`title`、可选 `description`、最多 50 个区块：`heading` / `paragraph` / `list` / `cards` / `note`）。宿主严格校验并按当前主题的 `publicLayout`（`schema: 1`，节点 `stack` / `heading` / `text` / `page`，占位符 `{{site.name}}`、`{{theme.name}}`、`{{page.title}}`、`{{settings.<key>}}`；主题未声明时使用内置默认外壳）在服务端渲染。全部文本 HTML 转义，响应带严格 CSP（无脚本、仅同源外置样式表 `/assets/public.<hash>.css`）与 `Cache-Control: no-store`。
+- 内置示例插件 `public-notice` 声明 `/p/notice`（`render-notice` 动作）：安装并启用后在控制台授予 `read-local` 与 `network` 即可公开访问。页面文档非法或动作执行失败返回不泄露细节的 500 通用错误页；撤销 `network`、停用或卸载插件后公开访问立即 404。
 
 ### 计划任务与事件
 

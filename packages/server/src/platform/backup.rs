@@ -557,6 +557,7 @@ fn backup_host_profile(platform_hsm_key_hex: &str) -> HostProfile {
             "always-online",
             "pick-write",
             "network",
+            "public-entry",
         ],
     )
     .with_platform_hsm_key(platform_hsm_key_hex)

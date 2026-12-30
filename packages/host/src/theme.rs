@@ -50,6 +50,14 @@ pub struct ThemeManifest {
     #[serde(default)]
     pub default: bool,
     pub layout: Value,
+    /// 可选：公开只读页外壳模板（`publicLayout`）：纯数据树（stack / heading / text / page），
+    /// 缺省时宿主使用内置默认外壳；由 [`crate::public_page::PublicLayout`] 严格校验。
+    #[serde(
+        default,
+        rename = "publicLayout",
+        skip_serializing_if = "Option::is_none"
+    )]
+    pub public_layout: Option<Value>,
     #[serde(default)]
     pub settings: Vec<ThemeSetting>,
     #[serde(default)]
@@ -127,6 +135,14 @@ fn parse_theme(raw: &str, label: &str) -> Result<ThemeManifest, KernelError> {
             "theme.shape",
             format!("主题 {label} 的 schema/id/form 不符合约定"),
         ));
+    }
+    if let Some(layout) = &theme.public_layout {
+        crate::public_page::PublicLayout::parse(layout).map_err(|message| {
+            KernelError::coded(
+                "theme.shape",
+                format!("主题 {label} 的 publicLayout 不符合约定：{message}"),
+            )
+        })?;
     }
     Ok(theme)
 }
@@ -380,7 +396,7 @@ pub fn theme_view_assembled(
         .iter()
         .map(|theme| {
             let values = effective_values(theme, state.settings.get(&theme.id));
-            json!({
+            let mut item = json!({
                 "schema": theme.schema,
                 "id": theme.id,
                 "name": theme.name,
@@ -392,7 +408,11 @@ pub fn theme_view_assembled(
                 "settings": theme.settings,
                 "tokens": theme.tokens,
                 "values": values,
-            })
+            });
+            if let Some(layout) = &theme.public_layout {
+                item["publicLayout"] = layout.clone();
+            }
+            item
         })
         .collect();
     let mut view = json!({ "activeThemeId": active_id, "themes": list });
@@ -591,5 +611,66 @@ mod tests {
             assemble_themes(&[other]).unwrap_err().code(),
             Some("theme.shape")
         );
+    }
+
+    #[test]
+    fn public_layout_is_validated_and_exposed_in_theme_view() {
+        let tmp = tempdir().unwrap();
+        let root = tmp.path().join("themes");
+        write_theme(
+            &root,
+            "public-theme",
+            &json!({
+                "schema": 1,
+                "id": "public-theme",
+                "name": "公开页主题",
+                "version": "0.1.0",
+                "form": "desktop",
+                "layout": { "root": { "type": "heading", "props": { "text": "工作台" } } },
+                "publicLayout": {
+                    "schema": 1,
+                    "root": {
+                        "type": "stack",
+                        "props": { "gap": "lg" },
+                        "children": [
+                            { "type": "heading", "props": { "text": "{{site.name}}", "level": 2 } },
+                            { "type": "page" }
+                        ]
+                    }
+                },
+                "settings": []
+            }),
+        );
+        let view = theme_view_assembled(tmp.path(), None, std::slice::from_ref(&root)).unwrap();
+        let theme = view["themes"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|item| item["id"] == "public-theme")
+            .unwrap();
+        assert_eq!(theme["publicLayout"]["schema"], 1);
+        assert_eq!(theme["publicLayout"]["root"]["children"][1]["type"], "page");
+
+        // 非法 publicLayout 在装配时 fail-closed（theme.shape）。
+        let bad_root = tmp.path().join("bad-themes");
+        write_theme(
+            &bad_root,
+            "bad-theme",
+            &json!({
+                "schema": 1,
+                "id": "bad-theme",
+                "name": "坏公开页主题",
+                "version": "0.1.0",
+                "form": "desktop",
+                "layout": { "root": { "type": "heading", "props": { "text": "x" } } },
+                "publicLayout": {
+                    "schema": 1,
+                    "root": { "type": "raw-html", "html": "<script>x</script>" }
+                }
+            }),
+        );
+        let err = assemble_themes(&[bad_root]).unwrap_err();
+        assert_eq!(err.code(), Some("theme.shape"));
+        assert!(err.to_string().contains("publicLayout"), "{err}");
     }
 }

@@ -11,6 +11,7 @@
 
 pub mod api;
 pub mod app_manifest;
+pub mod public_page;
 pub mod site;
 pub mod site_upgrade;
 pub mod theme;

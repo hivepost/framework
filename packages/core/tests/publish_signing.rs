@@ -202,7 +202,7 @@ fn seed_assets_are_signed_and_verify_against_seed_registry() {
         assert_eq!(verified.version, "0.1.0");
         count += 1;
     }
-    assert_eq!(count, 7, "7 个官方插件都应带有效签名");
+    assert_eq!(count, 8, "8 个官方插件都应带有效签名");
 
     // 种子密钥文件与注册表活动公钥一致（仅开发/种子用，非生产密钥）。
     let key =

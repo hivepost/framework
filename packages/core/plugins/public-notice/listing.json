@@ -1,0 +1,6 @@
+{
+  "schema": 1,
+  "id": "public-notice",
+  "publisher": { "id": "hivepost", "name": "HivePost" },
+  "namespace": "hivepost"
+}

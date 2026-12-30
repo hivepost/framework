@@ -26,6 +26,18 @@
       ]
     }
   },
+  "publicLayout": {
+    "schema": 1,
+    "root": {
+      "type": "stack",
+      "props": { "gap": "lg" },
+      "children": [
+        { "type": "text", "props": { "text": "{{site.name}}", "tone": "brand" } },
+        { "type": "page" },
+        { "type": "text", "props": { "text": "{{theme.name}} · {{site.name}}", "tone": "muted" } }
+      ]
+    }
+  },
   "settings": [
     {
       "key": "title",

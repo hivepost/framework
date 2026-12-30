@@ -1,0 +1,49 @@
+{
+  "schema": 1,
+  "id": "public-notice",
+  "name": "官方公开页样例 · 站点公告",
+  "version": "0.1.0",
+  "runs": "local",
+  "hostVersion": ">=0.3.0",
+  "needs": {
+    "js-runtime": "required",
+    "public-entry": "required"
+  },
+  "data": {
+    "where": "local-vault",
+    "operator": null
+  },
+  "permissions": [
+    { "id": "read-local", "why": "公开页只读动作：只根据请求路径返回站点公告的结构化内容，不读取其他数据。" },
+    { "id": "network", "why": "声明公开只读页会把 /p/notice 暴露给访客，需管理员明确授予后才对外可见。" }
+  ],
+  "requires": [],
+  "keeps": ["public-notice"],
+  "main": "app/index.js",
+  "actions": [
+    {
+      "id": "render-notice",
+      "title": "生成站点公告公开页",
+      "purpose": "返回 /p/notice 公开只读页的结构化页面文档（标题、段落、列表与提示区块）",
+      "permission": "read-local",
+      "input": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "path": { "type": "string", "minLength": 1, "maxLength": 128 }
+        }
+      },
+      "output": { "type": "object" },
+      "sideEffect": "read",
+      "confirm": false,
+      "binding": { "entry": "app" }
+    }
+  ],
+  "publicPages": [
+    {
+      "path": "/p/notice",
+      "title": "站点公告",
+      "action": "render-notice"
+    }
+  ]
+}

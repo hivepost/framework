@@ -23,7 +23,7 @@ fn seed_assets_pass_l0() {
         .iter()
         .filter(|a| a.kind == "bundle")
         .collect();
-    assert_eq!(plugin_reports.len(), 7);
+    assert_eq!(plugin_reports.len(), 8);
     assert_eq!(bundle_reports.len(), 0);
     assert!(!report.has_block_failures());
 
@@ -45,7 +45,7 @@ fn seed_assets_pass_l0() {
         .filter(|p| p.risk.as_deref() == Some("高"))
         .map(|p| p.id.as_str())
         .collect();
-    assert_eq!(high, vec!["layout-editor", "user-admin"]);
+    assert_eq!(high, vec!["layout-editor", "public-notice", "user-admin"]);
 }
 
 #[test]

@@ -39,6 +39,14 @@ pub const PERMISSION_SCOPES: &[&str] = &[
     "device-hardware",
 ];
 
+/// 公开只读页路径统一前缀：公开页面只允许挂载在 `/p/` 命名空间下，
+/// 避免与登录、控制台、静态资产、API 等宿主保留路径冲突。
+pub const PUBLIC_PAGE_PREFIX: &str = "/p/";
+/// 单个插件最多声明的公开只读页数量。
+pub const MAX_PUBLIC_PAGES_PER_PLUGIN: usize = 8;
+const PUBLIC_PAGE_PATH_MAX_CHARS: usize = 128;
+const PUBLIC_PAGE_TITLE_MAX_CHARS: usize = 60;
+
 /// 插件可在清单里声明的「能力角色」（`provides`）：宿主按角色发现可替换的插件实现。
 /// 第一版角色：
 /// - `layout-editor`：布局编辑面板提供者（第三方声明同一角色即可替换官方布局器）；
@@ -210,6 +218,46 @@ pub struct Manifest {
     /// 目前是声明层，执行绑定在 P1-C；执行前仍须权限门控与动作闸确认。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub actions: Vec<ActionSpec>,
+    /// 可选：公开只读页声明（扩展契约 v2）：`path` 必须位于 `/p/` 命名空间下，
+    /// 页面内容由 `actions[]` 中同 id 的只读动作（`sideEffect = read`、`confirm = false`、
+    /// `binding.entry = app`）生成结构化页面文档，再由当前主题在服务端渲染。
+    /// 声明后必须同时声明 `needs.public-entry`（按既有映射同时声明 `network` 权限）。
+    #[serde(default, rename = "publicPages", skip_serializing_if = "Vec::is_empty")]
+    pub public_pages: Vec<PublicPageSpec>,
+}
+
+/// 公开只读页声明（扩展契约 v2）：路由路径 + 展示标题 + 只读动作 id。
+/// 字段严格解析（`deny_unknown_fields`），防止藏开关或绕过权限声明。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublicPageSpec {
+    /// 公开路径：以 `/p/` 开头，只允许小写字母、数字、连字符与下划线分段。
+    pub path: String,
+    /// 发现/路由说明用标题（1–60 字符；实际页面标题由只读动作输出的页面文档提供）。
+    pub title: String,
+    /// 生成页面文档的只读动作 id（必须在 `actions` 中声明且可执行）。
+    pub action: String,
+}
+
+pub fn is_valid_public_page_path(raw: &str) -> bool {
+    if raw.len() > PUBLIC_PAGE_PATH_MAX_CHARS || raw.chars().any(char::is_control) {
+        return false;
+    }
+    let Some(rest) = raw.strip_prefix(PUBLIC_PAGE_PREFIX) else {
+        return false;
+    };
+    if rest.is_empty() || rest.starts_with('/') || rest.ends_with('/') {
+        return false;
+    }
+    rest.split('/').all(|segment| {
+        !segment.is_empty()
+            && segment.len() <= 48
+            && segment != "."
+            && segment != ".."
+            && segment.bytes().all(|byte| {
+                byte.is_ascii_lowercase() || byte.is_ascii_digit() || byte == b'-' || byte == b'_'
+            })
+    })
 }
 
 /// 机器可读动作声明（能力契约 v2，ADR 0072）：动作 id、用途、权限、副作用、确认要求与
@@ -689,6 +737,76 @@ impl Manifest {
                 return Err(format!("actions.id 重复：{}", action.id));
             }
         }
+        if self.public_pages.len() > MAX_PUBLIC_PAGES_PER_PLUGIN {
+            return Err(format!(
+                "publicPages 最多声明 {MAX_PUBLIC_PAGES_PER_PLUGIN} 项"
+            ));
+        }
+        if !self.public_pages.is_empty() {
+            if self.runs != "local" {
+                return Err("远程入口不能声明 publicPages（公开页只允许本机插件）".into());
+            }
+            if !self.needs.contains_key("public-entry") {
+                return Err("声明 publicPages 必须同时声明 needs.public-entry".into());
+            }
+            if self.main.is_none() {
+                return Err("声明 publicPages 必须声明 main 应用入口".into());
+            }
+            if !self.needs.contains_key("js-runtime") {
+                return Err("声明 publicPages 必须声明 needs.js-runtime".into());
+            }
+        }
+        let mut seen_public_paths = HashSet::new();
+        for page in &self.public_pages {
+            if !is_valid_public_page_path(&page.path) {
+                return Err(format!(
+                    "publicPages.path 必须以 {} 开头，且只含小写字母、数字、连字符与下划线分段：{}",
+                    PUBLIC_PAGE_PREFIX, page.path
+                ));
+            }
+            if !seen_public_paths.insert(page.path.as_str()) {
+                return Err(format!("publicPages.path 重复：{}", page.path));
+            }
+            let title = page.title.trim();
+            if title.is_empty()
+                || title.chars().count() > PUBLIC_PAGE_TITLE_MAX_CHARS
+                || title.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "publicPages 页面 {} 的 title 不能为空、不能含控制字符且不超过 {PUBLIC_PAGE_TITLE_MAX_CHARS} 字符",
+                    page.path
+                ));
+            }
+            let Some(action) = self.actions.iter().find(|item| item.id == page.action) else {
+                return Err(format!(
+                    "publicPages 页面 {} 引用了未在 actions 中声明的动作：{}",
+                    page.path, page.action
+                ));
+            };
+            if action.side_effect != "read" {
+                return Err(format!(
+                    "publicPages 页面 {} 的动作 {} 必须是只读动作（sideEffect = read）",
+                    page.path, page.action
+                ));
+            }
+            if action.confirm {
+                return Err(format!(
+                    "publicPages 页面 {} 的动作 {} 必须 confirm = false（公开访问不能要求人工确认）",
+                    page.path, page.action
+                ));
+            }
+            if action
+                .binding
+                .as_ref()
+                .map(|binding| binding.entry.as_str())
+                != Some("app")
+            {
+                return Err(format!(
+                    "publicPages 页面 {} 的动作 {} 必须绑定 binding.entry = app",
+                    page.path, page.action
+                ));
+            }
+        }
         Ok(())
     }
 
@@ -745,11 +863,20 @@ impl Manifest {
     pub fn declares_console_api(&self, api: &str) -> bool {
         self.console_apis.iter().any(|item| item == api)
     }
+
+    pub fn public_page(&self, path: &str) -> Option<&PublicPageSpec> {
+        self.public_pages.iter().find(|page| page.path == path)
+    }
+
+    pub fn declares_public_pages(&self) -> bool {
+        !self.public_pages.is_empty()
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     fn seed_manifest() -> Manifest {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
@@ -1163,5 +1290,171 @@ mod tests {
             r#"{"id":"x","title":"任务","purpose":"用途","permission":"read-local","hidden":true}"#,
         );
         assert!(parsed.is_err(), "任务声明不能藏未知隐藏字段");
+    }
+
+    fn public_page_manifest() -> Manifest {
+        let mut m = seed_manifest();
+        m.needs.insert("public-entry".into(), NeedLevel::Required);
+        m.permissions.push(Permission {
+            id: "network".into(),
+            why: "把声明的公开只读页经 /p/ 路由对外提供".into(),
+        });
+        m.actions = vec![ActionSpec {
+            id: "public-page".into(),
+            title: "公开页".into(),
+            purpose: "返回公开只读页的结构化页面文档".into(),
+            permission: Some("read-local".into()),
+            input: json!({
+                "type": "object",
+                "properties": { "path": { "type": "string" } },
+                "additionalProperties": false
+            }),
+            output: json!({ "type": "object" }),
+            side_effect: "read".into(),
+            confirm: false,
+            binding: Some(ActionBinding {
+                entry: "app".into(),
+            }),
+        }];
+        m.public_pages = vec![PublicPageSpec {
+            path: "/p/demo".into(),
+            title: "演示公开页".into(),
+            action: "public-page".into(),
+        }];
+        m
+    }
+
+    #[test]
+    fn public_pages_manifest_rules() {
+        let base = public_page_manifest();
+        assert!(base.validate().is_ok());
+        assert_eq!(base.public_page("/p/demo").unwrap().action, "public-page");
+        assert!(base.public_page("/p/missing").is_none());
+        assert!(base.declares_public_pages());
+
+        // 路径必须位于 /p/ 命名空间且为规范小写分段。
+        for bad_path in [
+            "/demo",
+            "/p/",
+            "/p",
+            "/p/Demo",
+            "/p/demo/",
+            "/p//demo",
+            "/p/../demo",
+            "/p/a.b",
+            "/p/demo?x=1",
+        ] {
+            let mut m = base.clone();
+            m.public_pages[0].path = bad_path.into();
+            assert!(m.validate().is_err(), "非法公开路径应被拒绝：{bad_path}");
+        }
+        let mut bad_double = base.clone();
+        bad_double.public_pages.push(PublicPageSpec {
+            path: "/p/demo".into(),
+            title: "重复".into(),
+            action: "public-page".into(),
+        });
+        assert!(bad_double.validate().unwrap_err().contains("重复"));
+
+        // 需要 public-entry 能力声明（并映射 network 权限）。
+        let mut no_need = base.clone();
+        no_need.needs.remove("public-entry");
+        assert!(no_need
+            .validate()
+            .unwrap_err()
+            .contains("needs.public-entry"));
+        let mut no_network = base.clone();
+        no_network.permissions.retain(|p| p.id != "network");
+        let err = no_network.validate().unwrap_err();
+        assert!(
+            err.contains("public-entry") && err.contains("network"),
+            "{err}"
+        );
+
+        // 远程入口、缺少 main / js-runtime 都被拒绝。
+        let mut remote_with_network = base.clone();
+        remote_with_network.runs = "remote-entry".into();
+        remote_with_network
+            .needs
+            .insert("network".into(), NeedLevel::Required);
+        remote_with_network.data.where_ = "remote-owner".into();
+        remote_with_network.data.operator = Some("运营者".into());
+        remote_with_network.remote_endpoint = Some("https://remote.example.test/api".into());
+        assert!(remote_with_network.validate().is_err());
+        let mut no_main = base.clone();
+        no_main.main = None;
+        assert!(no_main.validate().unwrap_err().contains("main"));
+        let mut no_js = base.clone();
+        no_js.needs.remove("js-runtime");
+        assert!(no_js.validate().unwrap_err().contains("js-runtime"));
+
+        // 动作必须是已声明的只读、免确认、app 绑定动作。
+        let mut unknown_action = base.clone();
+        unknown_action.public_pages[0].action = "nope".into();
+        assert!(unknown_action.validate().unwrap_err().contains("actions"));
+
+        let mut write_action = base.clone();
+        write_action.actions[0].side_effect = "local-write".into();
+        write_action.actions[0].confirm = true;
+        assert!(write_action.validate().unwrap_err().contains("sideEffect"));
+
+        let mut confirm_action = base.clone();
+        confirm_action.actions[0].confirm = true;
+        assert!(confirm_action
+            .validate()
+            .unwrap_err()
+            .contains("confirm = false"));
+
+        let mut unbound = base.clone();
+        unbound.actions[0].binding = None;
+        assert!(unbound.validate().unwrap_err().contains("binding.entry"));
+
+        // 标题与数量上限。
+        let mut bad_title = base.clone();
+        bad_title.public_pages[0].title = "  ".into();
+        assert!(bad_title.validate().unwrap_err().contains("title"));
+        let mut too_many = base.clone();
+        too_many.public_pages = (0..=MAX_PUBLIC_PAGES_PER_PLUGIN)
+            .map(|index| PublicPageSpec {
+                path: format!("/p/page-{index}"),
+                title: "页".into(),
+                action: "public-page".into(),
+            })
+            .collect();
+        assert!(too_many.validate().unwrap_err().contains("最多"));
+
+        // 严格字段：未知字段拒绝。
+        let parsed = serde_json::from_str::<PublicPageSpec>(
+            r#"{"path":"/p/demo","title":"页","action":"public-page","hidden":true}"#,
+        );
+        assert!(parsed.is_err());
+        // 未知字段在清单整体解析中也拒绝。
+        let mut value = serde_json::to_value(&base).unwrap();
+        value["publicPages"][0]["hidden"] = json!(true);
+        assert!(serde_json::from_value::<Manifest>(value).is_err());
+    }
+
+    #[test]
+    fn builtin_public_notice_manifest_declares_public_readonly_page() {
+        let path = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("plugins")
+            .join("public-notice")
+            .join("plugin.json");
+        let manifest = Manifest::from_file(&path).expect("public-notice manifest should be valid");
+        assert_eq!(manifest.id, "public-notice");
+        assert!(manifest.declares_public_pages());
+        let page = manifest
+            .public_page("/p/notice")
+            .expect("public page route");
+        assert_eq!(page.action, "render-notice");
+        assert!(manifest.needs.contains_key("public-entry"));
+        assert!(manifest.declares_permission("network"));
+        let action = manifest
+            .actions
+            .iter()
+            .find(|item| item.id == "render-notice")
+            .unwrap();
+        assert_eq!(action.side_effect, "read");
+        assert!(!action.confirm);
     }
 }

@@ -31,6 +31,7 @@ const LOGIN_JS: &str = include_str!("web_app/login.js");
 const LOGIN_CSS: &str = include_str!("web_app/login.css");
 const CONSOLE_JS: &str = include_str!("web_app/console.js");
 const CONSOLE_CSS: &str = include_str!("web_app/console.css");
+const PUBLIC_CSS: &str = include_str!("web_app/public.css");
 const CONSOLE_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN" data-brand="__BRAND__">
 <head>
@@ -62,6 +63,7 @@ pub struct WebAppAssets {
     i18n_js_path: String,
     console_js_path: String,
     console_css_path: String,
+    public_css_path: String,
     wasm: Option<Vec<u8>>,
     wasm_path: Option<String>,
 }
@@ -99,6 +101,7 @@ impl WebAppAssets {
             i18n_js_path: content_addressed("i18n", "js", I18N_JS.as_bytes()),
             console_js_path: content_addressed("console", "js", CONSOLE_JS.as_bytes()),
             console_css_path: content_addressed("console", "css", CONSOLE_CSS.as_bytes()),
+            public_css_path: content_addressed("public", "css", PUBLIC_CSS.as_bytes()),
             wasm,
             wasm_path,
         }
@@ -106,6 +109,11 @@ impl WebAppAssets {
 
     fn asset_url(name: &str) -> String {
         format!("/assets/{name}")
+    }
+
+    /// 公开只读页使用的外置样式表地址（内容寻址，随二进制内嵌）。
+    pub fn public_css_url(&self) -> String {
+        Self::asset_url(&self.public_css_path)
     }
 
     pub fn render_page(&self, site_name: &str) -> String {
@@ -177,6 +185,9 @@ impl WebAppAssets {
         }
         if path == self.console_css_path {
             return Some((css, CONSOLE_CSS.as_bytes()));
+        }
+        if path == self.public_css_path {
+            return Some((css, PUBLIC_CSS.as_bytes()));
         }
         if let (Some(expected), Some(bytes)) = (self.wasm_path.as_deref(), self.wasm.as_deref()) {
             if path == expected {
@@ -276,7 +287,8 @@ pub fn router(state: PlatformWebState) -> Router {
             post(password_reset_confirm),
         )
         .route("/metrics", get(super::metrics::metrics_handler))
-        .route("/mcp", post(super::capability_api::mcp_endpoint));
+        .route("/mcp", post(super::capability_api::mcp_endpoint))
+        .merge(super::public_site::routes());
     public
         .merge(protected)
         .layer(axum::middleware::from_fn_with_state(
@@ -488,7 +500,7 @@ async fn protected_guard(
 
 /// 维护模式响应：`/api/*` 返回 503 JSON（`site.maintenance`），页面返回 503 极简提示页
 /// （严格 CSP：无脚本；仅允许内联样式；文案做 HTML 转义）。
-fn maintenance_response(path: &str, site_name: &str, message: Option<&str>) -> Response {
+pub(crate) fn maintenance_response(path: &str, site_name: &str, message: Option<&str>) -> Response {
     let message = message
         .map(str::trim)
         .filter(|value| !value.is_empty())
@@ -2070,6 +2082,14 @@ mod tests {
         assert_eq!(i18n_kind, "text/javascript; charset=utf-8");
         let i18n_text = std::str::from_utf8(i18n_bytes).unwrap();
         assert!(i18n_text.contains("Forgot password?"));
+        let public_url = assets.public_css_url();
+        assert!(public_url.starts_with("/assets/public.") && public_url.ends_with(".css"));
+        let public_name = public_url.trim_start_matches("/assets/");
+        let (public_kind, public_bytes) = assets.asset(public_name).expect("公开页样式资产可访问");
+        assert_eq!(public_kind, "text/css; charset=utf-8");
+        assert!(std::str::from_utf8(public_bytes)
+            .unwrap()
+            .contains(".hp-public"));
         assert!(page.contains("/assets/i18n."));
         let login_page = assets.render_login_page("[\"/\"]", "站点", None);
         assert!(login_page.contains("/assets/i18n."));

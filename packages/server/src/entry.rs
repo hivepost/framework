@@ -42,6 +42,7 @@ const SERVER_CAPABILITIES: &[&str] = &[
     "always-online",
     "pick-write",
     "network",
+    "public-entry",
 ];
 
 fn server_host_profile(platform_hsm_key_hex: &str) -> HostProfile {
@@ -878,6 +879,7 @@ mod tests {
                 "js-runtime",
                 "network",
                 "pick-write",
+                "public-entry",
                 "wasm-engine",
             ]
         );

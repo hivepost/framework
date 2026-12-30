@@ -35,6 +35,7 @@ const KNOWN_MANIFEST_KEYS: &[&str] = &[
     "consoleApis",
     "backgroundJobs",
     "actions",
+    "publicPages",
 ];
 
 const CODE_EXTENSIONS: &[&str] = &[

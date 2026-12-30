@@ -1,0 +1,211 @@
+/* HivePost 公开只读页样式（服务端渲染，无脚本；严格 CSP 下仅此同源外置样式表）。 */
+:root {
+  color-scheme: light dark;
+  --hp-bg: #f6f6f3;
+  --hp-surface: #ffffff;
+  --hp-ink: #1b1b1f;
+  --hp-muted: #5b5b66;
+  --hp-border: #e4e4df;
+  --hp-accent: #2f6f5e;
+  --hp-accent-soft: #eaf2ef;
+  --hp-note-bg: #f1f5f3;
+  --hp-shadow: 0 1px 2px rgba(20, 20, 30, 0.05), 0 8px 24px rgba(20, 20, 30, 0.04);
+}
+
+@media (prefers-color-scheme: dark) {
+  :root {
+    --hp-bg: #151518;
+    --hp-surface: #1e1e23;
+    --hp-ink: #ececf1;
+    --hp-muted: #a6a6b3;
+    --hp-border: #2f2f37;
+    --hp-accent: #7cc7b0;
+    --hp-accent-soft: #1f2c29;
+    --hp-note-bg: #1a2623;
+    --hp-shadow: 0 1px 2px rgba(0, 0, 0, 0.35), 0 8px 24px rgba(0, 0, 0, 0.25);
+  }
+}
+
+* {
+  box-sizing: border-box;
+}
+
+html,
+body {
+  margin: 0;
+  padding: 0;
+}
+
+body.hp-public {
+  min-height: 100vh;
+  background: var(--hp-bg);
+  color: var(--hp-ink);
+  font-family: system-ui, -apple-system, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+  font-size: 16px;
+  line-height: 1.65;
+  -webkit-font-smoothing: antialiased;
+}
+
+.hp-shell {
+  max-width: 760px;
+  margin: 0 auto;
+  padding: 56px 24px 72px;
+}
+
+.hp-stack {
+  display: flex;
+  flex-direction: column;
+}
+
+.hp-gap-sm {
+  gap: 12px;
+}
+
+.hp-gap-md {
+  gap: 20px;
+}
+
+.hp-gap-lg {
+  gap: 32px;
+}
+
+.hp-heading {
+  margin: 0;
+  font-size: clamp(26px, 4vw, 34px);
+  font-weight: 680;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+}
+
+.hp-text {
+  margin: 0;
+  white-space: pre-line;
+}
+
+.hp-text-muted {
+  color: var(--hp-muted);
+  font-size: 14px;
+}
+
+.hp-text-brand {
+  color: var(--hp-accent);
+  font-size: 13px;
+  font-weight: 650;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+}
+
+.hp-page {
+  display: flex;
+  flex-direction: column;
+  gap: 18px;
+  padding: 32px;
+  background: var(--hp-surface);
+  border: 1px solid var(--hp-border);
+  border-radius: 16px;
+  box-shadow: var(--hp-shadow);
+}
+
+.hp-page-title {
+  margin: 0;
+  font-size: clamp(24px, 3.6vw, 30px);
+  font-weight: 680;
+  letter-spacing: -0.015em;
+  line-height: 1.25;
+  overflow-wrap: anywhere;
+}
+
+.hp-page-lead {
+  margin: -6px 0 4px;
+  color: var(--hp-muted);
+  font-size: 16px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.hp-block-heading {
+  margin: 10px 0 0;
+  font-size: 19px;
+  font-weight: 650;
+  letter-spacing: -0.005em;
+}
+
+.hp-paragraph {
+  margin: 0;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.hp-list {
+  margin: 0;
+  padding-left: 22px;
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+
+.hp-list li {
+  overflow-wrap: anywhere;
+}
+
+.hp-list li::marker {
+  color: var(--hp-accent);
+}
+
+.hp-cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(200px, 1fr));
+  gap: 14px;
+}
+
+.hp-card {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  padding: 16px 18px;
+  border: 1px solid var(--hp-border);
+  border-radius: 12px;
+  background: var(--hp-bg);
+}
+
+.hp-card-meta {
+  color: var(--hp-accent);
+  font-size: 12px;
+  font-weight: 650;
+  letter-spacing: 0.06em;
+  text-transform: uppercase;
+}
+
+.hp-card-title {
+  margin: 0;
+  font-size: 16px;
+  font-weight: 650;
+}
+
+.hp-card-text {
+  margin: 0;
+  color: var(--hp-muted);
+  font-size: 14px;
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+.hp-note {
+  padding: 14px 16px;
+  border-left: 3px solid var(--hp-accent);
+  border-radius: 0 10px 10px 0;
+  background: var(--hp-note-bg);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+}
+
+@media (max-width: 560px) {
+  .hp-shell {
+    padding: 32px 16px 48px;
+  }
+
+  .hp-page {
+    padding: 22px 18px;
+    border-radius: 14px;
+  }
+}

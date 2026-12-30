@@ -35,9 +35,9 @@ HivePost 是**双面服务器**：
 | 控制台交互 | Halo 式：命令面板、批量操作、设置可搜索、骨架屏、设计令牌 | `web_app/console.*`：已有侧栏/命令面板/亮暗/设置分类；缺批量、设置搜索、骨架屏、设计令牌 |
 | 内容模型 | 类型化内容契约（PG 表/JSONB，不建 EAV/options 垃圾场），服务端可读 | 缺；控制台「内容」目前是事实日志视图 |
 | 媒体/附件 | 内容寻址、MIME 校验、尺寸变体、alt、配额、孤儿清理、纳入备份 | 缺 |
-| 公开渲染与主题 | 服务端渲染公开层 + 主题隔离 + 缓存 + 严格 CSP；与后台隔离 | 缺公开渲染契约；仅有工作区/控制台 SPA 壳 |
+| 公开渲染与主题 | 服务端渲染公开层 + 主题隔离 + 缓存 + 严格 CSP；与后台隔离 | 已有只读最小纵切：`publicPages` 公开路由 + `/p/*` 公开服务层 + 主题 `publicLayout` 服务端渲染（严格 CSP/转义）；缺类型化内容、媒体与缓存/SEO |
 | 用户与权限 | 操作者/外部用户两身份；实例管理员 + 工作区角色 + 插件权限分级；Agent 代表操作者 | 操作者侧完整（`auth.rs` `console.rs` `admin_plugins.rs`）；外部用户仅预留 |
-| 扩展契约 | Manifest v2：页面 + 公开路由 + 工具 + 事件；签名 + 能力沙箱 + 审计 | 现有插件/应用生命周期与权限后端；缺统一工具/公开路由/事件契约与权限/卸载/来源 UI |
+| 扩展契约 | Manifest v2：页面 + 公开路由 + 工具 + 事件；签名 + 能力沙箱 + 审计 | 现有插件/应用生命周期与权限后端；已有工具（actions + 工具注册表/MCP）与 `publicPages` 公开路由/页面契约；缺事件声明 |
 | 主题 | 列表/启用/设置；补预览/截图/包校验；负责公开层渲染 | `theme`（host）已有基础；缺预览与公开契约 |
 | 备份与恢复 | 加密 zip、校验、恢复计划、定时 runner + retention、版本超前 fail-closed | `backup.rs` `site_backup.rs` `backup_schedule.rs` `backup_status.rs` `ops.rs`；补手动备份删除/保留、失败通知 |
 | 邮件/通知 | SMTP 为宿主基础服务 + 测试发送 + 邀请/重置/备份失败/升级通知 | **缺** |
@@ -110,7 +110,8 @@ HivePost 是**双面服务器**：
 
 ## 8. 代码位置速查
 
-- 入口/路由/认证壳：`packages/server/src/platform/web.rs`、`console.rs`、`entry.rs`、`site_host.rs`
+- 入口/路由/认证壳：`packages/server/src/platform/web.rs`、`public_site.rs`、`console.rs`、`entry.rs`、`site_host.rs`
+- 公开页渲染：`packages/host/src/public_page.rs`、`theme.rs`；`packages/core/src/manifest.rs`（`publicPages`）、`kernel.rs`（`run_public_page`）
 - 身份/安全：`auth.rs`、`totp.rs`、`password_policy.rs`、`recovery_rate.rs`、`metrics.rs`
 - 工作区与加密：`workspace.rs`、`workspace_e2ee.rs`、`workspace_e2ee_http.rs`
 - 扩展/应用：`admin_plugins.rs`、`instance.rs`、`apps/`、`packages/core`、`packages/host`

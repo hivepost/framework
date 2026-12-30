@@ -6970,6 +6970,119 @@ impl Kernel {
         Ok(status)
     }
 
+    // ───────────── 公开只读页（对外服务面最小纵切）─────────────
+
+    /// 执行公开只读页：按声明路径匹配已启用且已授权的公开页面，以 `{"path": <route>}`
+    /// 调用其只读动作（清单约束：`sideEffect = read`、`confirm = false`、`binding.entry = app`，
+    /// 且声明了 `needs.public-entry`；调用前额外要求 `network` 权限已授予）。
+    ///
+    /// 未声明、插件未启用、宿主缺能力、策略拒绝或权限不足统一返回 `public.not-found`
+    /// （对外 fail-closed，不泄露插件是否存在/被停用等细节）；输入校验或动作执行失败返回具体
+    /// 内核错误，由公开服务层转成不泄露细节的通用错误页。
+    pub fn run_public_page(&mut self, route_path: &str) -> Result<Value, KernelError> {
+        let not_found = || KernelError::coded("public.not-found", "公开页面不存在或未公开");
+        let (plugin_id, action_id, input) = {
+            let projected = self.project()?;
+            let mut matching: Vec<_> = projected
+                .plugins
+                .values()
+                .filter_map(|plugin| {
+                    plugin
+                        .manifest
+                        .public_pages
+                        .iter()
+                        .find(|page| page.path == route_path)
+                        .map(|page| (plugin, page))
+                })
+                .collect();
+            matching.sort_by(|left, right| left.0.manifest.id.cmp(&right.0.manifest.id));
+            let mut chosen: Option<(String, String, Value)> = None;
+            for (plugin, page) in matching {
+                if !plugin.enabled {
+                    continue;
+                }
+                if !plugin
+                    .manifest
+                    .missing_required_needs(&self.host.capabilities)
+                    .is_empty()
+                {
+                    continue;
+                }
+                let Some(action) = plugin
+                    .manifest
+                    .actions
+                    .iter()
+                    .find(|action| action.id == page.action)
+                    .cloned()
+                else {
+                    continue;
+                };
+                if plugin.manifest.runs != "local"
+                    || action.side_effect != "read"
+                    || action.confirm
+                    || action
+                        .binding
+                        .as_ref()
+                        .map(|binding| binding.entry.as_str())
+                        != Some("app")
+                {
+                    continue;
+                }
+                let registry = self.current_registry()?;
+                let policy_sha = plugin
+                    .artifact_sha256
+                    .as_deref()
+                    .or(plugin.installed_hash.as_deref());
+                if check_runtime_policy(
+                    registry.as_ref(),
+                    &plugin.manifest.id,
+                    &plugin.manifest.version,
+                    policy_sha,
+                    &plugin.source_type,
+                    "公开页",
+                )
+                .is_err()
+                {
+                    continue;
+                }
+                let mut required = Self::capability_required_permissions(plugin, &action);
+                if !required.iter().any(|permission| permission == "network") {
+                    required.push("network".to_string());
+                }
+                if required
+                    .iter()
+                    .any(|permission| plugin.require_permission(permission, "公开页").is_err())
+                {
+                    continue;
+                }
+                let candidate_input = json!({ "path": route_path });
+                crate::capability::validate_input(&action.input, &candidate_input).map_err(
+                    |message| {
+                        KernelError::coded(
+                            "public.invalid-input",
+                            format!("公开页动作输入未通过校验：{message}"),
+                        )
+                    },
+                )?;
+                chosen = Some((plugin.manifest.id.clone(), action.id, candidate_input));
+                break;
+            }
+            chosen.ok_or_else(not_found)?
+        };
+        let envelope = json!({ "action": action_id, "input": input }).to_string();
+        let app = self.run_app_with(
+            &plugin_id,
+            &envelope,
+            &json!({}),
+            None,
+            "public",
+            None,
+            true,
+            true,
+        )?;
+        Ok(app.output)
+    }
+
     // ───────────── 模型无关能力面（ADR 0073 / P1-C）─────────────
 
     /// 只读能力目录：已安装插件的全部已声明动作 + 可用性 / 权限 / 信任与验收结论。
