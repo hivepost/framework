@@ -2152,6 +2152,125 @@ mod tests {
     }
 
     #[test]
+    fn console_assets_expose_tokens_skeletons_and_settings_search() {
+        let mut defined = std::collections::BTreeSet::new();
+        for line in CONSOLE_CSS.lines() {
+            let trimmed = line.trim();
+            if let Some(rest) = trimmed.strip_prefix("--") {
+                if let Some((name, _)) = rest.split_once(':') {
+                    defined.insert(format!("--{}", name.trim()));
+                }
+            }
+        }
+        for required in [
+            "--bg",
+            "--accent",
+            "--overlay",
+            "--overlay-strong",
+            "--on-solid",
+            "--surface-frame",
+            "--surface-qr",
+            "--space-4",
+            "--sidebar-width",
+            "--radius-sm",
+            "--radius-md",
+            "--radius-pill",
+            "--shadow-modal",
+            "--z-toast",
+            "--text-base",
+            "--weight-bold",
+            "--leading-normal",
+            "--duration-fast",
+            "--skeleton-base",
+            "--skeleton-highlight",
+        ] {
+            assert!(defined.contains(required), "缺少设计令牌 {required}");
+        }
+        let mut rest = CONSOLE_CSS;
+        while let Some(idx) = rest.find("var(--") {
+            let after = &rest[idx + "var(--".len()..];
+            let name = after.split([')', ',']).next().unwrap_or_default().trim();
+            assert!(
+                defined.contains(&format!("--{name}")),
+                "引用了未定义令牌 --{name}"
+            );
+            rest = after;
+        }
+        let dark_part = CONSOLE_CSS
+            .split("[data-color-scheme=\"dark\"]")
+            .nth(1)
+            .unwrap_or_default();
+        for required in [
+            "--bg:",
+            "--overlay:",
+            "--skeleton-base:",
+            "--skeleton-highlight:",
+        ] {
+            assert!(dark_part.contains(required), "暗色主题缺少 {required}");
+        }
+        for marker in [
+            ".skeleton",
+            "@keyframes skeleton-shimmer",
+            "prefers-reduced-motion",
+            ".settings-search",
+            ".state-card",
+        ] {
+            assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
+        }
+        assert!(!CONSOLE_CSS.contains("font-size: 12.5px"));
+        assert!(!CONSOLE_CSS.contains("border-radius: 999px"));
+        for marker in [
+            "SETTINGS_CATEGORIES",
+            "filterSettingsCategories",
+            "settingsHitsBanner",
+            "skeletonView",
+            "skeletonInline",
+            "errorStateCard",
+            "settingsQuery",
+            "搜索设置项…",
+            "没有找到匹配的设置项",
+        ] {
+            assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
+        }
+        for id in [
+            "'site'",
+            "'mode'",
+            "'smtp'",
+            "'maintenance'",
+            "'backup'",
+            "'account'",
+            "'about'",
+        ] {
+            assert!(
+                CONSOLE_JS.contains(&format!("id: {id}")),
+                "设置搜索索引缺少分类 {id}"
+            );
+        }
+        for call in [
+            "loadingCard('正在读取站点概况…', 'overview')",
+            "loadingCard(state.routeError || '正在读取内容…', 'table')",
+            "loadingCard(state.routeError || '正在读取媒体库…', 'grid')",
+            "loadingCard('正在读取站点设置…', 'form')",
+            "loadingCard('正在读取备份状态…', 'cards')",
+            "skeletonInline('正在读取定时备份计划…')",
+            "skeletonInline('正在读取保留策略…')",
+        ] {
+            assert!(
+                CONSOLE_JS.contains(call),
+                "console.js 缺少骨架屏接入 {call}"
+            );
+        }
+        for entry in [
+            "'搜索设置项…': 'Search settings…'",
+            "'清空搜索': 'Clear search'",
+            "'没有找到匹配的设置项': 'No matching settings found'",
+            "'加载失败': 'Failed to load'",
+        ] {
+            assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
+        }
+    }
+
+    #[test]
     fn setup_policy_requires_token_when_configured_or_non_loopback_bind() {
         assert!(setup_allowed_policy(true, true, None, None));
         assert!(!setup_allowed_policy(false, true, None, None));

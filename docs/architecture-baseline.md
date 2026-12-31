@@ -32,7 +32,7 @@ HivePost 是**双面服务器**：
 | 领域 | 基线决定 | 现状 / 代码位置 |
 |---|---|---|
 | 安装与站点生命周期 | 站点目录 + 版本化迁移 + 超前 fail-closed + 覆盖升级；升级另见 §4 | `entry.rs` `site_host.rs` `packages/host/site*`；升级系统 4A–4G 已全部落地：更新发现/验签/兼容门控、回滚点、升级事务/暂存/解包/应用/健康检查与失败自动回滚、`releases/<version>/` 与 `current` 切换、Unix 自重启/Windows updater helper、自动安全更新闭环、扩展更新管道、更新通知/站内提醒/导航红点、回滚入口强化（`host/update_manifest.rs` `platform/updates.rs` `platform/rollback_points.rs` `platform/deployment.rs` `platform/extension_updates.rs`，控制台「系统 → 更新」，见 §4.4 进度） |
-| 控制台交互 | Halo 式：命令面板、批量操作、设置可搜索、骨架屏、设计令牌 | `web_app/console.*`：已有侧栏/命令面板/亮暗/设置分类；缺批量、设置搜索、骨架屏、设计令牌 |
+| 控制台交互 | Halo 式：命令面板、批量操作、设置可搜索、骨架屏、设计令牌 | `web_app/console.*`：已有侧栏/命令面板/亮暗/设置分类；第一批交互补齐已落地：设计令牌（`console.css` 亮/暗语义颜色/间距/圆角/字号/阴影/层级变量）、统一骨架屏（`console.js` 统一骨架组件接入总览/内容/媒体/备份/设置等加载态，含错误重试切换）、设置搜索（`console.js` 分类与设置项中英关键词过滤、分类命中提示与空态，保持不变保存行为）；仍缺批量操作 |
 | 内容模型 | 类型化内容契约（PG 表/JSONB，不建 EAV/options 垃圾场），服务端可读 | 已落地 C1-A：迁移 12（`content_types` 字段契约 JSONB + 种子 `post`/`page`、`content_entries` 结构化正文块 + `fields` + 状态、`content_terms`/`content_entry_terms`）；`platform/content.rs` 控制台条目/类型/分类法 CRUD、严格校验与 `content.*` 审计；控制台「管理 → 内容」管理页；平台备份 schema v12（29 表） |
 | 媒体/附件 | 内容寻址、MIME 校验、尺寸变体、alt、配额、孤儿清理、纳入备份 | 已落地 C1-B：迁移 13（`media_assets` + `content_entries.featured_media_id`）；`platform/media.rs` 内容寻址对象存储 `data/media/objects/`、魔数嗅探（图片/PDF/纯文本，拒绝活动内容）、480w/960w 变体、alt/标题、单文件 8MiB 与 200MiB/2000 资产配额、引用中禁止删除与孤儿清理、审计 `content.media.*`、公开 `/media/{sha}` 不可变缓存与 304；控制台「管理 → 媒体」；备份清单 `media` 闭包 + `restore-site` / 回滚点覆盖媒体对象 |
 | 公开渲染与主题 | 服务端渲染公开层 + 主题隔离 + 缓存 + 严格 CSP；与后台隔离 | 已有 `/p/*` 插件公开页（no-store）+ `/c/{type}` 分页列表与 `/c/{type}/{slug}` 详情（正文块/图片变体/封面/分类标签/自定义字段），主题 `publicLayout` 服务端渲染、严格 CSP/转义、维护 503；统一块（组件）契约已落地（`packages/host/src/blocks.rs` + `public_page.rs`）：单一 `BlockNode { type, schemaVersion, props, children }` 模型与命名空间注册表（`core/*` 语义 10 类 + `core/layout/*` 布局 4 类），props schema（类型/必填/枚举/范围/格式）、子节点规则（stack 仅 layout 1–16、深度 ≤6；语义块不可入 stack）、允许上下文（page 仅外壳布局树；`heading` 别名按上下文区分正文/布局标题）、版本迁移（写入持久化 `schemaVersion:1`、旧数据缺省 0 迁移）、统一服务端渲染与安全降级（未知类型/超前版本仅输出转义文本或跳过）；公开契约支持全部语义块（含 image srcset/sizes/alt/caption/宽高）；C1-B 缓存与 SEO：ETag/304 + `Cache-Control: public, max-age=0, must-revalidate`、canonical/robots/OG/Twitter、`/robots.txt`、`/sitemap.xml`（仅已发布） |
@@ -135,5 +135,5 @@ HivePost 是**双面服务器**：
 - 工作区与加密：`workspace.rs`、`workspace_e2ee.rs`、`workspace_e2ee_http.rs`
 - 扩展/应用：`admin_plugins.rs`、`instance.rs`、`apps/`、`packages/core`、`packages/host`
 - 备份与恢复：`backup.rs`、`site_backup.rs`、`backup_schedule.rs`、`backup_status.rs`、`backup_retention.rs`、`ops.rs`
-- 前端资源：`platform/web_app/{login,app,console,install}.{js,css}`（内嵌进二进制）
+- 前端资源：`platform/web_app/{login,app,console,install}.{js,css}`（内嵌进二进制）；控制台设计令牌与骨架屏/设置搜索样式在 `web_app/console.css`，统一骨架屏组件、设置分类/设置项搜索索引与交互、错误重试态在 `web_app/console.js`，对应中英词条在 `web_app/i18n.js`
 - 测试：`packages/server/tests/*`

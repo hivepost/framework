@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-31 · 控制台交互补齐第一批：设计令牌 + 统一骨架屏 + 设置搜索
+- 做了什么：`console.css` 将颜色/间距/圆角/字号/字重/行高/阴影/层级/动效与骨架色收敛为亮/暗语义设计令牌并迁移控制台样式（保持视觉与响应式断点不变）；`console.js` 新增统一骨架屏构建（overview/table/grid/form/list/cards + 内联骨架）与错误重试态，替换总览、内容、媒体、备份、设置、更新、任务、事件、健康、工具、Agent、外观、扩展、审计及备份卡加载占位，加载完成/错误切换正常；设置页新增分类与设置项中英关键词搜索（多词匹配、分类命中、匹配项提示、空态与清空，不改分类切换与保存行为）；`i18n.js` 补新词条；纯前端实现无后端接口/字段改动；README 中英与架构基线 §3/§8 同步。
+- 验证：`web.rs` 新增单测覆盖设计令牌完整性（全部 `var()` 有定义、亮暗主题关键令牌）、骨架屏样式/接入点与设置搜索索引/词条；`tests/console_settings.rs` 补充真实服务下控制台 CSS/JS 资源含令牌、骨架屏与设置搜索的集成断言；`node --check` console.js/app.js/i18n.js 通过并校验多词搜索匹配逻辑；`cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，79 个测试目标，463 passed / 0 failed / 1 ignored）全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo run -p xtask -- verify-template`、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：继续控制台交互后续切片（批量操作等，按用户指定优先级）。
+
 ## 2026-12-31 · 组件（块）契约收敛 S1：统一块注册表 + 版本迁移 + 安全降级 + 统一渲染
 - 做了什么：新增 `packages/host/src/blocks.rs`（统一 `BlockNode { type, schemaVersion, props, children }` 模型；核心 14 个命名空间类型：10 个 semantic `core/*` + 4 个 layout `core/layout/*`，每个类型声明 kind、来源字段（本轮仅 Core，插件注册留待 S4）、允许上下文、schemaVersion、props schema（类型/必填/枚举/范围/格式/子项对象）、子节点规则（stack 仅 layout 1–16、深度 ≤6；语义块不可入 stack）、版本迁移列表、服务端渲染与安全降级渲染；`heading` 别名按上下文解析为 `core/heading`（正文标题）或 `core/layout/heading`（外壳标题），同上下文别名冲突由注册表校验拒绝）；`public_page.rs` 改为单一节点模型与统一校验/渲染入口，`PublicPageDocument` 与 `PublicLayout` 共用注册表，新增 `parse_lenient` 用于已落库内容未知类型/超前版本安全降级；`content.rs` 正文块写入持久化 `schemaVersion: 1` 并走注册表严格校验（保持扁平块形状/`blocks_to_text`/图片解析与 API 结构不变，图片块同时兼容存储 `sha256` 与解析后 `src` 形态）；`public_site.rs` 内容详情走宽松渲染，`/p/*` 插件文档与主题 `publicLayout` 保持严格 fail-closed；README 中英与架构基线 §3/§8 同步。
 - 验证：host 单测新增注册表/上下文/别名冲突、schema 拒绝、版本迁移（含测试类型 v1→v2 迁移）、未知类型与超前版本降级、旧渲染回归；新增集成测试 `tests/block_contract.rs`（真实 PG + 站点进程：写入持久化 schemaVersion、旧 Markdown 正文渲染片段不变、内容 API 校验/CSRF/字段行为不变、直接落库版本化节点迁移渲染、未知类型安全降级无 XSS 且管理接口可读取）；`cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，79 个测试目标，462 passed / 0 failed / 1 ignored）全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo run -p xtask -- verify-template`（9 个内置插件）、`node --check` console.js/app.js/i18n.js、`git diff --check` 全绿。

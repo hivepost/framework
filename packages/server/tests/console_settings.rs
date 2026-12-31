@@ -514,6 +514,36 @@ async fn console_maintenance_backup_status_and_totp_state() {
     );
     assert_eq!(status, 200);
     assert!(body.contains("<title>发布站点 控制台</title>"), "{body}");
+    let console_css_path = body
+        .split("href=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    assert!(
+        console_css_path.starts_with("/assets/console.") && console_css_path.ends_with(".css"),
+        "{console_css_path}"
+    );
+    let (status, _head, console_css) = http(port, "GET", console_css_path, None, &[]);
+    assert_eq!(status, 200, "{console_css}");
+    assert!(
+        console_css.contains("--skeleton-base") && console_css.contains(".settings-search"),
+        "控制台样式缺少设计令牌或设置搜索样式"
+    );
+    let console_js_path = body
+        .split("src=\"")
+        .nth(1)
+        .and_then(|rest| rest.split('"').next())
+        .unwrap();
+    assert!(
+        console_js_path.starts_with("/assets/console.") && console_js_path.ends_with(".js"),
+        "{console_js_path}"
+    );
+    let (status, _head, console_js) = http(port, "GET", console_js_path, None, &[]);
+    assert_eq!(status, 200, "{console_js}");
+    assert!(
+        console_js.contains("SETTINGS_CATEGORIES") && console_js.contains("skeletonView"),
+        "控制台脚本缺少骨架屏或设置搜索"
+    );
     let (status, _, body) = http(
         port,
         "GET",

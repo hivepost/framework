@@ -72,6 +72,7 @@
     mediaBusy: false,
     settings: null,
     settingsCat: 'site',
+    settingsQuery: '',
     profile: null,
     profileChoice: '',
     backup: null,
@@ -668,8 +669,127 @@
     return viewOverview();
   }
 
-  function loadingCard(message) {
-    return h('div', { class: 'card empty', text: state.routeError || message });
+  /* -------------------- 加载态：统一骨架屏 / 错误态 -------------------- */
+
+  function retryCurrentRoute() {
+    var route = state.route;
+    state.routeError = '';
+    render();
+    ensureRouteData(route).then(function () {
+      if (state.route === route) render();
+    });
+  }
+
+  function skeletonLine(width) {
+    return h('span', { class: 'skeleton skeleton-line' + (width ? ' ' + width : ''), 'aria-hidden': 'true' });
+  }
+
+  function skeletonRow() {
+    return h('div', { class: 'skeleton-row' },
+      skeletonLine('skeleton-row-label'), skeletonLine('is-long')
+    );
+  }
+
+  function skeletonKind(kind) {
+    var wrap;
+    var i;
+    if (kind === 'overview') {
+      var stats = h('div', { class: 'skeleton-stats' });
+      for (i = 0; i < 4; i += 1) {
+        stats.appendChild(h('div', { class: 'card skeleton-stat' },
+          skeletonLine('is-short'), skeletonLine('is-title'), skeletonLine('is-mid')
+        ));
+      }
+      var panels = h('div', { class: 'grid two-col' });
+      [4, 3].forEach(function (rows) {
+        var panel = h('div', { class: 'card skeleton-panel' }, skeletonLine('is-title'), skeletonLine('is-short'));
+        for (var j = 0; j < rows; j += 1) panel.appendChild(skeletonRow());
+        panels.appendChild(panel);
+      });
+      return h('div', { class: 'skeleton-wrap' }, stats, panels);
+    }
+    if (kind === 'table' || kind === 'table-inline') {
+      var tableBody = h('div', { class: 'skeleton-card-stack' },
+        skeletonLine('is-title'), skeletonLine('is-short'),
+        h('div', { class: 'skeleton-table-head' }, skeletonLine('is-short'), skeletonLine(), skeletonLine())
+      );
+      for (i = 0; i < 5; i += 1) {
+        tableBody.appendChild(h('div', { class: 'skeleton-table-row' },
+          skeletonLine('is-mid'), skeletonLine('is-short'), skeletonLine('is-short')
+        ));
+      }
+      if (kind === 'table-inline') return tableBody;
+      return h('div', { class: 'skeleton-wrap' }, h('div', { class: 'card skeleton-card' }, tableBody));
+    }
+    if (kind === 'grid') {
+      var grid = h('div', { class: 'skeleton-grid' });
+      for (i = 0; i < 6; i += 1) {
+        grid.appendChild(h('div', { class: 'skeleton-media-card' },
+          h('span', { class: 'skeleton skeleton-media-thumb', 'aria-hidden': 'true' }),
+          h('div', { class: 'skeleton-media-body' },
+            skeletonLine('is-mid'), skeletonLine('is-short'), skeletonLine('is-long')
+          )
+        ));
+      }
+      return h('div', { class: 'skeleton-wrap' }, grid);
+    }
+    if (kind === 'form') {
+      wrap = h('div', { class: 'skeleton-wrap' });
+      for (i = 0; i < 2; i += 1) {
+        wrap.appendChild(h('div', { class: 'card skeleton-panel' },
+          skeletonLine('is-title'), skeletonLine('is-short'), skeletonRow(), skeletonRow()
+        ));
+      }
+      return wrap;
+    }
+    if (kind === 'list') {
+      var list = h('div', { class: 'card skeleton-card skeleton-card-stack' },
+        skeletonLine('is-title'), skeletonLine('is-short')
+      );
+      for (i = 0; i < 4; i += 1) {
+        list.appendChild(h('div', { class: 'skeleton-list-item' },
+          h('span', { class: 'skeleton skeleton-avatar', 'aria-hidden': 'true' }),
+          h('div', { class: 'skeleton-list-body' }, skeletonLine('is-mid'), skeletonLine('is-short'))
+        ));
+      }
+      return h('div', { class: 'skeleton-wrap' }, list);
+    }
+    wrap = h('div', { class: 'skeleton-wrap' });
+    for (i = 0; i < 3; i += 1) {
+      wrap.appendChild(h('div', { class: 'card skeleton-panel' },
+        skeletonLine('is-title'), skeletonLine('is-short'), skeletonRow(), skeletonRow()
+      ));
+    }
+    return wrap;
+  }
+
+  function skeletonInline(message) {
+    return h('div', { class: 'skeleton-inline', role: 'status', 'aria-busy': 'true', 'aria-live': 'polite' },
+      skeletonLine('is-short'), skeletonLine('is-long'), skeletonLine('is-mid'),
+      h('p', { class: 'skeleton-caption', text: message || '加载中…' })
+    );
+  }
+
+  function skeletonView(kind, message) {
+    return h('div', { class: 'skeleton-view', role: 'status', 'aria-busy': 'true', 'aria-live': 'polite' },
+      skeletonKind(kind || 'cards'),
+      h('p', { class: 'skeleton-caption', text: message || '加载中…' })
+    );
+  }
+
+  function errorStateCard(message, asCard) {
+    return h('div', { class: (asCard ? 'card ' : '') + 'state-card error-state', role: 'alert' },
+      h('h2', { class: 'state-card-title', text: '加载失败' }),
+      h('p', { class: 'state-card-desc', text: message || '请求失败' }),
+      h('div', { class: 'state-card-actions' },
+        h('button', { class: 'btn btn-sm', type: 'button', text: '重试', onclick: retryCurrentRoute })
+      )
+    );
+  }
+
+  function loadingCard(message, kind) {
+    if (state.routeError) return errorStateCard(state.routeError, true);
+    return skeletonView(kind || 'cards', message);
   }
 
   /* -------------------- 视图：总览 -------------------- */
@@ -712,7 +832,7 @@
     var wrap = h('div', null, pageHead('工作台', '总览', '站点概况与常用入口。'));
     var o = state.overview;
     if (!o) {
-      wrap.appendChild(loadingCard('正在读取站点概况…'));
+      wrap.appendChild(loadingCard('正在读取站点概况…', 'overview'));
       return wrap;
     }
     var active = activeThemeObj();
@@ -752,7 +872,7 @@
       sec ? ('由「' + (sec.pluginName || sec.pluginId) + '」提供 · 槽位 ' + sec.slot + ' · 在沙箱内运行，只能通过宿主桥读取数据。') : ''
     ));
     if (!state.sections) {
-      wrap.appendChild(loadingCard('正在读取插件视图…'));
+      wrap.appendChild(loadingCard('正在读取插件视图…', 'cards'));
       return wrap;
     }
     if (!sec) {
@@ -1086,7 +1206,7 @@
     if (state.mediaError) wrap.appendChild(h('div', { class: 'notice error', text: state.mediaError }));
     var data = state.media;
     if (!data) {
-      wrap.appendChild(loadingCard(state.routeError || '正在读取媒体库…'));
+      wrap.appendChild(loadingCard(state.routeError || '正在读取媒体库…', 'grid'));
       return wrap;
     }
     var assets = data.assets || [];
@@ -1302,7 +1422,7 @@
     if (state.contentError) wrap.appendChild(h('div', { class: 'notice error', text: state.contentError }));
     var data = state.content;
     if (!data) {
-      wrap.appendChild(loadingCard(state.routeError || '正在读取内容…'));
+      wrap.appendChild(loadingCard(state.routeError || '正在读取内容…', 'table'));
       return wrap;
     }
     var types = data.types || [];
@@ -1872,7 +1992,7 @@
     }
     var data = state.tasks;
     if (!data) {
-      wrap.appendChild(loadingCard('正在读取计划任务…'));
+      wrap.appendChild(loadingCard('正在读取计划任务…', 'list'));
       return wrap;
     }
     var deploy = data.deploy || {};
@@ -1996,7 +2116,7 @@
     if (state.eventsError) wrap.appendChild(h('div', { class: 'notice error', text: state.eventsError }));
     var data = state.events;
     if (!data) {
-      wrap.appendChild(loadingCard('正在读取事件…'));
+      wrap.appendChild(loadingCard('正在读取事件…', 'cards'));
       return wrap;
     }
     var hostEvents = data.hostEvents || [];
@@ -2128,7 +2248,7 @@
     }
     var data = state.health;
     if (!data) {
-      wrap.appendChild(loadingCard('正在检查站点健康…'));
+      wrap.appendChild(loadingCard('正在检查站点健康…', 'cards'));
       return wrap;
     }
     var overall = data.status || 'warning';
@@ -3441,7 +3561,7 @@
     if (state.updatesResultError) wrap.appendChild(h('div', { class: 'notice error', text: state.updatesResultError }));
     var data = state.updates;
     if (!data) {
-      wrap.appendChild(loadingCard('正在读取更新状态…'));
+      wrap.appendChild(loadingCard('正在读取更新状态…', 'cards'));
       return wrap;
     }
     if (data.upgrade && data.upgrade.switchRequest && data.upgrade.switchRequest.pending === true && !state.switchWatchTimer) {
@@ -3828,7 +3948,7 @@
     if (state.toolsError) wrap.appendChild(h('div', { class: 'notice error', text: state.toolsError }));
     var data = state.tools;
     if (!data) {
-      wrap.appendChild(loadingCard('正在读取工具目录…'));
+      wrap.appendChild(loadingCard('正在读取工具目录…', 'cards'));
       return wrap;
     }
     var actions = data.actions || [];
@@ -4854,7 +4974,7 @@
     if (state.agentError) wrap.appendChild(h('div', { class: 'notice error', text: state.agentError }));
     var data = state.agent;
     if (!data) {
-      wrap.appendChild(loadingCard('正在读取 Agent 状态…'));
+      wrap.appendChild(loadingCard('正在读取 Agent 状态…', 'cards'));
       return wrap;
     }
     var noticesCard = renderAgentNoticesCard();
@@ -4982,7 +5102,8 @@
     if (state.auditError) card.appendChild(h('div', { class: 'notice error', text: state.auditError }));
     var data = state.audit;
     if (!data) {
-      card.appendChild(h('div', { class: 'empty', text: state.routeError || '正在读取审计日志…' }));
+      if (state.routeError) card.appendChild(errorStateCard(state.routeError, false));
+      else card.appendChild(skeletonView('table-inline', '正在读取审计日志…'));
       wrap.appendChild(card);
       return wrap;
     }
@@ -5043,7 +5164,7 @@
     var wrap = h('div', null, pageHead('管理', '外观', '主题决定前台的布局与样式；选择后立即生效。'));
     var data = state.themes;
     if (!data) {
-      wrap.appendChild(loadingCard('正在读取主题…'));
+      wrap.appendChild(loadingCard('正在读取主题…', 'list'));
       return wrap;
     }
     var list = h('div', { class: 'item-list' });
@@ -5342,7 +5463,7 @@
     var wrap = h('div', null, pageHead('管理', '扩展', '插件向站点注册功能；启用或停用即时生效。'));
     var kernel = state.kernel;
     if (!kernel) {
-      wrap.appendChild(loadingCard('正在读取插件与状态…'));
+      wrap.appendChild(loadingCard('正在读取插件与状态…', 'cards'));
       return wrap;
     }
     var installed = kernel.installed || [];
@@ -5450,33 +5571,227 @@
 
   /* -------------------- 视图：设置 -------------------- */
 
+  var SETTINGS_CATEGORIES = [
+    {
+      id: 'site', zh: '站点与品牌', en: 'Site & brand',
+      keywords: ['站点', '品牌', '资料', '名称', 'site', 'brand', 'name', 'profile'],
+      items: [
+        { zh: '站点资料', en: 'Site profile', keywords: ['profile', '资料'] },
+        { zh: '站点名称', en: 'Site name', keywords: ['name', 'title', '名称'] },
+        { zh: '恢复默认', en: 'Reset to default', keywords: ['reset', 'default', '默认'] },
+        { zh: '保存设置', en: 'Save settings', keywords: ['save', 'settings', '保存'] }
+      ]
+    },
+    {
+      id: 'mode', zh: '使用模式', en: 'Usage mode',
+      keywords: ['安装档位', '模式', '个人', '团队', '空白', 'usage mode', 'install profile', 'mode', 'personal', 'team', 'blank', 'profile'],
+      items: [
+        { zh: '使用模式（安装档位）', en: 'Usage mode (install profile)', keywords: ['mode', 'profile', '档位'] },
+        { zh: '个人模式', en: 'Personal mode', keywords: ['personal', '个人'] },
+        { zh: '团队模式', en: 'Team mode', keywords: ['team', '团队'] },
+        { zh: '空白模式', en: 'Blank mode', keywords: ['blank', 'empty', '空白'] },
+        { zh: '保存使用模式', en: 'Save usage mode', keywords: ['save', '保存'] }
+      ]
+    },
+    {
+      id: 'smtp', zh: '邮件', en: 'Email',
+      keywords: ['邮件', '发件', '通知', 'smtp', 'mail', 'email', 'notification'],
+      items: [
+        { zh: 'SMTP 发件服务', en: 'SMTP mail service', keywords: ['smtp', 'mail', 'server', '服务器'] },
+        { zh: 'SMTP 服务器', en: 'SMTP server', keywords: ['host', 'server', '服务器'] },
+        { zh: '端口', en: 'Port', keywords: ['port'] },
+        { zh: '加密方式', en: 'Encryption', keywords: ['tls', 'ssl', 'starttls', 'security', '加密'] },
+        { zh: '用户名', en: 'Username', keywords: ['username', 'user', '账号'] },
+        { zh: '密码 / 授权码', en: 'Password / auth code', keywords: ['password', 'auth', '密码'] },
+        { zh: '发件人地址', en: 'From address', keywords: ['from', 'sender', '发件人'] },
+        { zh: '通知接收邮箱', en: 'Notification recipient', keywords: ['notify', 'notification', 'recipient', '通知', '邮箱'] },
+        { zh: '发送测试邮件', en: 'Send test email', keywords: ['test', 'send', '测试'] },
+        { zh: '最近通知', en: 'Recent notifications', keywords: ['notifications', 'recent', '通知记录'] }
+      ]
+    },
+    {
+      id: 'maintenance', zh: '维护模式', en: 'Maintenance',
+      keywords: ['维护', '公告', 'maintenance', 'offline'],
+      items: [
+        { zh: '维护模式', en: 'Maintenance mode', keywords: ['maintenance', 'offline', '维护'] },
+        { zh: '开启维护模式', en: 'Enable maintenance mode', keywords: ['enable', '开启', '开关'] },
+        { zh: '维护提示文案', en: 'Maintenance message', keywords: ['message', '文案', '提示'] },
+        { zh: '保存设置', en: 'Save settings', keywords: ['save', '保存'] }
+      ]
+    },
+    {
+      id: 'backup', zh: '备份', en: 'Backup',
+      keywords: ['备份', '恢复', '保留', '清理', 'backup', 'restore', 'retention', 'schedule'],
+      items: [
+        { zh: '定时备份', en: 'Scheduled backup', keywords: ['schedule', 'timer', 'cron', '定时'] },
+        { zh: '备份保留策略', en: 'Backup retention policy', keywords: ['retention', 'policy', '保留', '策略'] },
+        { zh: '手动备份与下载', en: 'Manual backup & download', keywords: ['manual', 'download', '手动', '下载'] },
+        { zh: '立即备份', en: 'Create backup now', keywords: ['create', 'now', '立即'] },
+        { zh: '备份口令', en: 'Backup password', keywords: ['password', 'passphrase', '口令'] },
+        { zh: '恢复向导', en: 'Restore wizard', keywords: ['restore', 'wizard', '恢复'] },
+        { zh: '恢复前安全备份', en: 'Pre-restore safety backup', keywords: ['pre-restore', 'safety', '恢复前'] },
+        { zh: '删除备份', en: 'Delete backup', keywords: ['delete', 'remove', '删除'] }
+      ]
+    },
+    {
+      id: 'account', zh: '账号与安全', en: 'Account & security',
+      keywords: ['账号', '安全', '两步验证', '隐私', '导出', 'account', 'security', 'totp', '2fa', 'mfa', 'privacy', 'export'],
+      items: [
+        { zh: '账号与安全', en: 'Account & security', keywords: ['account', 'security', '账号', '安全'] },
+        { zh: '用户名', en: 'Username', keywords: ['username', 'user'] },
+        { zh: '显示名称', en: 'Display name', keywords: ['display name', '昵称'] },
+        { zh: '两步验证（TOTP）', en: 'Two-factor authentication (TOTP)', keywords: ['totp', '2fa', 'mfa', 'two-factor', '两步验证', '验证码'] },
+        { zh: '绑定两步验证', en: 'Bind two-factor authentication', keywords: ['bind', 'setup', '绑定', '重新绑定'] },
+        { zh: '导出我的数据（隐私导出）', en: 'Export my data (privacy export)', keywords: ['privacy', 'export', 'data', '隐私', '导出'] },
+        { zh: '退出登录', en: 'Sign out', keywords: ['logout', 'sign out', '退出'] }
+      ]
+    },
+    {
+      id: 'about', zh: '关于', en: 'About',
+      keywords: ['关于', '版本', '产品', 'about', 'version', 'product'],
+      items: [
+        { zh: '关于', en: 'About', keywords: ['about', '关于'] },
+        { zh: '产品', en: 'Product', keywords: ['product', 'brand', '产品'] },
+        { zh: '版本', en: 'Version', keywords: ['version', '版本'] },
+        { zh: '工作区 ID', en: 'Workspace ID', keywords: ['workspace', 'id', '工作区'] },
+        { zh: '控制台地址', en: 'Console URL', keywords: ['console', 'url', '地址'] }
+      ]
+    }
+  ];
+
+  function settingsUiLang() {
+    try {
+      if (window.HivePostI18n && typeof window.HivePostI18n.getLang === 'function') {
+        return window.HivePostI18n.getLang() === 'en' ? 'en' : 'zh';
+      }
+    } catch (_) {}
+    return document.documentElement.lang === 'en' ? 'en' : 'zh';
+  }
+
+  function settingsTextMatch(parts, query) {
+    var haystack = parts.join(' ').toLowerCase();
+    var terms = String(query || '').trim().toLowerCase().split(/\s+/).filter(Boolean);
+    if (!terms.length) return true;
+    return terms.every(function (term) { return haystack.indexOf(term) !== -1; });
+  }
+
+  function filterSettingsCategories(query) {
+    var q = String(query || '').trim().toLowerCase();
+    if (!q) {
+      return SETTINGS_CATEGORIES.map(function (cat) { return { category: cat, nameHit: true, items: [] }; });
+    }
+    var matched = [];
+    SETTINGS_CATEGORIES.forEach(function (cat) {
+      var nameHit = settingsTextMatch([cat.zh, cat.en].concat(cat.keywords || []), q);
+      var hits = (cat.items || []).filter(function (item) {
+        return settingsTextMatch([item.zh, item.en].concat(item.keywords || []), q);
+      });
+      if (nameHit || hits.length) matched.push({ category: cat, nameHit: nameHit, items: hits });
+    });
+    return matched;
+  }
+
+  function settingsItemLabel(item) { return settingsUiLang() === 'en' ? item.en : item.zh; }
+  function settingsCatLabel(cat) { return settingsUiLang() === 'en' ? cat.en : cat.zh; }
+
+  function settingsSectionNode(id) {
+    if (id === 'site') return sectionSite();
+    if (id === 'mode') return sectionMode();
+    if (id === 'smtp') return sectionSmtp();
+    if (id === 'maintenance') return sectionMaintenance();
+    if (id === 'backup') return sectionBackup();
+    if (id === 'account') return sectionAccount();
+    return sectionAbout();
+  }
+
+  function settingsHitsBanner(items) {
+    var en = settingsUiLang() === 'en';
+    var labels = items.map(settingsItemLabel);
+    return h('div', {
+      class: 'settings-search-summary', role: 'status',
+      text: (en ? 'Matching settings: ' : '匹配设置项：') + labels.join(en ? ', ' : '、')
+    });
+  }
+
   function viewSettings() {
     var wrap = h('div', null, pageHead('系统', '设置', '站点资料、账号与运行环境。'));
-    var labels = { site: '站点与品牌', mode: '使用模式', smtp: '邮件', maintenance: '维护模式', backup: '备份', account: '账号与安全', about: '关于' };
-    var cats = h('div', { class: 'settings-cats' });
-    ['site', 'mode', 'smtp', 'maintenance', 'backup', 'account', 'about'].forEach(function (id) {
-      cats.appendChild(h('button', {
-        class: 'cat-btn' + (state.settingsCat === id ? ' is-active' : ''),
-        type: 'button',
-        text: labels[id],
-        onclick: function () { state.settingsCat = id; render(); }
-      }));
+    var searchInput = h('input', {
+      class: 'input settings-search-input', id: 'settings-search', type: 'search',
+      placeholder: '搜索设置项…', 'aria-label': '搜索设置', autocomplete: 'off', spellcheck: 'false'
     });
+    searchInput.value = state.settingsQuery || '';
+    var clearBtn = h('button', {
+      class: 'settings-search-clear', type: 'button', 'aria-label': '清空搜索', title: '清空搜索', text: '×'
+    });
+    var catList = h('div', { class: 'settings-cat-list' });
+    var searchBox = h('div', { class: 'settings-search' }, searchInput, clearBtn);
+    var cats = h('div', { class: 'settings-cats' }, searchBox, catList);
     var panel = h('div', { class: 'settings-main' });
-    if (state.settingsCat === 'site') panel.appendChild(sectionSite());
-    else     if (state.settingsCat === 'mode') panel.appendChild(sectionMode());
-    else if (state.settingsCat === 'smtp') panel.appendChild(sectionSmtp());
-    else if (state.settingsCat === 'maintenance') panel.appendChild(sectionMaintenance());
-    else if (state.settingsCat === 'backup') panel.appendChild(sectionBackup());
-    else if (state.settingsCat === 'account') panel.appendChild(sectionAccount());
-    else panel.appendChild(sectionAbout());
+
+    function clearSearch() {
+      state.settingsQuery = '';
+      searchInput.value = '';
+      applyFilter();
+      searchInput.focus();
+    }
+
+    function applyFilter() {
+      var query = String(state.settingsQuery || '').trim();
+      var matches = filterSettingsCategories(query);
+      var matchedMap = {};
+      matches.forEach(function (m) { matchedMap[m.category.id] = m; });
+      if (!matchedMap[state.settingsCat]) {
+        state.settingsCat = matches.length ? matches[0].category.id : state.settingsCat;
+      }
+      clear(catList);
+      matches.forEach(function (m) {
+        var active = m.category.id === state.settingsCat;
+        catList.appendChild(h('button', {
+          class: 'cat-btn' + (active ? ' is-active' : ''),
+          type: 'button',
+          text: settingsCatLabel(m.category),
+          onclick: function () { state.settingsCat = m.category.id; applyFilter(); }
+        }));
+      });
+      clear(panel);
+      clearBtn.hidden = !query;
+      if (!matches.length) {
+        panel.appendChild(h('section', { class: 'card state-card settings-empty' },
+          h('h2', { class: 'state-card-title', text: '没有找到匹配的设置项' }),
+          h('p', { class: 'state-card-desc', text: '试试其他关键词，或清空搜索查看全部设置分类。' }),
+          h('div', { class: 'state-card-actions' },
+            h('button', { class: 'btn btn-sm', type: 'button', text: '清空搜索', onclick: clearSearch })
+          )
+        ));
+        return;
+      }
+      var activeMatch = matchedMap[state.settingsCat] || matches[0];
+      if (query && activeMatch.items && activeMatch.items.length) {
+        panel.appendChild(settingsHitsBanner(activeMatch.items));
+      }
+      panel.appendChild(settingsSectionNode(state.settingsCat));
+    }
+
+    clearBtn.addEventListener('click', clearSearch);
+    searchInput.addEventListener('input', function () {
+      state.settingsQuery = searchInput.value;
+      applyFilter();
+    });
+    searchInput.addEventListener('keydown', function (event) {
+      if (event.key === 'Escape' && searchInput.value) {
+        event.preventDefault();
+        clearSearch();
+      }
+    });
+
+    applyFilter();
     wrap.appendChild(h('div', { class: 'settings-layout' }, cats, panel));
     return wrap;
   }
 
   function sectionSite() {
     var s = state.settings;
-    if (!s) return loadingCard('正在读取站点设置…');
+    if (!s) return loadingCard('正在读取站点设置…', 'form');
     var input = h('input', { class: 'input', id: 'site-name', type: 'text', maxlength: s.maxLength || 80 });
     input.value = s.siteName || '';
     var note = h('span', { class: 'saved-note', text: '当前设置已保存' });
@@ -5595,7 +5910,7 @@
 
   function sectionMode() {
     var profile = state.profile;
-    if (!profile) return loadingCard('正在读取使用模式…');
+    if (!profile) return loadingCard('正在读取使用模式…', 'form');
     var current = profile.installProfile || 'personal';
     var chosen = state.profileChoice || current;
     var wrap = h('div', null);
@@ -5671,7 +5986,7 @@
 
   function sectionSmtp() {
     var data = state.smtp;
-    if (!data) return loadingCard('正在读取邮件设置…');
+    if (!data) return loadingCard('正在读取邮件设置…', 'form');
     var c = data.config || {};
     var configured = !!data.configured;
     var note = h('span', { class: 'saved-note', text: configured ? '配置已保存' : '尚未保存配置' });
@@ -5862,7 +6177,7 @@
 
   function sectionMaintenance() {
     var s = state.settings;
-    if (!s) return loadingCard('正在读取站点设置…');
+    if (!s) return loadingCard('正在读取站点设置…', 'form');
     var m = s.maintenance || {};
     var o = state.overview || {};
     var canEdit = !!(o.account && o.account.instanceAdmin);
@@ -6020,7 +6335,7 @@
       text: '配置备份计划并由系统定时器调用 hivepost-server-ops backup-scheduled：创建备份 → 校验 → 写入备份状态 → 只清理超出保留份数的 scheduled-* 备份。控制台只保存计划声明，不保存口令、也不会直接改动系统服务。'
     }));
     if (!data) {
-      card.appendChild(h('p', { class: 'card-desc', text: '正在读取定时备份计划…' }));
+      card.appendChild(skeletonInline('正在读取定时备份计划…'));
       return card;
     }
     var s = data.schedule || {};
@@ -6262,7 +6577,7 @@
     }));
     var data = state.backupRetention;
     if (!data) {
-      card.appendChild(h('p', { class: 'card-desc', text: '正在读取保留策略…' }));
+      card.appendChild(skeletonInline('正在读取保留策略…'));
       return card;
     }
     var limits = data.limits || {};
@@ -6383,6 +6698,7 @@
   }
 
   function sectionBackup() {
+    if (!state.overview) return loadingCard('正在读取备份状态…', 'cards');
     var o = state.overview || {};
     var canView = !!(o.account && o.account.instanceAdmin);
     var wrap = h('div', null);
@@ -6400,6 +6716,7 @@
       wrap.appendChild(errCard);
       return wrap;
     }
+    if (!state.backup) return loadingCard('正在读取备份状态…', 'cards');
     wrap.appendChild(scheduleCard());
 
     var filesCard = h('section', { class: 'card' });
