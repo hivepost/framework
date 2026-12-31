@@ -19,10 +19,11 @@ pub enum BlockKind {
     Layout,
 }
 
-/// 类型来源（预留字段）：本轮只保留核心来源；插件注册留待后续切片。
+/// 类型来源：核心内置或插件清单声明（`blocks[]`）。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum BlockSource {
     Core,
+    Plugin,
 }
 
 /// 节点允许出现的上下文：正文/页面文档，或主题 `publicLayout` 外壳树。
@@ -178,6 +179,100 @@ impl BlockNode {
     }
 }
 
+/// 插件自定义块字段声明（纯文本字段，有界长度）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBlockField {
+    pub name: String,
+    pub label: String,
+    pub required: bool,
+    pub max_chars: usize,
+    pub multiline: bool,
+}
+
+/// 插件自定义块定义（由已启用插件清单构建；宿主以固定安全模板渲染并转义全部文本）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PluginBlockDef {
+    /// 完整类型 key：`plugin/<pluginId>/<blockId>`。
+    pub key: String,
+    pub plugin_id: String,
+    pub id: String,
+    pub title: String,
+    pub purpose: String,
+    pub fields: Vec<PluginBlockField>,
+}
+
+impl PluginBlockDef {
+    pub fn source(&self) -> BlockSource {
+        BlockSource::Plugin
+    }
+}
+
+impl BlockRegistry {
+    /// 构建含插件自定义块的只读注册表（校验 key 唯一与形状后返回；非法声明 fail-closed）。
+    pub fn with_plugin_blocks(plugin_blocks: Vec<PluginBlockDef>) -> Result<Self, String> {
+        validate_plugin_block_defs(&plugin_blocks)?;
+        Ok(Self {
+            types: BLOCK_TYPE_DEFS,
+            plugin_blocks,
+        })
+    }
+
+    pub fn plugin_blocks(&self) -> &[PluginBlockDef] {
+        &self.plugin_blocks
+    }
+
+    pub fn plugin_block_by_key(&self, key: &str) -> Option<&PluginBlockDef> {
+        self.plugin_blocks.iter().find(|def| def.key == key)
+    }
+}
+
+fn validate_plugin_block_defs(defs: &[PluginBlockDef]) -> Result<(), String> {
+    let mut keys = HashSet::new();
+    for def in defs {
+        let prefix = format!("plugin/{}/", def.plugin_id);
+        if !def.key.starts_with(&prefix)
+            || def.key.len() <= prefix.len()
+            || def.key.len() > 128
+            || def.key.chars().any(char::is_control)
+        {
+            return Err(format!("插件块类型 key 非法：{}", def.key));
+        }
+        if !keys.insert(def.key.as_str()) {
+            return Err(format!("插件块类型 key 重复：{}", def.key));
+        }
+        if def.title.trim().is_empty() || def.purpose.trim().is_empty() {
+            return Err(format!("插件块 {} 缺少标题或用途", def.key));
+        }
+        if def.fields.is_empty() || def.fields.len() > 8 {
+            return Err(format!("插件块 {} 字段数量非法", def.key));
+        }
+        let mut fields = HashSet::new();
+        for field in &def.fields {
+            if field.name.is_empty()
+                || field.name.len() > 32
+                || !field
+                    .name
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+                || !field
+                    .name
+                    .chars()
+                    .next()
+                    .is_some_and(|ch| ch.is_ascii_lowercase())
+            {
+                return Err(format!("插件块 {} 字段名非法：{}", def.key, field.name));
+            }
+            if !fields.insert(field.name.as_str()) {
+                return Err(format!("插件块 {} 字段名重复：{}", def.key, field.name));
+            }
+            if field.label.trim().is_empty() || field.max_chars == 0 || field.max_chars > 2000 {
+                return Err(format!("插件块 {} 字段 {} 声明非法", def.key, field.name));
+            }
+        }
+    }
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BlockError {
     pub code: &'static str,
@@ -205,9 +300,10 @@ pub struct BlockRenderContext<'a> {
     pub template_vars: &'a [(String, String)],
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 pub struct BlockRegistry {
     types: &'static [BlockTypeDef],
+    plugin_blocks: Vec<PluginBlockDef>,
 }
 
 static MIGRATIONS_V0_V1: &[Migration] = &[Migration {
@@ -835,6 +931,7 @@ impl BlockRegistry {
             validate_block_definitions(BLOCK_TYPE_DEFS).expect("内置块注册表必须合法");
             BlockRegistry {
                 types: BLOCK_TYPE_DEFS,
+                plugin_blocks: Vec::new(),
             }
         })
     }
@@ -922,6 +1019,15 @@ impl BlockRegistry {
         node: &BlockNode,
         render_ctx: &BlockRenderContext<'_>,
     ) -> String {
+        if let Some(def) = self.plugin_block_by_key(&node.r#type) {
+            if context != BlockContext::Document {
+                return fallback_skip(node);
+            }
+            if node.schema_version > 1 {
+                return fallback_plain(node);
+            }
+            return render_plugin_block(node, def);
+        }
         let Some(def) = self.resolve_in_context(context, &node.r#type) else {
             return fallback_plain(node);
         };
@@ -929,6 +1035,131 @@ impl BlockRegistry {
             return (def.fallback)(node);
         }
         (def.render)(node, render_ctx)
+    }
+
+    fn parse_plugin_node(
+        &self,
+        context: BlockContext,
+        def: &PluginBlockDef,
+        obj: &Map<String, Value>,
+        label: &str,
+    ) -> Result<BlockNode, BlockError> {
+        if context != BlockContext::Document {
+            return Err(BlockError::new(
+                "block.context",
+                format!("插件块 {} 只允许在正文/页面文档上下文中使用", def.key),
+            ));
+        }
+        if obj.contains_key("children") {
+            return Err(BlockError::new(
+                "block.children",
+                format!("{label} 插件块不允许包含 children"),
+            ));
+        }
+        let has_node_shape = obj.contains_key("props");
+        let mut props_raw = Map::new();
+        if has_node_shape {
+            for key in obj.keys() {
+                if !matches!(key.as_str(), "type" | "schemaVersion" | "props") {
+                    return Err(BlockError::new(
+                        "block.shape",
+                        format!("{label} 含未知字段：{key}"),
+                    ));
+                }
+            }
+            if let Some(props) = obj.get("props") {
+                let Some(map) = props.as_object() else {
+                    return Err(BlockError::new(
+                        "block.shape",
+                        format!("{label}.props 必须是对象"),
+                    ));
+                };
+                props_raw = map.clone();
+            }
+        } else {
+            for (key, item) in obj {
+                if matches!(key.as_str(), "type" | "schemaVersion") {
+                    continue;
+                }
+                props_raw.insert(key.clone(), item.clone());
+            }
+        }
+        let declared_version = match obj.get("schemaVersion") {
+            None => 0u32,
+            Some(value) => {
+                let number = value.as_u64().ok_or_else(|| {
+                    BlockError::new(
+                        "block.shape",
+                        format!("{label}.schemaVersion 必须是非负整数"),
+                    )
+                })?;
+                u32::try_from(number).map_err(|_| {
+                    BlockError::new("block.shape", format!("{label}.schemaVersion 超出范围"))
+                })?
+            }
+        };
+        if declared_version > 1 {
+            return Err(BlockError::new(
+                "block.version-ahead",
+                format!("{label} 版本 {declared_version} 高于当前支持的 1"),
+            ));
+        }
+        if declared_version < 1 {
+            return Err(BlockError::new(
+                "block.migration",
+                format!("{label} 插件块缺少 schemaVersion 1"),
+            ));
+        }
+        for key in props_raw.keys() {
+            if !def.fields.iter().any(|field| field.name == *key) {
+                return Err(BlockError::new(
+                    "block.props",
+                    format!("{label} 含未声明字段：{key}"),
+                ));
+            }
+        }
+        let mut props = Map::new();
+        for field in &def.fields {
+            let field_label = format!("{label}.{}", field.name);
+            match props_raw.get(&field.name) {
+                Some(Value::String(raw)) => {
+                    let trimmed = raw.trim();
+                    if trimmed.chars().any(|ch| {
+                        ch.is_control() && !(field.multiline && matches!(ch, '\n' | '\t'))
+                    }) {
+                        return Err(prop_error(&field_label, "不能包含控制字符"));
+                    }
+                    let count = trimmed.chars().count();
+                    if count > field.max_chars {
+                        return Err(prop_error(
+                            &field_label,
+                            format!("长度不能超过 {} 字符", field.max_chars),
+                        ));
+                    }
+                    if count == 0 {
+                        if field.required {
+                            return Err(prop_error(&field_label, "不能为空"));
+                        }
+                        continue;
+                    }
+                    props.insert(field.name.clone(), Value::String(trimmed.to_string()));
+                }
+                Some(_) => {
+                    return Err(prop_error(&field_label, "必须是字符串"));
+                }
+                None => {
+                    if field.required {
+                        return Err(prop_error(&field_label, "缺少必填字段"));
+                    }
+                }
+            }
+        }
+        Ok(BlockNode {
+            r#type: def.key.clone(),
+            schema_version: 1,
+            props,
+            children: Vec::new(),
+        })
     }
 
     fn parse_node_inner(
@@ -968,6 +1199,15 @@ impl BlockRegistry {
         else {
             return Err(BlockError::new("block.shape", format!("{label} 缺少 type")));
         };
+        if let Some(plugin_def) = self.plugin_block_by_key(raw_type) {
+            return self.parse_plugin_node(context, plugin_def, obj, label);
+        }
+        if raw_type.starts_with("plugin/") {
+            return Err(BlockError::new(
+                "block.unknown-type",
+                format!("未知块类型：{raw_type}"),
+            ));
+        }
         let def = self.resolve_or_error(context, raw_type)?;
         let declared_version = match obj.get("schemaVersion") {
             None => 0u32,
@@ -1663,6 +1903,28 @@ fn render_layout_page(node: &BlockNode, ctx: &BlockRenderContext<'_>) -> String 
     crate::public_page::render_page_document(ctx.page, ctx.registry)
 }
 
+fn render_plugin_block(node: &BlockNode, def: &PluginBlockDef) -> String {
+    let mut out = format!(
+        "<section class=\"hp-plugin-block\" data-block=\"{}\">",
+        escape_html(&def.key)
+    );
+    for field in &def.fields {
+        let Some(value) = node.props.get(&field.name).and_then(Value::as_str) else {
+            continue;
+        };
+        if value.is_empty() {
+            continue;
+        }
+        out.push_str(&format!(
+            "<p class=\"hp-plugin-field\"><span class=\"hp-plugin-field-label\">{}</span><span class=\"hp-plugin-field-value\">{}</span></p>",
+            escape_html(field.label.trim()),
+            escape_html(value)
+        ));
+    }
+    out.push_str("</section>");
+    out
+}
+
 // ───────────────────────── 安全降级渲染 ─────────────────────────
 
 fn fallback_skip(_node: &BlockNode) -> String {
@@ -1928,7 +2190,10 @@ mod tests {
             post_validate: None,
         }]));
         assert!(validate_block_definitions(types).is_ok());
-        let registry = BlockRegistry { types };
+        let registry = BlockRegistry {
+            types,
+            plugin_blocks: Vec::new(),
+        };
         let migrated = registry
             .parse_node(
                 BlockContext::Document,
@@ -2039,6 +2304,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            block_registry: None,
         });
         assert!(html.contains("已知段落"), "{html}");
         assert!(html.contains("hp-block-fallback"), "{html}");
@@ -2094,5 +2360,201 @@ mod tests {
             "blocks[0]",
         );
         assert!(invalid.is_err());
+    }
+
+    fn plugin_block_registry() -> BlockRegistry {
+        BlockRegistry::with_plugin_blocks(vec![PluginBlockDef {
+            key: "plugin/demo/callout".into(),
+            plugin_id: "demo".into(),
+            id: "callout".into(),
+            title: "提示框".into(),
+            purpose: "在页面文档中展示提示信息".into(),
+            fields: vec![
+                PluginBlockField {
+                    name: "title".into(),
+                    label: "标题".into(),
+                    required: true,
+                    max_chars: 60,
+                    multiline: false,
+                },
+                PluginBlockField {
+                    name: "text".into(),
+                    label: "正文".into(),
+                    required: false,
+                    max_chars: 60,
+                    multiline: true,
+                },
+            ],
+        }])
+        .unwrap()
+    }
+
+    #[test]
+    fn plugin_blocks_validate_render_and_degrade_safely() {
+        let registry = plugin_block_registry();
+        assert_eq!(registry.plugin_blocks().len(), 1);
+        let def = registry.plugin_block_by_key("plugin/demo/callout").unwrap();
+        assert_eq!(def.source(), BlockSource::Plugin);
+
+        let node = registry
+            .parse_node(
+                BlockContext::Document,
+                &json!({
+                    "type": "plugin/demo/callout",
+                    "schemaVersion": 1,
+                    "title": " 标题 <b>粗体</b> ",
+                    "text": "第一行\n<script>alert(1)</script>"
+                }),
+                "blocks[0]",
+            )
+            .unwrap();
+        assert_eq!(node.r#type, "plugin/demo/callout");
+        assert_eq!(node.schema_version, 1);
+        assert_eq!(node.props["title"], "标题 <b>粗体</b>");
+        let canonical = registry
+            .parse_node(
+                BlockContext::Document,
+                &json!({
+                    "type": "plugin/demo/callout",
+                    "schemaVersion": 1,
+                    "props": { "title": "规范节点" }
+                }),
+                "blocks[0]",
+            )
+            .unwrap();
+        assert_eq!(canonical.props["title"], "规范节点");
+        assert!(!canonical.props.contains_key("text"));
+
+        let page = PublicPageDocument::parse_with_registry(
+            &json!({
+                "title": "插件块页",
+                "blocks": [{
+                    "type": "plugin/demo/callout",
+                    "schemaVersion": 1,
+                    "title": "注入 <script>x</script>",
+                    "text": "文本 & <img src=x>"
+                }]
+            }),
+            &registry,
+            false,
+        )
+        .unwrap();
+        let ctx = BlockRenderContext {
+            registry: &registry,
+            page: &page,
+            template_vars: &[],
+        };
+        let rendered = registry.render_node(BlockContext::Document, &page.blocks[0], &ctx);
+        assert!(
+            rendered.contains("data-block=\"plugin/demo/callout\""),
+            "{rendered}"
+        );
+        assert!(rendered.contains("hp-plugin-field-label"), "{rendered}");
+        assert!(
+            rendered.contains("注入 &lt;script&gt;x&lt;/script&gt;"),
+            "{rendered}"
+        );
+        assert!(
+            rendered.contains("文本 &amp; &lt;img src=x&gt;"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("<script"), "{rendered}");
+        assert!(!rendered.contains("<img"), "{rendered}");
+
+        for bad in [
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1 }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1, "title": "ok", "extra": "x" }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1, "title": "ok", "text": "x".repeat(61) }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1, "title": 5 }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1, "title": "ok", "children": [] }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1, "title": "坏\u{0007}" }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 1, "props": { "title": "ok", "extra": "x" } }),
+            json!({ "type": "plugin/demo/callout", "schemaVersion": 2, "title": "ok" }),
+            json!({ "type": "plugin/demo/callout", "title": "ok" }),
+        ] {
+            assert!(
+                registry
+                    .parse_node(BlockContext::Document, &bad, "blocks[0]")
+                    .is_err(),
+                "非法插件块应被拒绝：{bad}"
+            );
+        }
+        assert_eq!(
+            registry
+                .parse_node(
+                    BlockContext::LayoutShell,
+                    &json!({"type": "plugin/demo/callout", "schemaVersion": 1, "title": "ok"}),
+                    "节点"
+                )
+                .unwrap_err()
+                .code,
+            "block.context"
+        );
+        assert_eq!(
+            registry
+                .parse_node(
+                    BlockContext::Document,
+                    &json!({"type": "plugin/demo/missing", "schemaVersion": 1}),
+                    "blocks[0]"
+                )
+                .unwrap_err()
+                .code,
+            "block.unknown-type"
+        );
+
+        // 宽松解析：插件未启用/未安装与超前版本均降级为安全转义文本；非法字段仍拒绝。
+        let degraded = registry
+            .parse_node_lenient(
+                BlockContext::Document,
+                &json!({ "type": "plugin/demo/missing", "title": "降级 <b>x</b>" }),
+                "blocks[0]",
+            )
+            .unwrap();
+        let rendered = registry.render_node(BlockContext::Document, &degraded, &ctx);
+        assert!(rendered.contains("hp-block-fallback"), "{rendered}");
+        assert!(rendered.contains("降级 &lt;b&gt;x&lt;/b&gt;"), "{rendered}");
+        assert!(!rendered.contains("<b>x</b>"), "{rendered}");
+        let ahead = registry
+            .parse_node_lenient(
+                BlockContext::Document,
+                &json!({
+                    "type": "plugin/demo/callout",
+                    "schemaVersion": 9,
+                    "title": "新版本 <script>y</script>"
+                }),
+                "blocks[0]",
+            )
+            .unwrap();
+        let rendered = registry.render_node(BlockContext::Document, &ahead, &ctx);
+        assert!(rendered.contains("hp-block-fallback"), "{rendered}");
+        assert!(
+            rendered.contains("新版本 &lt;script&gt;y&lt;/script&gt;"),
+            "{rendered}"
+        );
+        assert!(!rendered.contains("<script"), "{rendered}");
+        assert!(registry
+            .parse_node_lenient(
+                BlockContext::Document,
+                &json!({"type": "plugin/demo/callout", "schemaVersion": 1, "title": ""}),
+                "blocks[0]"
+            )
+            .is_err());
+
+        // 重复 key 的插件块注册表拒绝构建。
+        let duplicate = PluginBlockDef {
+            key: "plugin/demo/callout".into(),
+            plugin_id: "demo".into(),
+            id: "callout".into(),
+            title: "重复".into(),
+            purpose: "重复".into(),
+            fields: vec![PluginBlockField {
+                name: "title".into(),
+                label: "标题".into(),
+                required: false,
+                max_chars: 20,
+                multiline: false,
+            }],
+        };
+        assert!(BlockRegistry::with_plugin_blocks(vec![duplicate.clone(), duplicate]).is_err());
     }
 }

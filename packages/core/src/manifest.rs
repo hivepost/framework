@@ -50,6 +50,15 @@ const PUBLIC_PAGE_TITLE_MAX_CHARS: usize = 60;
 pub const MAX_EVENTS_PER_PLUGIN: usize = 16;
 /// 单个插件最多声明可发布的自定义事件数量。
 pub const MAX_PUBLISHED_EVENTS_PER_PLUGIN: usize = 16;
+/// 单个插件最多声明的自定义块（组件）数量。
+pub const MAX_BLOCKS_PER_PLUGIN: usize = 8;
+/// 单个自定义块最多声明的字段数量。
+pub const MAX_BLOCK_FIELDS: usize = 8;
+/// 插件自定义块完整类型 key 前缀：`plugin/<pluginId>/<blockId>`。
+pub const PLUGIN_BLOCK_PREFIX: &str = "plugin/";
+pub const PLUGIN_BLOCK_KEY_MAX_CHARS: usize = 128;
+pub const BLOCK_ID_MAX_CHARS: usize = 32;
+pub const BLOCK_FIELD_MAX_CHARS: usize = 2000;
 /// 插件自定义事件完整 kind 的统一前缀：`plugin.<pluginId>.<eventId>`。
 pub const PLUGIN_EVENT_PREFIX: &str = "plugin.";
 /// 事件 kind 的最大字符数（覆盖 `plugin.<pluginId>.<eventId>`）。
@@ -340,6 +349,52 @@ pub struct Manifest {
         skip_serializing_if = "Vec::is_empty"
     )]
     pub publish_events: Vec<PublishEventSpec>,
+    /// 可选：插件自定义块（组件）声明（统一块契约 S4）：声明本插件可在页面文档/正文中使用的
+    /// 语义块；完整类型 key 固定为 `plugin/<插件 id>/<块 id>`，宿主以固定安全模板渲染并转义文本。
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub blocks: Vec<PluginBlockSpec>,
+}
+
+/// 插件自定义块声明（统一块契约 S4）：块本地 id + 展示信息 + 字段声明。
+/// 字段严格解析（`deny_unknown_fields`），宿主只渲染声明字段的纯文本并全部 HTML 转义。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginBlockSpec {
+    /// 块本地 id（1–32 字符，小写字母/数字/连字符，首尾不能是连字符，插件内唯一）。
+    pub id: String,
+    /// 展示标题（1–60 字符）。
+    pub title: String,
+    /// 用途说明（1–200 字符）。
+    pub purpose: String,
+    /// 字段声明（1–8 个，名称唯一）。
+    pub fields: Vec<PluginBlockFieldSpec>,
+}
+
+/// 插件自定义块字段声明：仅纯文本字段（单行/多行），有界长度。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PluginBlockFieldSpec {
+    /// 字段名（`[a-z][a-z0-9_]{0,31}`，块内唯一）。
+    pub name: String,
+    /// 展示标签（1–40 字符）。
+    pub label: String,
+    #[serde(default)]
+    pub required: bool,
+    /// 最大字符数（1–2000，默认 400）。
+    #[serde(default = "default_block_field_max_chars")]
+    pub max_chars: usize,
+    /// 是否允许多行与换行/制表符（默认 false）。
+    #[serde(default)]
+    pub multiline: bool,
+}
+
+fn default_block_field_max_chars() -> usize {
+    400
+}
+
+/// 插件自定义块的完整类型 key：`plugin/<pluginId>/<blockId>`。
+pub fn plugin_block_key(plugin_id: &str, block_id: &str) -> String {
+    format!("{PLUGIN_BLOCK_PREFIX}{plugin_id}/{block_id}")
 }
 
 /// 插件自定义事件发布声明（扩展契约 v2）：事件本地 id + 展示标题/用途 + 可选权限约束。
@@ -386,6 +441,38 @@ pub struct PublicPageSpec {
     pub title: String,
     /// 生成页面文档的只读动作 id（必须在 `actions` 中声明且可执行）。
     pub action: String,
+}
+
+pub fn is_valid_plugin_block_id(raw: &str) -> bool {
+    let count = raw.chars().count();
+    if count == 0 || count > BLOCK_ID_MAX_CHARS {
+        return false;
+    }
+    let mut previous_hyphen = true;
+    for ch in raw.chars() {
+        if ch == '-' {
+            if previous_hyphen {
+                return false;
+            }
+            previous_hyphen = true;
+        } else if ch.is_ascii_lowercase() || ch.is_ascii_digit() {
+            previous_hyphen = false;
+        } else {
+            return false;
+        }
+    }
+    !previous_hyphen
+}
+
+pub fn is_valid_block_field_name(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() || raw.chars().count() > 32 {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
 }
 
 pub fn is_valid_public_page_path(raw: &str) -> bool {
@@ -1101,6 +1188,86 @@ impl Manifest {
                     "publishEvents 事件 {} 的完整事件名不能超过 {MAX_EVENT_KIND_CHARS} 字符",
                     published.id
                 ));
+            }
+        }
+        if self.blocks.len() > MAX_BLOCKS_PER_PLUGIN {
+            return Err(format!("blocks 最多声明 {MAX_BLOCKS_PER_PLUGIN} 项"));
+        }
+        if !self.blocks.is_empty() && self.runs != "local" {
+            return Err("远程入口不能声明 blocks（插件自定义块只允许本机插件）".into());
+        }
+        let mut seen_block_ids = HashSet::new();
+        for block in &self.blocks {
+            if !is_valid_plugin_block_id(&block.id) {
+                return Err(format!(
+                    "blocks.id 只能是小写字母、数字、连字符，1–{BLOCK_ID_MAX_CHARS} 字符，首尾不能是连字符：{}",
+                    block.id
+                ));
+            }
+            if !seen_block_ids.insert(block.id.as_str()) {
+                return Err(format!("blocks.id 重复：{}", block.id));
+            }
+            let title = block.title.trim();
+            if title.is_empty() || title.chars().count() > 60 || title.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "blocks 块 {} 的 title 不能为空、不能含控制字符且不超过 60 字符",
+                    block.id
+                ));
+            }
+            let purpose = block.purpose.trim();
+            if purpose.is_empty()
+                || purpose.chars().count() > 200
+                || purpose.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "blocks 块 {} 的 purpose 不能为空、不能含控制字符且不超过 200 字符",
+                    block.id
+                ));
+            }
+            let key = plugin_block_key(&self.id, &block.id);
+            if key.chars().count() > PLUGIN_BLOCK_KEY_MAX_CHARS {
+                return Err(format!(
+                    "blocks 块 {} 的完整类型 key 不能超过 {PLUGIN_BLOCK_KEY_MAX_CHARS} 字符",
+                    block.id
+                ));
+            }
+            if block.fields.is_empty() || block.fields.len() > MAX_BLOCK_FIELDS {
+                return Err(format!(
+                    "blocks 块 {} 需声明 1–{MAX_BLOCK_FIELDS} 个字段",
+                    block.id
+                ));
+            }
+            let mut seen_fields = HashSet::new();
+            for field in &block.fields {
+                if !is_valid_block_field_name(&field.name) {
+                    return Err(format!(
+                        "blocks 块 {} 的字段名只能是小写字母、数字、下划线，且以字母开头（最长 32 字符）：{}",
+                        block.id, field.name
+                    ));
+                }
+                if !seen_fields.insert(field.name.as_str()) {
+                    return Err(format!(
+                        "blocks 块 {} 的字段名重复：{}",
+                        block.id, field.name
+                    ));
+                }
+                let label = field.label.trim();
+                if label.is_empty()
+                    || label.chars().count() > 40
+                    || label.chars().any(char::is_control)
+                {
+                    return Err(format!(
+                        "blocks 块 {} 字段 {} 的 label 不能为空、不能含控制字符且不超过 40 字符",
+                        block.id, field.name
+                    ));
+                }
+                if field.max_chars == 0 || field.max_chars > BLOCK_FIELD_MAX_CHARS {
+                    return Err(format!(
+                        "blocks 块 {} 字段 {} 的 maxChars 需在 1–{BLOCK_FIELD_MAX_CHARS} 之间",
+                        block.id, field.name
+                    ));
+                }
             }
         }
         Ok(())
@@ -2000,6 +2167,103 @@ mod tests {
         assert!(parsed.is_err());
         let mut value = serde_json::to_value(&base).unwrap();
         value["publishEvents"][0]["hidden"] = json!(true);
+        assert!(serde_json::from_value::<Manifest>(value).is_err());
+    }
+
+    #[test]
+    fn plugin_block_declarations_validate_strictly() {
+        let mut base = seed_manifest();
+        base.blocks.push(PluginBlockSpec {
+            id: "callout".into(),
+            title: "提示框".into(),
+            purpose: "在页面文档中展示带标题的提示信息".into(),
+            fields: vec![
+                PluginBlockFieldSpec {
+                    name: "title".into(),
+                    label: "标题".into(),
+                    required: true,
+                    max_chars: 80,
+                    multiline: false,
+                },
+                PluginBlockFieldSpec {
+                    name: "text".into(),
+                    label: "正文".into(),
+                    required: false,
+                    max_chars: 400,
+                    multiline: true,
+                },
+            ],
+        });
+        assert!(base.validate().is_ok());
+        assert_eq!(plugin_block_key("notes", "callout"), "plugin/notes/callout");
+        assert!(is_valid_plugin_block_id("callout-2"));
+        assert!(!is_valid_plugin_block_id("-callout"));
+        assert!(is_valid_block_field_name("body_text"));
+        assert!(!is_valid_block_field_name("Body"));
+
+        let mut too_many = base.clone();
+        too_many.blocks = (0..=MAX_BLOCKS_PER_PLUGIN)
+            .map(|index| PluginBlockSpec {
+                id: format!("block-{index}"),
+                title: "块".into(),
+                purpose: "用途".into(),
+                fields: vec![PluginBlockFieldSpec {
+                    name: "text".into(),
+                    label: "正文".into(),
+                    required: false,
+                    max_chars: 400,
+                    multiline: false,
+                }],
+            })
+            .collect();
+        assert!(too_many.validate().unwrap_err().contains("最多"));
+
+        let mut remote = base.clone();
+        remote.runs = "remote-entry".into();
+        remote.needs.insert("network".into(), NeedLevel::Required);
+        remote.data.where_ = "remote-owner".into();
+        remote.data.operator = Some("远程运营者".into());
+        remote.remote_endpoint = Some("https://remote.example.test/api".into());
+        remote.permissions.push(Permission {
+            id: "network".into(),
+            why: "连接远程服务".into(),
+        });
+        assert!(remote.validate().unwrap_err().contains("远程入口"));
+
+        let mut dup = base.clone();
+        dup.blocks.push(base.blocks[0].clone());
+        assert!(dup.validate().unwrap_err().contains("重复"));
+        let mut bad_id = base.clone();
+        bad_id.blocks[0].id = "Bad_Id".into();
+        assert!(bad_id.validate().unwrap_err().contains("blocks.id"));
+        let mut bad_title = base.clone();
+        bad_title.blocks[0].title = "  ".into();
+        assert!(bad_title.validate().unwrap_err().contains("title"));
+        let mut bad_purpose = base.clone();
+        bad_purpose.blocks[0].purpose = "x".repeat(201);
+        assert!(bad_purpose.validate().unwrap_err().contains("purpose"));
+        let mut empty_fields = base.clone();
+        empty_fields.blocks[0].fields.clear();
+        assert!(empty_fields.validate().unwrap_err().contains("字段"));
+        let mut bad_field = base.clone();
+        bad_field.blocks[0].fields[0].name = "Title".into();
+        assert!(bad_field.validate().unwrap_err().contains("字段名"));
+        let mut dup_field = base.clone();
+        dup_field.blocks[0].fields[1].name = "title".into();
+        assert!(dup_field.validate().unwrap_err().contains("字段名重复"));
+        let mut bad_label = base.clone();
+        bad_label.blocks[0].fields[0].label = "x".repeat(41);
+        assert!(bad_label.validate().unwrap_err().contains("label"));
+        let mut bad_max = base.clone();
+        bad_max.blocks[0].fields[0].max_chars = 0;
+        assert!(bad_max.validate().unwrap_err().contains("maxChars"));
+
+        assert!(serde_json::from_str::<PluginBlockSpec>(
+            r#"{"id":"callout","title":"t","purpose":"p","fields":[],"hidden":true}"#
+        )
+        .is_err());
+        let mut value = serde_json::to_value(&base).unwrap();
+        value["blocks"][0]["hidden"] = json!(true);
         assert!(serde_json::from_value::<Manifest>(value).is_err());
     }
 

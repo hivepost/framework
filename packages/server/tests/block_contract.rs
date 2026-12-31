@@ -9,6 +9,7 @@ mod support;
 
 use image::{ImageFormat, Rgb, RgbImage};
 use serde_json::{json, Value};
+use std::fs;
 use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
@@ -20,6 +21,90 @@ use tempfile::tempdir;
 const ADMIN_USERNAME: &str = "block_owner";
 const ADMIN_PASSWORD: &str = "Maple-Vault-Pass-Block-2026";
 const ADMIN_EMAIL: &str = "block_owner@example.com";
+const BLOCK_PLUGIN_ID: &str = "block-demo";
+
+fn write_block_demo_plugin(site: &Path) {
+    let root: PathBuf = site.join("plugins").join(BLOCK_PLUGIN_ID);
+    fs::create_dir_all(root.join("app")).unwrap();
+    let manifest = json!({
+        "schema": 1,
+        "id": BLOCK_PLUGIN_ID,
+        "name": "块演示插件",
+        "version": "0.1.0",
+        "runs": "local",
+        "hostVersion": ">=0.3.0",
+        "needs": { "js-runtime": "required", "public-entry": "required" },
+        "data": { "where": "local-vault", "operator": null },
+        "permissions": [
+            { "id": "read-local", "why": "只读动作生成公开页文档并渲染插件自定义块。" },
+            { "id": "network", "why": "声明公开只读页并对外提供 /p/ 路由。" }
+        ],
+        "requires": [],
+        "keeps": [],
+        "main": "app/index.js",
+        "actions": [
+            {
+                "id": "page",
+                "title": "插件块公开页",
+                "purpose": "返回包含自定义块的演示页面文档",
+                "permission": "read-local",
+                "input": {
+                    "type": "object",
+                    "properties": { "path": { "type": "string" } },
+                    "additionalProperties": false
+                },
+                "output": { "type": "object" },
+                "sideEffect": "read",
+                "confirm": false,
+                "binding": { "entry": "app" }
+            }
+        ],
+        "publicPages": [
+            { "path": "/p/blocks-demo", "title": "插件块演示", "action": "page" }
+        ],
+        "blocks": [
+            {
+                "id": "callout",
+                "title": "提示框",
+                "purpose": "在页面文档中展示带标题的提示信息",
+                "fields": [
+                    { "name": "title", "label": "标题", "required": true, "maxChars": 60, "multiline": false },
+                    { "name": "text", "label": "正文", "required": false, "maxChars": 200, "multiline": true }
+                ]
+            }
+        ]
+    });
+    fs::write(
+        root.join("plugin.json"),
+        serde_json::to_string_pretty(&manifest).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        root.join("app/index.js"),
+        r#"function run(input) {
+  var req = {};
+  try { req = JSON.parse(String(input || '{}')); } catch (e) { req = {}; }
+  if (req && req.action === 'page') {
+    return {
+      title: '插件块页',
+      description: '插件自定义块渲染',
+      blocks: [
+        {
+          type: 'plugin/block-demo/callout',
+          schemaVersion: 1,
+          title: '提示 <b>标题</b>',
+          text: '第一行\n<script>alert(1)</script>'
+        },
+        { type: 'paragraph', text: '普通段落' }
+      ]
+    };
+  }
+  return { error: 'unknown action' };
+}
+"#,
+    )
+    .unwrap();
+}
 
 struct ServerGuard {
     child: Child,
@@ -167,6 +252,8 @@ async fn block_registry_contract_preserves_content_api_and_public_render() {
     };
     let tmp = tempdir().unwrap();
     let site: PathBuf = tmp.path().join("site");
+    fs::create_dir_all(&site).unwrap();
+    write_block_demo_plugin(&site);
     let (_guard, port) = spawn_site(&site);
 
     let install = json!({
@@ -401,4 +488,182 @@ async fn block_registry_contract_preserves_content_api_and_public_render() {
         "{detail}"
     );
     assert_eq!(detail["entry"]["blocks"][2]["type"], "future-widget");
+
+    // 4) 插件自定义块（S4）：安装并授权插件后，插件公开页/正文指令均可使用，渲染全转义；
+    //    未启用插件/未知插件块/非法字段在写入与渲染两侧 fail-closed 或安全降级。
+    let install_plugin = json!({ "sourceId": BLOCK_PLUGIN_ID }).to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/plugins/install",
+        Some(&install_plugin),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "安装插件失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{BLOCK_PLUGIN_ID}/enable"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "启用插件失败：{body}");
+    for permission in ["read-local", "network"] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &format!(
+                "/api/platform/admin/plugins/{BLOCK_PLUGIN_ID}/permissions/{permission}/grant"
+            ),
+            Some("{}"),
+            &admin_headers,
+        );
+        assert_eq!(status, 200, "授予权限 {permission} 失败：{body}");
+    }
+    let (status, head, body) = http(port, "GET", "/p/blocks-demo", None, &[]);
+    assert_eq!(status, 200, "插件公开页应可访问：{body}");
+    let low_head = head.to_ascii_lowercase();
+    assert!(
+        low_head.contains("content-security-policy: default-src 'none'; style-src 'self'"),
+        "{head}"
+    );
+    assert!(
+        body.contains("data-block=\"plugin/block-demo/callout\""),
+        "{body}"
+    );
+    assert!(body.contains("hp-plugin-field-label"), "{body}");
+    assert!(body.contains("提示 &lt;b&gt;标题&lt;/b&gt;"), "{body}");
+    assert!(
+        body.contains("第一行\n&lt;script&gt;alert(1)&lt;/script&gt;"),
+        "{body}"
+    );
+    assert!(!body.contains("<script"), "{body}");
+    assert!(!body.contains("<b>标题</b>"), "{body}");
+
+    let directive_body = ":::plugin/block-demo/callout\ntitle: 内容标题 <b>x</b>\ntext: 正文 <script>y</script>\n:::\n\n普通段落";
+    let plugin_payload = json!({
+        "typeKey": "post",
+        "title": "插件块正文",
+        "slug": "plugin-block-body",
+        "excerpt": "插件块正文摘要",
+        "body": directive_body,
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&plugin_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建插件块内容失败：{body}");
+    let created = json_body(&body);
+    let plugin_entry_id = created["entry"]["id"].as_str().unwrap().to_string();
+    let plugin_blocks = created["entry"]["blocks"].as_array().unwrap();
+    assert_eq!(plugin_blocks.len(), 2, "{created}");
+    assert_eq!(plugin_blocks[0]["type"], "plugin/block-demo/callout");
+    assert_eq!(plugin_blocks[0]["schemaVersion"], 1);
+    assert_eq!(plugin_blocks[0]["title"], "内容标题 <b>x</b>");
+    let (status, _, body) = http(port, "GET", "/c/post/plugin-block-body", None, &[]);
+    assert_eq!(status, 200, "插件块内容公开页失败：{body}");
+    assert!(
+        body.contains("data-block=\"plugin/block-demo/callout\""),
+        "{body}"
+    );
+    assert!(body.contains("内容标题 &lt;b&gt;x&lt;/b&gt;"), "{body}");
+    assert!(
+        body.contains("正文 &lt;script&gt;y&lt;/script&gt;"),
+        "{body}"
+    );
+    assert!(body.contains("普通段落"), "{body}");
+    assert!(!body.contains("<script"), "{body}");
+    assert!(!body.contains("<b>x</b>"), "{body}");
+
+    for bad_directive in [
+        ":::plugin/block-demo/callout\ntext: 缺少必填标题\n:::",
+        ":::plugin/block-demo/callout\ntitle: ok\nextra: 未声明字段\n:::",
+        ":::plugin/block-demo/missing\ntitle: ok\n:::",
+        ":::plugin/block-demo/callout\ntitle: 未闭合",
+        ":::plugin/block-demo/callout\nTitle: 非法字段名\n:::",
+        ":::plugin/block-demo/callout\ntitle: 重复\ntitle: 重复\n:::",
+    ] {
+        let mut bad_plugin = plugin_payload.clone();
+        bad_plugin["slug"] = json!(format!("bad-plugin-{}", bad_directive.len()));
+        bad_plugin["body"] = json!(bad_directive);
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/console/content/entries",
+            Some(&bad_plugin.to_string()),
+            &admin_headers,
+        );
+        assert_eq!(status, 400, "非法插件块应被拒绝：{bad_directive}\n{body}");
+        assert_eq!(json_body(&body)["code"], "content.body");
+    }
+
+    // 停用插件：公开内容中的插件块安全降级（无脚本/无插件模板），新增写入拒绝，公开页 404。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{BLOCK_PLUGIN_ID}/disable"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "停用插件失败：{body}");
+    let (status, _, body) = http(port, "GET", "/c/post/plugin-block-body", None, &[]);
+    assert_eq!(status, 200, "停用后内容仍应可访问并降级：{body}");
+    assert!(body.contains("hp-block-fallback"), "{body}");
+    assert!(
+        !body.contains("data-block=\"plugin/block-demo/callout\""),
+        "{body}"
+    );
+    assert!(
+        body.contains("正文 &lt;script&gt;y&lt;/script&gt;"),
+        "{body}"
+    );
+    assert!(!body.contains("<script"), "{body}");
+    assert!(!body.contains("<b>x</b>"), "{body}");
+    let (status, _, body) = http(port, "GET", "/p/blocks-demo", None, &[]);
+    assert_eq!(status, 404, "停用后插件公开页应 404：{body}");
+    let mut disabled_payload = plugin_payload.clone();
+    disabled_payload["slug"] = json!("plugin-block-disabled");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&disabled_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "停用插件后写入插件块应拒绝：{body}");
+    assert_eq!(json_body(&body)["code"], "content.body");
+
+    // 重新启用后，已落库的插件块恢复渲染，管理接口仍可读取原条目。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{BLOCK_PLUGIN_ID}/enable"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "重新启用插件失败：{body}");
+    let (status, _, body) = http(port, "GET", "/c/post/plugin-block-body", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("data-block=\"plugin/block-demo/callout\""),
+        "{body}"
+    );
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &format!("/api/console/content/entries/{plugin_entry_id}"),
+        None,
+        &admin_only,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["entry"]["blocks"][0]["type"],
+        "plugin/block-demo/callout"
+    );
 }

@@ -33,6 +33,7 @@ pub mod model_gateway;
 pub mod notices;
 pub mod notify;
 pub mod password_policy;
+pub mod plugin_blocks;
 pub mod privacy;
 pub mod public_site;
 pub mod quota;

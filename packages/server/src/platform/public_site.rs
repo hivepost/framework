@@ -168,7 +168,8 @@ fn render_content_document_response(
     og_image: Option<String>,
     if_none_match: Option<&str>,
 ) -> Response {
-    match PublicPageDocument::parse_lenient(document) {
+    let block_registry = super::plugin_blocks::registry_for_state(state);
+    match PublicPageDocument::parse_with_registry(document, &block_registry, true) {
         Ok(page) => {
             let seo = PublicSeo {
                 canonical,
@@ -509,6 +510,7 @@ fn render_public_response(
     let site_name = console::effective_site_name(&state.data_dir);
     let theme = active_theme_render(&state.data_dir);
     let stylesheet = state.web_app.public_css_url();
+    let block_registry = super::plugin_blocks::registry_for_state(state);
     let html = render_public_page(&PublicRenderContext {
         site_name: &site_name,
         theme_id: &theme.id,
@@ -521,6 +523,7 @@ fn render_public_response(
         robots: Some(seo.robots),
         og_type: seo.og_type,
         og_image: seo.og_image.as_deref(),
+        block_registry: Some(&block_registry),
     });
     if seo.cacheable {
         let etag = format!("\"{}\"", hex::encode(Sha256::digest(html.as_bytes())));
@@ -622,7 +625,7 @@ async fn public_page(
         let site_name = console::effective_site_name(&state.data_dir);
         return maintenance_response(&path, &site_name, message.as_deref());
     }
-    let outcome = {
+    let (outcome, block_registry) = {
         let mut kernel = match state.kernel.lock() {
             Ok(guard) => guard,
             Err(_) => {
@@ -634,18 +637,22 @@ async fn public_page(
                 )
             }
         };
-        kernel.run_public_page(&path)
+        let registry = super::plugin_blocks::registry_from_kernel(&kernel);
+        let outcome = kernel.run_public_page(&path);
+        (outcome, registry)
     };
     match outcome {
-        Ok(value) => match PublicPageDocument::parse(&value) {
-            Ok(page) => render_page_response(&state, StatusCode::OK, &page),
-            Err(_) => error_page_response(
-                &state,
-                StatusCode::INTERNAL_SERVER_ERROR,
-                TITLE_UNAVAILABLE,
-                MESSAGE_UNAVAILABLE,
-            ),
-        },
+        Ok(value) => {
+            match PublicPageDocument::parse_with_registry(&value, &block_registry, false) {
+                Ok(page) => render_page_response(&state, StatusCode::OK, &page),
+                Err(_) => error_page_response(
+                    &state,
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    TITLE_UNAVAILABLE,
+                    MESSAGE_UNAVAILABLE,
+                ),
+            }
+        }
         Err(error) if error.code() == Some("public.not-found") => error_page_response(
             &state,
             StatusCode::NOT_FOUND,

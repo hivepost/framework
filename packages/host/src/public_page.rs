@@ -104,15 +104,20 @@ fn optional_string_field(
 impl PublicPageDocument {
     /// 严格解析插件只读动作/生成文档输出的页面文档（未知字段/越界/未知块类型/非法块一律拒绝）。
     pub fn parse(value: &Value) -> Result<Self, String> {
-        Self::parse_inner(value, false)
+        Self::parse_with_registry(value, BlockRegistry::builtin(), false)
     }
 
     /// 宽松解析已落库内容文档：未知类型/超前版本走安全降级，其余校验保持 fail-closed。
     pub fn parse_lenient(value: &Value) -> Result<Self, String> {
-        Self::parse_inner(value, true)
+        Self::parse_with_registry(value, BlockRegistry::builtin(), true)
     }
 
-    fn parse_inner(value: &Value, lenient: bool) -> Result<Self, String> {
+    /// 使用指定块注册表（含插件自定义块）解析页面文档。
+    pub fn parse_with_registry(
+        value: &Value,
+        registry: &BlockRegistry,
+        lenient: bool,
+    ) -> Result<Self, String> {
         let Some(obj) = value.as_object() else {
             return Err("页面文档必须是 JSON 对象".into());
         };
@@ -141,7 +146,6 @@ impl PublicPageDocument {
         if blocks_arr.len() > PUBLIC_PAGE_MAX_BLOCKS {
             return Err(format!("页面文档.blocks 最多 {PUBLIC_PAGE_MAX_BLOCKS} 项"));
         }
-        let registry = BlockRegistry::builtin();
         let mut blocks = Vec::with_capacity(blocks_arr.len());
         for (index, item) in blocks_arr.iter().enumerate() {
             let label = format!("blocks[{index}]");
@@ -323,6 +327,8 @@ pub struct PublicRenderContext<'a> {
     pub robots: Option<&'a str>,
     pub og_type: Option<&'a str>,
     pub og_image: Option<&'a str>,
+    /// 可选的块注册表（含已启用插件自定义块）；缺省使用内置核心注册表。
+    pub block_registry: Option<&'a BlockRegistry>,
 }
 
 pub fn escape_html(raw: &str) -> String {
@@ -413,7 +419,9 @@ pub fn render_public_page(ctx: &PublicRenderContext<'_>) -> String {
             &default_layout
         }
     };
-    let registry = BlockRegistry::builtin();
+    let registry = ctx
+        .block_registry
+        .unwrap_or_else(|| BlockRegistry::builtin());
     let layout_ctx = BlockRenderContext {
         registry,
         page: ctx.page,
@@ -627,6 +635,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            block_registry: None,
         });
         assert!(html.starts_with("<!doctype html>"));
         assert!(
@@ -698,6 +707,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            block_registry: None,
         });
         assert!(
             html.contains("<h2 class=\"hp-heading\">&lt;b&gt;横幅&lt;/b&gt; / 站点</h2>"),
@@ -739,6 +749,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            block_registry: None,
         });
         assert!(
             html.contains("<ol class=\"hp-list\"><li>第一</li><li>第二</li></ol>"),

@@ -112,6 +112,17 @@ pub fn is_valid_slug(raw: &str) -> bool {
     !previous_hyphen
 }
 
+fn is_plugin_block_field_token(raw: &str) -> bool {
+    let mut chars = raw.chars();
+    let Some(first) = chars.next() else {
+        return false;
+    };
+    if !first.is_ascii_lowercase() || raw.chars().count() > 32 {
+        return false;
+    }
+    chars.all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '_')
+}
+
 fn is_valid_sha256_for_body(raw: &str) -> bool {
     raw.len() == 64
         && raw
@@ -494,6 +505,72 @@ fn parse_body_blocks(raw: &str) -> Result<Vec<Value>, ContentError> {
         if trimmed.is_empty() {
             flush_paragraph(&mut blocks, &mut paragraph)?;
             index += 1;
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix(":::plugin/") {
+            flush_paragraph(&mut blocks, &mut paragraph)?;
+            let block_type = format!("plugin/{}", rest.trim());
+            if block_type.len() > 128 || block_type.contains(char::is_control) {
+                return Err(ContentError::bad_request(
+                    "content.body",
+                    "插件块类型声明非法",
+                ));
+            }
+            let mut block = Map::new();
+            block.insert("type".into(), Value::String(block_type));
+            block.insert("schemaVersion".into(), Value::from(1));
+            let mut cursor = index + 1;
+            let mut closed = false;
+            while cursor < lines.len() {
+                let raw_line = lines[cursor];
+                let line_trim = raw_line.trim();
+                if line_trim == ":::" {
+                    closed = true;
+                    break;
+                }
+                if line_trim.is_empty() {
+                    cursor += 1;
+                    continue;
+                }
+                let Some((name, value)) = raw_line.split_once(':') else {
+                    return Err(ContentError::bad_request(
+                        "content.body",
+                        "插件块字段行需为 name: value",
+                    ));
+                };
+                let name = name.trim();
+                if !is_plugin_block_field_token(name) {
+                    return Err(ContentError::bad_request(
+                        "content.body",
+                        "插件块字段名只能是小写字母、数字、下划线，且以字母开头（最长 32 字符）",
+                    ));
+                }
+                if block.contains_key(name) {
+                    return Err(ContentError::bad_request(
+                        "content.body",
+                        format!("插件块字段重复：{name}"),
+                    ));
+                }
+                let value = value.trim();
+                if value.chars().count() > 2000 {
+                    return Err(ContentError::bad_request(
+                        "content.body",
+                        "插件块字段值不能超过 2000 字符",
+                    ));
+                }
+                if !value.is_empty() {
+                    block.insert(name.to_string(), Value::String(value.to_string()));
+                }
+                cursor += 1;
+            }
+            if !closed {
+                return Err(ContentError::bad_request(
+                    "content.body",
+                    "插件块缺少结束标记 :::",
+                ));
+            }
+            push_block(&mut blocks, Value::Object(block))?;
+            index = cursor + 1;
             continue;
         }
         if let Some(stripped) = line.strip_prefix("```") {
@@ -1186,6 +1263,7 @@ struct ValidatedEntry {
 async fn validate_entry_request(
     client: &Client,
     request: EntryWriteRequest,
+    block_registry: &BlockRegistry,
 ) -> Result<ValidatedEntry, ContentError> {
     let type_key = request.type_key.trim().to_string();
     if !is_valid_type_key(&type_key) {
@@ -1209,9 +1287,8 @@ async fn validate_entry_request(
     };
     let status = validate_status(&request.status)?;
     let blocks = parse_body_blocks(&request.body)?;
-    let registry = BlockRegistry::builtin();
     for (index, block) in blocks.iter().enumerate() {
-        registry
+        block_registry
             .validate_node(BlockContext::Document, block)
             .map_err(|error| {
                 ContentError::bad_request(
@@ -1414,13 +1491,15 @@ async fn entry_create(
         Err(error) => return error.into_response(),
     };
     let author_id = session.account_id.clone();
+    let block_registry = super::plugin_blocks::registry_for_state(&state);
     let outcome = state
         .db
         .run(move |client| {
             let request = request.clone();
             let author_id = author_id.clone();
+            let block_registry = block_registry.clone();
             Box::pin(async move {
-                let validated = match validate_entry_request(client, request).await {
+                let validated = match validate_entry_request(client, request, &block_registry).await {
                     Ok(value) => value,
                     Err(error) => return Ok(Err(error)),
                 };
@@ -1523,13 +1602,15 @@ async fn entry_update(
         Err(error) => return error.into_response(),
     };
     let entry_id_db = entry_id.clone();
+    let block_registry = super::plugin_blocks::registry_for_state(&state);
     let outcome = state
         .db
         .run(move |client| {
             let request = request.clone();
             let entry_id = entry_id_db.clone();
+            let block_registry = block_registry.clone();
             Box::pin(async move {
-                let validated = match validate_entry_request(client, request).await {
+                let validated = match validate_entry_request(client, request, &block_registry).await {
                     Ok(value) => value,
                     Err(error) => return Ok(Err(error)),
                 };

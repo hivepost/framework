@@ -2239,6 +2239,7 @@ mod tests {
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
+        assert!(PUBLIC_CSS.contains(".hp-plugin-block"));
         assert!(!CONSOLE_CSS.contains("font-size: 12.5px"));
         assert!(!CONSOLE_CSS.contains("border-radius: 999px"));
         for marker in [
@@ -2306,6 +2307,8 @@ mod tests {
             "agent-rename-input",
             "agent-conv-search",
             "agent-conv-status",
+            "pluginBlocksBox",
+            ":::plugin/",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2375,6 +2378,7 @@ mod tests {
             "'查看中': 'Viewing'",
             "'模型调用 {n} 次': 'Model calls: {n}'",
             "'输入 {p} · 输出 {c} · 总计 {t} Token': 'Prompt {p} · Completion {c} · Total {t} tokens'",
+            "'自定义块': 'Custom blocks'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

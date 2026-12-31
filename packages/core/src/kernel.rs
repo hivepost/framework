@@ -11490,6 +11490,17 @@ impl Kernel {
         self.log.append(kind, actor, payload)
     }
 
+    /// 扩展访问面：当前已安装且已启用插件的清单快照（用于宿主侧声明式扩展，如插件自定义块）。
+    pub fn extension_enabled_plugin_manifests(&self) -> Result<Vec<Manifest>, KernelError> {
+        Ok(self
+            .project()?
+            .plugins
+            .values()
+            .filter(|plugin| plugin.is_enabled())
+            .map(|plugin| plugin.manifest().clone())
+            .collect())
+    }
+
     /// 已安装插件的只读快照（产品扩展 trait 使用）；不存在返回 `None`。
     pub fn extension_plugin(
         &self,

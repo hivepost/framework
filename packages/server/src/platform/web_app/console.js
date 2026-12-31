@@ -2118,7 +2118,7 @@
       dialog.appendChild(h('div', { class: 'field' },
         h('label', { for: 'content-body' }, '正文'),
         bodyInput,
-        h('span', { class: 'help', text: '正文支持：## 小标题、### 三级标题、> 引用、- 列表、1. 有序列表、``` 代码块；空行分段。全部按纯文本转义渲染。' })));
+        h('span', { class: 'help', text: '正文支持：## 小标题、### 三级标题、> 引用、- 列表、1. 有序列表、``` 代码块；插件自定义块用 :::plugin/<插件 id>/<块 id> 开始、字段行 name: value、::: 结束；空行分段。全部按纯文本转义渲染。' })));
       var featuredSel = h('select', { class: 'select', id: 'content-featured' },
         h('option', { value: '', text: '无封面图' }),
         mediaImages.map(function (m) {
@@ -6825,6 +6825,37 @@
     return labels[sourceType] || sourceType;
   }
 
+  function pluginBlocksBox(plugin) {
+    var manifest = plugin.manifest || {};
+    var blocks = manifest.blocks || [];
+    if (!blocks.length) return null;
+    var box = h('details', { class: 'perm-box' },
+      h('summary', { text: '自定义块' }),
+      h('div', { class: 'perm-list' }, blocks.map(function (block) {
+        var fieldsBox = h('div', { class: 'agent-tool-calls' });
+        (block.fields || []).forEach(function (field) {
+          fieldsBox.appendChild(h('span', { class: 'agent-tool-tag' },
+            h('span', { text: field.label || field.name }),
+            ' ',
+            h('code', { class: 'mono', text: field.name }),
+            field.required ? h('span', { class: 'badge warn', text: '必填' }) : null
+          ));
+        });
+        return h('div', { class: 'perm-row' },
+          h('div', { class: 'perm-main' },
+            h('div', { class: 'item-title-row' },
+              h('code', { class: 'mono', text: 'plugin/' + (manifest.id || '') + '/' + block.id }),
+              h('strong', { text: block.title })
+            ),
+            h('div', { class: 'help', text: block.purpose }),
+            fieldsBox
+          )
+        );
+      }))
+    );
+    return box;
+  }
+
   function pluginPermissionsBox(plugin) {
     var manifest = plugin.manifest || {};
     var permissions = manifest.permissions || [];
@@ -6940,7 +6971,8 @@
         ? h('div', { class: 'notice warn', text: '安全公告：' + (plugin.advisories || []).map(function (item) { return (item.title || item.id) + '（' + (item.severity || 'info') + '）'; }).join('；') })
         : null,
       plugin.error ? h('p', { class: 'item-desc', text: '清单读取失败：' + plugin.error }) : null,
-      installed ? pluginPermissionsBox(plugin) : null
+      installed ? pluginPermissionsBox(plugin) : null,
+      installed ? pluginBlocksBox(plugin) : null
     );
     return h('div', { class: 'item' }, h('div', { class: 'item-icon', text: (manifest.name || id || '?').charAt(0) }), body, actions);
   }
