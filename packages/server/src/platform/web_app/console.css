@@ -824,3 +824,11 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
   .theme-item { flex-wrap: wrap; }
   .theme-shot-wrap { width: 108px; }
 }
+
+/* 集成：API Token 与 Webhook */
+.integration-scopes { display: flex; flex-wrap: wrap; gap: 8px 14px; margin-top: 4px; }
+.integration-scopes .check { align-items: flex-start; font-size: var(--text-sm); color: var(--ink-2); line-height: var(--leading-normal); }
+.integration-scopes .check input { margin-top: 2px; }
+.integration-scopes .check.is-disabled { opacity: 0.55; }
+.integration-url { overflow-wrap: anywhere; }
+.integration-reveal { border-color: var(--accent); }

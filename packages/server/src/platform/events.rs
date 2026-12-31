@@ -66,6 +66,7 @@ pub fn publish_event(data_dir: &Path, kind: &str, payload: Value, now_ms: u64) -
     let _ = append_event(data_dir, &record);
     dispatch_subscribers(data_dir, &record, now_ms);
     dispatch_plugin_subscribers(data_dir, &record);
+    super::webhooks::enqueue_event(data_dir, &record.kind, &record.payload, record.at_ms);
     record
 }
 

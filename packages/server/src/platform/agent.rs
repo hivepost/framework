@@ -3128,6 +3128,8 @@ pub(crate) async fn build_ops_state(
         ))),
         agent: load_store(ctx.data_dir),
         bridge: super::agent_bridge::load_store(ctx.data_dir),
+        api_tokens: super::api_tokens::load_store(ctx.data_dir),
+        webhooks: super::webhooks::load_store(ctx.data_dir),
     })
 }
 

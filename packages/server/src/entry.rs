@@ -581,8 +581,11 @@ pub(crate) async fn build_platform_router(
         )),
         agent: crate::platform::agent::load_store(boot.data_dir),
         bridge: crate::platform::agent_bridge::load_store(boot.data_dir),
+        api_tokens: crate::platform::api_tokens::load_store(boot.data_dir),
+        webhooks: crate::platform::webhooks::load_store(boot.data_dir),
     };
     let routes = platform_web::router(web_state.clone());
+    crate::platform::webhooks::spawn_delivery_worker(web_state.clone());
     crate::platform::updates::spawn_switch_request_watcher(web_state);
     let db_health = boot.db.clone();
     let ready_check: crate::health::ReadyCheck = Arc::new(move || {

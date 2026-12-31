@@ -292,6 +292,32 @@ impl PlatformAuth {
         }
     }
 
+    /// 平台 HSM 根密钥（仅进程内派生 Webhook 密封密钥使用，不对外回显）。
+    pub fn hsm_key(&self) -> &[u8; 32] {
+        &self.hsm_key
+    }
+
+    /// 校验 API Token 所属账号仍处于 active 状态（停用账号的令牌即时失效）。
+    pub async fn account_active(&self, account_id: &str) -> Result<bool, AuthError> {
+        let account_id = account_id.to_string();
+        let active = self
+            .db
+            .run(move |client| {
+                let account_id = account_id.clone();
+                Box::pin(async move {
+                    let row = client
+                        .query_opt(
+                            "SELECT 1 FROM hivepost_platform.accounts WHERE id = $1 AND status = 'active'",
+                            &[&account_id],
+                        )
+                        .await?;
+                    Ok(row.is_some())
+                })
+            })
+            .await?;
+        Ok(active)
+    }
+
     pub async fn setup_required(&self) -> Result<bool, AuthError> {
         let count: i64 = self
             .db

@@ -224,6 +224,10 @@ pub struct PlatformWebState {
     pub agent: Arc<std::sync::Mutex<super::agent::AgentStore>>,
     /// Agent 桌面桥状态（配对节点与本地能力任务，`data/ops/agent-bridge.json`）。
     pub bridge: Arc<std::sync::Mutex<super::agent_bridge::AgentBridgeStore>>,
+    /// 作用域 API Token 状态（仅哈希，`data/ops/api-tokens.json`）。
+    pub api_tokens: Arc<std::sync::Mutex<super::api_tokens::ApiTokenStore>>,
+    /// Webhook 订阅与签名投递状态（`data/ops/webhooks.json`）。
+    pub webhooks: Arc<std::sync::Mutex<super::webhooks::WebhookStore>>,
 }
 
 #[derive(Clone, Debug)]
@@ -273,6 +277,8 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::quota::routes())
         .merge(super::capability_api::routes())
         .merge(super::event_api::routes())
+        .merge(super::api_tokens::console_routes())
+        .merge(super::webhooks::console_routes())
         .merge(super::agent::routes())
         .merge(super::agent_bridge::console_routes())
         .merge(super::updates::console_routes())
@@ -302,6 +308,7 @@ pub fn router(state: PlatformWebState) -> Router {
         )
         .route("/metrics", get(super::metrics::metrics_handler))
         .route("/mcp", post(super::capability_api::mcp_endpoint))
+        .merge(super::integrations_api::routes())
         .merge(super::agent_bridge::node_routes())
         .merge(super::public_site::routes())
         .merge(super::media::public_routes())
@@ -2260,6 +2267,14 @@ mod tests {
             "event-publish-payload",
             "/api/console/events/publish",
             "recentEvents",
+            "integrations",
+            "viewIntegrations",
+            "/api/console/integrations/tokens",
+            "/api/console/integrations/webhooks",
+            "integrationReveal",
+            "X-HivePost-Signature",
+            "api/integrations/v1/events",
+            "integration-scopes",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2285,6 +2300,7 @@ mod tests {
             "loadingCard('正在读取备份状态…', 'cards')",
             "skeletonInline('正在读取定时备份计划…')",
             "skeletonInline('正在读取保留策略…')",
+            "loadingCard('正在读取集成配置…', 'cards')",
         ] {
             assert!(
                 CONSOLE_JS.contains(call),
@@ -2296,6 +2312,10 @@ mod tests {
             "'清空搜索': 'Clear search'",
             "'没有找到匹配的设置项': 'No matching settings found'",
             "'加载失败': 'Failed to load'",
+            "'集成': 'Integrations'",
+            "'创建 API Token': 'Create API token'",
+            "'Webhook 签名密钥': 'Webhook signing secret'",
+            "'集成接口（Bearer Token）': 'Integration API (Bearer token)'",
             "'批量删除': 'Batch delete'",
             "'批量操作部分失败': 'Some batch actions failed'",
             "'选中的恢复前安全备份默认受保护，确认后还需要再次显式确认。被恢复计划引用的备份会被服务端拒绝删除。':",

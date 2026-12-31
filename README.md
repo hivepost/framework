@@ -627,6 +627,46 @@ non-instance-admins.
   `publisherPluginId`); Console → System → Events renders the custom event catalog, a publish
   form, and recent event-bus records.
 
+### API tokens and webhooks
+
+- Scoped API tokens: instance admins create/revoke tokens in Console → System → Integrations
+  (`GET/POST /api/console/integrations/tokens`, `DELETE /api/console/integrations/tokens/{id}`;
+  session + instance admin + CSRF, non-admins `403 console.forbidden`). The plaintext `hpat_*`
+  token (32 random bytes) is returned exactly once; `data/ops/api-tokens.json` (0600 on Unix,
+  atomic, bounded) stores only a domain-separated SHA-256 hash plus metadata (name, hash suffix
+  hint, scopes, creator, timestamps, `revokedAtMs` / `lastUsedAtMs`, status). Scopes are a fixed
+  allowlist: `events.read`, `webhooks.read`, `tokens.read` (no wildcards or admin scope). Tokens
+  expire in 5 minutes–365 days, at most 32 may be active, revocation takes effect immediately,
+  and expired/revoked tokens or tokens whose owning account is disabled fail closed. Integration
+  endpoints `/api/integrations/v1/events` (`events.read`), `/api/integrations/v1/webhooks` and
+  `/api/integrations/v1/webhooks/deliveries` (`webhooks.read`), and
+  `/api/integrations/v1/tokens` (`tokens.read`) accept only `Authorization: Bearer hpat_*`,
+  never read session cookies, require no CSRF header, and respond `Cache-Control: no-store`;
+  they are fully isolated from login sessions, CSRF and `HIVEPOST_MCP_TOKEN`. Creation,
+  revocation and authentication outcomes are audited as `integration.token.create/revoke/auth`
+  (actor `account` or `service`, never token plaintext or hashes).
+- Webhooks: Console → System → Integrations manages subscriptions (`GET/POST
+  /api/console/integrations/webhooks`, `POST/DELETE .../webhooks/{id}`, `POST .../rotate-secret`,
+  `POST .../test`; instance admin + CSRF). Each subscription stores name, URL, up to 16 event
+  kinds (reusing the host event whitelist plus available plugin custom events declared via
+  `publishEvents[]`), enabled flag and a `whsec_*` signing secret shown once on create/rotate;
+  secrets are sealed with AES-256-GCM using an HKDF key derived from the persisted platform HSM
+  key in `data/ops/webhooks.json` (0600, atomic, max 16 subscriptions); lists/audits expose only
+  the hash-suffix hint and version. URLs must be `https` or loopback `http` (plain remote HTTP
+  is rejected). Published host and plugin custom events append a sanitized event to
+  `data/ops/webhook-events.jsonl` (0600, bounded); the in-process worker drains it every 500 ms
+  and fans out to matching subscriptions. Pending payloads live in `data/ops/webhook-payloads/`
+  and are deleted at terminal state; delivery records keep only metadata, status, HTTP status,
+  error code and payload digest/bytes (never payload bodies, response bodies or secrets).
+  Requests are signed with `X-HivePost-Signature: sha256=HMAC_SHA256(secret,
+  "<X-HivePost-Timestamp>.<body>")`, `X-HivePost-Timestamp`, and JSON body
+  `{ "deliveryId", "kind", "atMs", "payload" }`. Failures retry up to 3 attempts with exponential
+  backoff (1s/2s), each subscription is limited to 20 attempts per 60-second sliding window
+  (excess deliveries wait with 5s backoff), and pending deliveries are capped at 100. Manual test
+  deliveries send a signed test request directly without publishing on the event bus. Creation,
+  update, deletion, rotation and test actions are audited as `integration.webhook.*` without
+  secrets; the integration API exposes subscription/delivery metadata for `webhooks.read` tokens.
+
 ### Mail (SMTP)
 
 - Console → Settings → Mail saves the host SMTP service: server host/port, encryption
@@ -887,6 +927,11 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - 内置任务：`backup.scheduled`（沿用控制台「设置 → 备份」的计划与保留份数，调用既有定时备份执行逻辑）、`notifications.compact`（每天把通知日志整理为最近 200 条）、`agent.scheduled`（执行到期的 Agent 定时任务定义，见上文 Agent 小节；有启用的定时任务时每小时检查一次，按各任务间隔判断到期）与 `update.auto`（自动安全更新，默认关闭；由实例管理员显式开启并受维护窗口约束，见上文升级章节 4F-3）。每次运行写入 `data/ops/task-runs.json`（0600）并向宿主事件总线发布 `task.succeeded` / `task.failed` 事件（`data/ops/events.jsonl`，限长压缩）；`backup.scheduled.failed` 事件由订阅者发送失败通知邮件，`backup.scheduled.succeeded` 事件供后续订阅者使用。控制台「系统 → 任务」展示内置任务、到期状态、最近运行、可复制的定时器命令与最近事件；旧 `backup-scheduled` 命令继续可用。
 - 插件事件订阅：插件清单可声明 `events[]` 项 `{ "id": "...", "event": "<kind>", "action": "<动作 id>", "title": "...", "purpose": "..." }`（每插件最多 16 项，id 为小写字母/数字/连字符且唯一），可订阅宿主事件白名单（`task.succeeded`、`task.failed`、`backup.scheduled.succeeded`、`backup.scheduled.failed`、`system.upgrade.available/succeeded/failed/rollback`、`extension.update.succeeded/failed`、`agent.run.waiting_approval/completed/failed/cancelled`）或插件自定义事件 `plugin.<插件 id>.<事件 id>`；引用的动作必须在 `actions[]` 中声明且为只读、免确认、app 绑定（`sideEffect: "read"`、`confirm: false`、`binding.entry: "app"`）。匹配事件发布时，仅当插件已启用、通过发布策略检查且所需权限已授予，宿主才以 `{"kind", "atMs", "payload"}` 调用该动作；投递以只读投影执行（不写内核事实、不注入副作用宿主操作），并把元信息与输出摘要/字节数记入 `data/ops/event-deliveries.json`（Unix 0600、原子写、最多 100 条，不保存输出正文）。控制台「系统 → 事件」展示宿主事件白名单、订阅可用性/权限缺口与最近投递。订阅插件自定义事件时，发布插件未安装或未声明该事件标记 `unknown-event`，发布插件停用标记 `event-publisher-disabled`；内置示例插件 `task-receipt` 订阅 `task.succeeded` 与 `task.failed`。
 - 插件自定义事件发布（扩展契约 v2）：本机 JS 插件清单可声明 `publishEvents[]` 项 `{ "id": "...", "title": "...", "purpose": "...", "permission": "..." }`（每插件最多 16 项，id 为小写字母/数字/连字符且唯一，`title` 1–60 字、`purpose` 1–200 字，可选 `permission` 必须在 `permissions[]` 中声明）；完整事件名固定为 `plugin.<插件 id>.<事件 id>`（来源绑定命名空间，≤128 字符），插件无法伪造宿主事件或其他插件事件。声明 `publishEvents[]` 需为 `runs: "local"` 且声明 `main`、`needs.js-runtime` 与 `read-local` 权限。动作运行时宿主注入 `host.publishEvent(eventId, payloadJson)` 收集待发布事件，内核校验声明、载荷（JSON 对象 ≤ 8 KiB）、插件启用/宿主能力/发布策略（下架与 critical 公告）、`read-local` 与事件声明的额外权限，并把通过校验的事件放入运行结果 `publishedEvents`（载荷正文不进入序列化输出）；服务端在能力面（控制台 / MCP）与工作区应用运行成功后经事件总线发布并审计 `system.event.publish`（插件/事件 id、载荷 SHA-256/字节数与触发路径，不记载荷正文），随后按上面的只读订阅投递。实例管理员也可通过 `POST /api/console/events/publish` `{ "pluginId", "eventId", "payload" }`（需 CSRF；同一内核校验与审计，失败记 `failure`）代插件发布已声明事件。`GET /api/console/events` 新增 `pluginEvents`（可发布事件目录与可用性/缺权限/信任信息）、`recentEvents`，订阅项新增 `eventSource`（`host` / `plugin`）与 `publisherPluginId`；控制台「系统 → 事件」展示插件自定义事件目录、发布表单与最近事件总线记录。
+
+### API Token 与 Webhook（集成基线）
+
+- 作用域 Token：实例管理员在控制台「系统 → 集成」创建/撤销（`GET/POST /api/console/integrations/tokens`、`DELETE /api/console/integrations/tokens/{id}`；会话 + 实例管理员 + CSRF，成员返回 `403 console.forbidden`）。明文 `hpat_*`（32 字节随机数）只在创建时返回一次；`data/ops/api-tokens.json`（Unix 0600、原子写、限长）只保存域分离 SHA-256 哈希与元信息（名称、哈希后缀提示、作用域、创建者、时间、`revokedAtMs` / `lastUsedAtMs`、状态）。作用域为固定白名单 `events.read` / `webhooks.read` / `tokens.read`（无通配符或管理域越权）；有效期 5 分钟–365 天，最多 32 个活跃令牌；撤销立即生效，过期/撤销/所属账号停用均 fail-closed。集成接口 `GET /api/integrations/v1/events`（`events.read`）、`GET /api/integrations/v1/webhooks` 与 `GET /api/integrations/v1/webhooks/deliveries`（`webhooks.read`）、`GET /api/integrations/v1/tokens`（`tokens.read`）仅接受 `Authorization: Bearer hpat_*`，不读会话 Cookie、不要求 CSRF，响应 `Cache-Control: no-store`，与登录会话、CSRF 与 `HIVEPOST_MCP_TOKEN` 完全隔离。创建/撤销/鉴权结果写实例审计 `integration.token.create/revoke/auth`（操作者类型 `account`/`service`，不含令牌原文或哈希）。
+- Webhook：控制台「系统 → 集成」管理订阅（`GET/POST /api/console/integrations/webhooks`、`POST/DELETE .../webhooks/{id}`、`POST .../rotate-secret`、`POST .../test`；实例管理员 + CSRF）。每条订阅含名称、地址、最多 16 个事件类型（复用宿主事件白名单与已安装插件 `publishEvents[]` 声明的可用自定义事件）、启用标记与 `whsec_*` 签名密钥；密钥只在创建/轮换时回显一次，使用由持久化平台 HSM 根密钥经 HKDF 派生的 AES-256-GCM 密钥密封存入 `data/ops/webhooks.json`（0600、原子写、最多 16 条订阅），列表/审计只显示哈希后缀提示与版本。地址仅允许 `https` 或本机回环 `http`（远端明文 HTTP 拒绝）。宿主与插件自定义事件发布时向 `data/ops/webhook-events.jsonl`（0600、限长）追加脱敏事件，进程内 worker 每 500ms 取走队列并按订阅扇出；待投递载荷单独存放于 `data/ops/webhook-payloads/` 并在终态删除，投递记录只保留元信息、状态、HTTP 状态码、错误码与载荷摘要/字节数（不保存载荷、响应正文或密钥）。请求带 `X-HivePost-Signature: sha256=HMAC_SHA256(secret, "<X-HivePost-Timestamp>.<body>")`、`X-HivePost-Timestamp`，JSON 请求体 `{ "deliveryId", "kind", "atMs", "payload" }`。失败最多 3 次指数退避重试（1s/2s），每订阅 60 秒滑动窗口最多 20 次尝试（超出排队退避 5s），待投递上限 100；“测试投递”只向该订阅发送一条签名测试请求，不写事件总线。创建/更新/删除/轮换/测试写审计 `integration.webhook.*`（不含密钥）；集成接口按 `webhooks.read` 返回订阅与投递元信息。
 
 ### Agent（模型网关与工具调用闭环）
 

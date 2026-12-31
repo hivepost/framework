@@ -227,3 +227,8 @@ required-features = ["platform"]
 name = "block_contract"
 path = "tests/block_contract.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "integrations"
+path = "tests/integrations.rs"
+required-features = ["platform"]

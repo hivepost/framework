@@ -23,6 +23,7 @@
     events: { title: '事件', section: '系统' },
     health: { title: '站点健康', section: '系统' },
     updates: { title: '更新', section: '系统' },
+    integrations: { title: '集成', section: '系统' },
     audit: { title: '审计', section: '系统' }
   };
   var NAV = [
@@ -44,6 +45,7 @@
     tasks: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="9"/><path d="M12 7v5l3 2"/></svg>',
     updates: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 19h16"/></svg>',
     events: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a8 8 0 0 1 16 0"/><path d="M7.5 11a4.5 4.5 0 0 1 9 0"/><circle cx="12" cy="11" r="1.4"/><path d="M12 13v7"/></svg>',
+    integrations: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>',
     tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
     agent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="12" cy="3" r="1"/><path d="M9 12.5h.01M15 12.5h.01"/><path d="M9.5 16h5"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
@@ -113,6 +115,11 @@
     switchWatchTimer: null,
     events: null,
     eventsError: '',
+    integrations: null,
+    integrationsError: '',
+    integrationTokenForm: { name: '', scopes: ['events.read'], expiresInSecs: 86400 },
+    integrationWebhookForm: null,
+    integrationReveal: null,
     audit: null,
     auditAction: '',
     auditError: '',
@@ -382,6 +389,13 @@
     await refreshUpdateBadge();
   }
   async function loadEvents() { state.events = await api('GET', '/api/console/events'); }
+  async function loadIntegrations() {
+    var results = await Promise.all([
+      api('GET', '/api/console/integrations/tokens'),
+      api('GET', '/api/console/integrations/webhooks')
+    ]);
+    state.integrations = { tokens: results[0], webhooks: results[1] };
+  }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
     params.set('limit', '50');
@@ -467,6 +481,13 @@
         state.eventsError = '';
         await loadEvents();
       }
+      else if (route === 'integrations') {
+        state.integrationsError = '';
+        state.integrationReveal = null;
+        state.integrationTokenForm = { name: '', scopes: ['events.read'], expiresInSecs: 86400 };
+        state.integrationWebhookForm = { webhookId: '', name: '', url: '', eventKinds: [], enabled: true };
+        await loadIntegrations();
+      }
       else if (route === 'audit') {
         state.auditError = '';
         await loadAudit(true);
@@ -550,7 +571,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'media' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'updates' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'integrations' }, { kind: 'view', id: 'updates' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -667,6 +688,7 @@
     if (state.route === 'settings') return viewSettings();
     if (state.route === 'tasks') return viewTasks();
     if (state.route === 'events') return viewEvents();
+    if (state.route === 'integrations') return viewIntegrations();
     if (state.route === 'health') return viewHealth();
     if (state.route === 'updates') return viewUpdates();
     if (state.route === 'audit') return viewAudit();
@@ -2648,6 +2670,579 @@
       h('button', { class: 'btn btn-sm', type: 'button', text: '刷新事件', onclick: refreshEvents })
     ));
     wrap.appendChild(deliveryCard);
+    return wrap;
+  }
+
+  /* -------------------- 视图：集成（API Token 与 Webhook） -------------------- */
+
+  async function refreshIntegrations() {
+    state.integrationsError = '';
+    try {
+      await loadIntegrations();
+    } catch (err) {
+      state.integrationsError = err && err.message ? err.message : String(err);
+    }
+    render();
+  }
+
+  function integrationTokenStatus(status) {
+    if (status === 'active') return ['活跃', 'ok'];
+    if (status === 'expired') return ['已过期', 'warn'];
+    if (status === 'revoked') return ['已撤销', 'muted'];
+    return [status || '—', 'muted'];
+  }
+
+  function integrationDeliveryStatus(status) {
+    if (status === 'pending') return ['待投递', 'warn'];
+    if (status === 'delivered') return ['已送达', 'ok'];
+    if (status === 'failed') return ['失败', 'err'];
+    if (status === 'testing') return ['测试中', 'accent'];
+    return [status || '—', 'muted'];
+  }
+
+  function integrationScopeLabel(scope) {
+    var labels = { 'events.read': '读取事件', 'webhooks.read': '读取 Webhook', 'tokens.read': '读取令牌信息' };
+    return labels[scope] || scope;
+  }
+
+  async function createApiToken(nameInput, scopeInputs, ttlSelect, button) {
+    var name = nameInput.value.trim();
+    var scopes = [];
+    scopeInputs.forEach(function (input) { if (input.checked) scopes.push(input.value); });
+    var ttl = parseInt(ttlSelect.value, 10);
+    if (!name) { toast('请输入令牌名称', 'error'); return; }
+    if (!scopes.length) { toast('至少选择一个作用域', 'error'); return; }
+    if (!ttl) { toast('请选择有效期', 'error'); return; }
+    button.disabled = true;
+    try {
+      var result = await api('POST', '/api/console/integrations/tokens', { name: name, scopes: scopes, expiresInSecs: ttl });
+      state.integrationReveal = {
+        kind: 'token',
+        title: '新 API Token（仅显示一次）',
+        value: result.token,
+        notice: result.tokenNotice || '令牌只显示这一次，请立即保存到安全位置；服务端只保存哈希。'
+      };
+      state.integrationTokenForm = { name: '', scopes: ['events.read'], expiresInSecs: 86400 };
+      toast('API Token 已创建', 'success');
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+      button.disabled = false;
+    }
+  }
+
+  async function revokeApiToken(token) {
+    var confirmed = await showConfirmDialog({
+      title: '撤销 API Token',
+      desc: '撤销后使用该令牌的集成请求会立即失败，且不可恢复。',
+      rows: [['名称', token.name], ['提示', 'hpat_…' + (token.tokenHint || '')]],
+      confirmText: '撤销令牌',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/integrations/tokens/' + encodeURIComponent(token.tokenId));
+      toast('API Token 已撤销', 'success');
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  function integrationFormState() {
+    if (!state.integrationWebhookForm) {
+      state.integrationWebhookForm = { webhookId: '', name: '', url: '', eventKinds: [], enabled: true };
+    }
+    return state.integrationWebhookForm;
+  }
+
+  async function submitWebhookForm(formState, nameInput, urlInput, kindInputs, enabledInput, button) {
+    var name = nameInput.value.trim();
+    var url = urlInput.value.trim();
+    var kinds = [];
+    kindInputs.forEach(function (input) { if (input.checked) kinds.push(input.value); });
+    if (!name) { toast('请输入 Webhook 名称', 'error'); return; }
+    if (!url) { toast('请输入 Webhook 地址', 'error'); return; }
+    if (!kinds.length) { toast('至少选择一个事件类型', 'error'); return; }
+    button.disabled = true;
+    try {
+      var editing = !!formState.webhookId;
+      var body = { name: name, url: url, eventKinds: kinds, enabled: !!enabledInput.checked };
+      var result;
+      if (editing) {
+        result = await api('POST', '/api/console/integrations/webhooks/' + encodeURIComponent(formState.webhookId), body);
+      } else {
+        result = await api('POST', '/api/console/integrations/webhooks', body);
+      }
+      if (!editing && result && result.secret) {
+        state.integrationReveal = {
+          kind: 'webhook',
+          title: '新 Webhook 签名密钥（仅显示一次）',
+          value: result.secret,
+          notice: result.secretNotice || '签名密钥只显示这一次，请立即保存；服务端仅保存密文与提示后缀。'
+        };
+      }
+      state.integrationWebhookForm = { webhookId: '', name: '', url: '', eventKinds: [], enabled: true };
+      toast(editing ? 'Webhook 已更新' : 'Webhook 已创建', 'success');
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+      button.disabled = false;
+    }
+  }
+
+  async function toggleWebhook(webhook) {
+    try {
+      await api('POST', '/api/console/integrations/webhooks/' + encodeURIComponent(webhook.webhookId), { enabled: !webhook.enabled });
+      toast(webhook.enabled ? 'Webhook 已停用' : 'Webhook 已启用', 'success');
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function rotateWebhookSecret(webhook) {
+    var confirmed = await showConfirmDialog({
+      title: '轮换签名密钥',
+      desc: '生成新的签名密钥后，旧密钥立即失效；接收端需要更新为新密钥才能校验后续投递。',
+      rows: [['Webhook', webhook.name], ['当前密钥版本', 'v' + (webhook.secretVersion || 1)]],
+      confirmText: '轮换密钥',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      var result = await api('POST', '/api/console/integrations/webhooks/' + encodeURIComponent(webhook.webhookId) + '/rotate-secret', {});
+      state.integrationReveal = {
+        kind: 'webhook',
+        title: '新的 Webhook 签名密钥（仅显示一次）',
+        value: result.secret,
+        notice: result.secretNotice || '新签名密钥只显示这一次，旧密钥立即失效。'
+      };
+      toast('签名密钥已轮换', 'success');
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  async function testWebhookDelivery(webhook, button) {
+    if (button) button.disabled = true;
+    try {
+      var result = await api('POST', '/api/console/integrations/webhooks/' + encodeURIComponent(webhook.webhookId) + '/test', {});
+      if (result && result.ok) {
+        toast('测试投递成功（HTTP ' + (result.httpStatus || '200') + '）', 'success');
+      } else {
+        toast('测试投递失败：' + ((result && result.errorCode) || '未知错误'), 'error');
+      }
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function deleteWebhook(webhook) {
+    var confirmed = await showConfirmDialog({
+      title: '删除 Webhook',
+      desc: '删除后不再向该地址投递事件；未完成的待投递记录会标记失败。',
+      rows: [['名称', webhook.name], ['地址', webhook.url]],
+      confirmText: '删除 Webhook',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      await api('DELETE', '/api/console/integrations/webhooks/' + encodeURIComponent(webhook.webhookId));
+      if (state.integrationWebhookForm && state.integrationWebhookForm.webhookId === webhook.webhookId) {
+        state.integrationWebhookForm = { webhookId: '', name: '', url: '', eventKinds: [], enabled: true };
+      }
+      toast('Webhook 已删除', 'success');
+      await refreshIntegrations();
+    } catch (err) {
+      toast((err && err.message) || String(err), 'error');
+    }
+  }
+
+  function viewIntegrations() {
+    var wrap = h('div', null, pageHead('系统', '集成', '作用域 API Token 与 Webhook：Token 只保存哈希并按作用域授权集成接口；Webhook 复用宿主与插件自定义事件并签名投递。'));
+    if (state.integrationsError) wrap.appendChild(h('div', { class: 'notice error', text: state.integrationsError }));
+    var data = state.integrations;
+    if (!data) {
+      if (state.routeError) wrap.appendChild(errorStateCard(state.routeError, true));
+      else wrap.appendChild(loadingCard('正在读取集成配置…', 'cards'));
+      return wrap;
+    }
+    var tokenData = data.tokens || {};
+    var webhookData = data.webhooks || {};
+    var scopes = tokenData.scopes || [];
+    var tokens = tokenData.tokens || [];
+    var webhooks = webhookData.webhooks || [];
+    var deliveries = webhookData.deliveries || [];
+    var eventKinds = webhookData.eventKinds || [];
+    var limits = tokenData.limits || {};
+    var webhookLimits = webhookData.limits || {};
+
+    if (state.integrationReveal) {
+      var reveal = state.integrationReveal;
+      wrap.appendChild(h('section', { class: 'card integration-reveal' },
+        h('div', { class: 'item-title-row' },
+          h('h2', { class: 'card-title', text: reveal.title }),
+          h('span', { class: 'badge warn', text: '仅显示一次' })
+        ),
+        h('p', { class: 'card-desc', text: reveal.notice || '' }),
+        snippetBlock(reveal.kind === 'token' ? 'API Token' : 'Webhook 签名密钥', reveal.value),
+        h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '关闭后无法再次查看，只能重新创建或轮换。' }),
+          h('span', { class: 'spacer' }),
+          h('button', { class: 'btn btn-sm', type: 'button', text: '我已保存，关闭提示', onclick: function () { state.integrationReveal = null; render(); } })
+        )
+      ));
+    }
+
+    // Token 创建表单
+    var tokenForm = state.integrationTokenForm || { name: '', scopes: ['events.read'], expiresInSecs: 86400 };
+    var tokenNameInput = h('input', { class: 'input', id: 'integration-token-name', type: 'text', maxlength: 60, placeholder: '例如：CI 部署 / 监控同步', autocomplete: 'off' });
+    tokenNameInput.value = tokenForm.name || '';
+    var tokenScopeInputs = [];
+    var scopeBox = h('div', { class: 'integration-scopes' });
+    scopes.forEach(function (scope) {
+      var input = h('input', { type: 'checkbox', value: scope.id });
+      input.checked = (tokenForm.scopes || []).indexOf(scope.id) !== -1;
+      tokenScopeInputs.push(input);
+      scopeBox.appendChild(h('label', { class: 'check' },
+        input,
+        h('span', null, h('strong', { class: 'mono', text: scope.id }), ' · ' + (scope.description || integrationScopeLabel(scope.id)))
+      ));
+    });
+    var ttlSelect = h('select', { class: 'select', id: 'integration-token-ttl' });
+    [
+      ['3600', '1 小时'],
+      ['86400', '24 小时'],
+      ['2592000', '30 天'],
+      ['7776000', '90 天'],
+      ['31536000', '365 天']
+    ].forEach(function (item) {
+      var option = h('option', { value: item[0], text: item[1] });
+      if (String(tokenForm.expiresInSecs || 86400) === item[0]) option.selected = true;
+      ttlSelect.appendChild(option);
+    });
+    var tokenSubmit = h('button', { class: 'btn primary', type: 'submit', text: '创建 API Token' });
+    var tokenCreateForm = h('form', {
+      class: 'tool-form',
+      onsubmit: function (event) {
+        event.preventDefault();
+        createApiToken(tokenNameInput, tokenScopeInputs, ttlSelect, tokenSubmit);
+      }
+    },
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'integration-token-name', text: '令牌名称' }),
+          tokenNameInput
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'integration-token-ttl', text: '有效期' }),
+          ttlSelect
+        )
+      ),
+      h('div', { class: 'field' },
+        h('label', { text: '作用域（最小授权）' }),
+        scopeBox,
+        h('span', { class: 'help', text: '固定白名单，不支持通配符；令牌无法访问控制台管理接口，也不能替代登录会话或 MCP 令牌。' })
+      ),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '最多 ' + (limits.maxTokens || 32) + ' 个活跃令牌；明文只显示一次，服务端仅保存哈希。' }),
+        h('span', { class: 'spacer' }),
+        tokenSubmit
+      )
+    );
+
+    var tokenCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: 'API Token' }),
+        h('span', { class: 'badge muted', text: tokens.length + ' 个' })
+      ),
+      h('p', { class: 'card-desc', text: '用于服务端集成接口 Bearer 鉴权（Authorization: Bearer hpat_…）；按作用域授权 events.read / webhooks.read / tokens.read，可设过期时间并即时撤销。' }),
+      tokenCreateForm
+    );
+    if (!tokens.length) {
+      tokenCard.appendChild(h('div', { class: 'empty', text: '尚未创建 API Token。' }));
+    } else {
+      var tokenBody = h('tbody');
+      tokens.forEach(function (token) {
+        var info = integrationTokenStatus(token.status);
+        var actions = h('td', null);
+        if (token.status === 'active') {
+          actions.appendChild(h('button', { class: 'btn btn-sm danger', type: 'button', text: '撤销', onclick: function () { revokeApiToken(token); } }));
+        } else {
+          actions.appendChild(h('span', { class: 'item-meta', text: '—' }));
+        }
+        tokenBody.appendChild(h('tr', null,
+          h('td', null,
+            h('div', { text: token.name || '—' }),
+            h('div', { class: 'item-meta mono', text: 'hpat_…' + (token.tokenHint || '') })
+          ),
+          h('td', null, (token.scopes || []).map(function (scope) {
+            return h('span', { class: 'badge mono', text: scope });
+          })),
+          h('td', null, h('span', { class: 'badge ' + info[1], text: info[0] })),
+          h('td', { class: 'mono', text: formatTimestamp(token.createdAtMs) }),
+          h('td', { class: 'mono', text: formatTimestamp(token.expiresAtMs) }),
+          h('td', { class: 'mono', text: token.lastUsedAtMs ? formatTimestamp(token.lastUsedAtMs) : '从未使用' }),
+          actions
+        ));
+      });
+      tokenCard.appendChild(h('div', { class: 'table-wrap' },
+        h('table', { class: 'facts' },
+          h('thead', null, h('tr', null,
+            h('th', { text: '名称 / 提示' }), h('th', { text: '作用域' }), h('th', { text: '状态' }),
+            h('th', { text: '创建时间' }), h('th', { text: '到期时间' }), h('th', { text: '最近使用' }), h('th', { text: '操作' })
+          )),
+          tokenBody
+        )
+      ));
+    }
+    wrap.appendChild(tokenCard);
+
+    // Webhook 创建 / 编辑表单
+    var formState = integrationFormState();
+    var editing = !!formState.webhookId;
+    var whNameInput = h('input', { class: 'input', id: 'integration-webhook-name', type: 'text', maxlength: 60, placeholder: '例如：发布流水线通知', autocomplete: 'off' });
+    whNameInput.value = formState.name || '';
+    var whUrlInput = h('input', { class: 'input', id: 'integration-webhook-url', type: 'url', maxlength: 300, placeholder: 'https://hooks.example.com/hivepost 或 http://127.0.0.1:…', autocomplete: 'off', spellcheck: 'false' });
+    whUrlInput.value = formState.url || '';
+    var whKindInputs = [];
+    var whKindsBox = h('div', { class: 'integration-scopes' });
+    eventKinds.forEach(function (item) {
+      var input = h('input', { type: 'checkbox', value: item.kind });
+      input.checked = (formState.eventKinds || []).indexOf(item.kind) !== -1;
+      input.disabled = item.available === false;
+      whKindInputs.push(input);
+      var sourceText = item.source === 'plugin' ? '插件 · ' + (item.pluginName || item.pluginId || '') : '宿主';
+      whKindsBox.appendChild(h('label', { class: 'check' + (item.available === false ? ' is-disabled' : '') },
+        input,
+        h('span', null,
+          h('strong', { class: 'mono', text: item.kind }),
+          ' · ' + (item.title || '') + ' ',
+          h('span', { class: 'badge ' + (item.source === 'plugin' ? 'accent' : 'muted'), text: sourceText })
+        )
+      ));
+    });
+    var whEnabledInput = h('input', { type: 'checkbox' });
+    whEnabledInput.checked = formState.enabled !== false;
+    var whSubmit = h('button', { class: 'btn primary', type: 'submit', text: editing ? '保存 Webhook' : '创建 Webhook' });
+    var whFormFoot = h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '最多 ' + (webhookLimits.maxWebhooks || 16) + ' 个订阅；每条订阅最多 ' + (webhookLimits.maxEventKinds || 16) + ' 个事件类型；失败最多重试 ' + (webhookLimits.maxAttempts || 3) + ' 次。' }),
+      h('span', { class: 'spacer' })
+    );
+    if (editing) {
+      whFormFoot.appendChild(h('button', {
+        class: 'btn ghost btn-sm', type: 'button', text: '取消编辑',
+        onclick: function () {
+          state.integrationWebhookForm = { webhookId: '', name: '', url: '', eventKinds: [], enabled: true };
+          render();
+        }
+      }));
+    }
+    whFormFoot.appendChild(whSubmit);
+    var whForm = h('form', {
+      class: 'tool-form',
+      onsubmit: function (event) {
+        event.preventDefault();
+        submitWebhookForm(formState, whNameInput, whUrlInput, whKindInputs, whEnabledInput, whSubmit);
+      }
+    },
+      h('div', { class: 'field-grid' },
+        h('div', { class: 'field' },
+          h('label', { for: 'integration-webhook-name', text: '名称' }),
+          whNameInput
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'integration-webhook-url', text: '投递地址' }),
+          whUrlInput
+        )
+      ),
+      h('div', { class: 'field' },
+        h('label', { text: '订阅事件类型' }),
+        whKindsBox,
+        h('span', { class: 'help', text: '仅支持 https，或本机回环 http 地址；事件源复用宿主事件白名单与已安装插件的 publishEvents[] 声明。' })
+      ),
+      h('div', { class: 'field' },
+        h('label', { class: 'check' }, whEnabledInput, h('span', { text: '启用订阅' }))
+      ),
+      whFormFoot
+    );
+
+    var webhookCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: editing ? '编辑 Webhook' : 'Webhook' }),
+        h('span', { class: 'badge muted', text: webhooks.length + ' 个订阅 · ' + (webhookData.supportedCount || eventKinds.length) + ' 种事件' })
+      ),
+      h('p', { class: 'card-desc', text: '事件发布后由宿主队列扇出到匹配订阅，请求签名 X-HivePost-Signature = sha256=HMAC_SHA256(secret, "<timestamp>.<body>")，并附带 X-HivePost-Timestamp。' }),
+      whForm
+    );
+    if (!webhooks.length) {
+      webhookCard.appendChild(h('div', { class: 'empty', text: '尚未配置 Webhook 订阅。' }));
+    } else {
+      var whList = h('div', { class: 'item-list' });
+      webhooks.forEach(function (wh) {
+        var lastInfo = wh.lastStatus ? integrationDeliveryStatus(wh.lastStatus) : null;
+        var actions = h('div', { class: 'item-actions' });
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm', type: 'button', text: wh.enabled ? '停用' : '启用',
+          onclick: function () { toggleWebhook(wh); }
+        }));
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm', type: 'button', text: '编辑',
+          onclick: function () {
+            state.integrationWebhookForm = {
+              webhookId: wh.webhookId,
+              name: wh.name || '',
+              url: wh.url || '',
+              eventKinds: (wh.eventKinds || []).slice(),
+              enabled: !!wh.enabled
+            };
+            render();
+          }
+        }));
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm', type: 'button', text: '轮换密钥',
+          onclick: function () { rotateWebhookSecret(wh); }
+        }));
+        var testBtn = h('button', {
+          class: 'btn btn-sm', type: 'button', text: '测试投递',
+          onclick: function () { testWebhookDelivery(wh, testBtn); }
+        });
+        actions.appendChild(testBtn);
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm danger', type: 'button', text: '删除',
+          onclick: function () { deleteWebhook(wh); }
+        }));
+        whList.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-icon', text: (wh.name || 'W').charAt(0) }),
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: wh.name || wh.webhookId }),
+              h('span', { class: 'badge ' + (wh.enabled ? 'ok' : 'muted'), text: wh.enabled ? '已启用' : '已停用' }),
+              h('span', { class: 'badge muted mono', text: 'whsec_…' + (wh.secretHint || '') + ' · v' + (wh.secretVersion || 1) }),
+              lastInfo ? h('span', { class: 'badge ' + lastInfo[1], text: '最近：' + lastInfo[0] }) : null,
+              wh.lastHttpStatus ? h('span', { class: 'badge muted mono', text: 'HTTP ' + wh.lastHttpStatus }) : null
+            ),
+            h('p', { class: 'item-desc mono integration-url', text: wh.url || '' }),
+            h('div', { class: 'item-meta' },
+              (wh.eventKinds || []).map(function (kind) {
+                return h('span', { class: 'badge mono', text: kind });
+              })
+            ),
+            h('p', { class: 'help', text: '待投递 ' + (wh.pendingCount || 0) + ' · 失败 ' + (wh.failureCount || 0) + (wh.lastErrorCode ? ' · 最近错误 ' + wh.lastErrorCode : '') + (wh.lastAttemptAtMs ? ' · 最近尝试 ' + formatTimestamp(wh.lastAttemptAtMs) : '') })
+          ),
+          actions
+        ));
+      });
+      webhookCard.appendChild(whList);
+    }
+    webhookCard.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '投递记录只保存元信息、状态码、错误码与载荷摘要，不保存载荷与响应正文。' }),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn btn-sm', type: 'button', text: '刷新集成', onclick: refreshIntegrations })
+    ));
+    wrap.appendChild(webhookCard);
+
+    // 最近投递
+    var deliveryCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: 'Webhook 最近投递' }),
+        h('span', { class: 'badge muted', text: deliveries.length + ' 条' })
+      ),
+      h('p', { class: 'card-desc', text: '最新在前，最多 50 条；失败按指数退避最多重试 ' + (webhookLimits.maxAttempts || 3) + ' 次，每订阅 60 秒滑动窗口最多 ' + (webhookLimits.rateLimitMaxAttempts || 20) + ' 次尝试（超出后排队退避）。' })
+    );
+    if (!deliveries.length) {
+      deliveryCard.appendChild(h('div', { class: 'empty', text: '暂无 Webhook 投递记录。' }));
+    } else {
+      var whNames = {};
+      webhooks.forEach(function (wh) { whNames[wh.webhookId] = wh.name || wh.webhookId; });
+      var deliveryBody = h('tbody');
+      deliveries.forEach(function (item) {
+        var info = integrationDeliveryStatus(item.status);
+        var lastAttempt = item.attempts && item.attempts.length ? item.attempts[item.attempts.length - 1] : null;
+        var attemptText = (item.attempt || 0) + ' 次' + (lastAttempt ? ' · ' + lastAttempt.status : '');
+        deliveryBody.appendChild(h('tr', null,
+          h('td', { class: 'mono', text: formatTimestamp(item.createdAtMs) }),
+          h('td', { text: whNames[item.webhookId] || item.webhookId || '—' }),
+          h('td', { class: 'mono', text: item.eventKind || '—' }),
+          h('td', null, h('span', { class: 'badge ' + info[1], text: info[0] })),
+          h('td', { class: 'mono', text: attemptText }),
+          h('td', { class: 'mono', text: item.lastHttpStatus != null ? String(item.lastHttpStatus) : '—' }),
+          h('td', { class: 'mono', text: item.lastErrorCode || '—' }),
+          h('td', { class: 'mono', text: (item.payloadSha256 || '').slice(0, 12) + (item.payloadSha256 ? '… · ' + item.payloadBytes + ' B' : '—') })
+        ));
+      });
+      deliveryCard.appendChild(h('div', { class: 'table-wrap' },
+        h('table', { class: 'facts' },
+          h('thead', null, h('tr', null,
+            h('th', { text: '时间' }), h('th', { text: 'Webhook' }), h('th', { text: '事件' }),
+            h('th', { text: '状态' }), h('th', { text: '尝试' }), h('th', { text: 'HTTP' }),
+            h('th', { text: '错误' }), h('th', { text: '载荷摘要' })
+          )),
+          deliveryBody
+        )
+      ));
+    }
+    wrap.appendChild(deliveryCard);
+
+    // 事件源目录
+    var kindsCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '可用事件源' }),
+        h('span', { class: 'badge muted', text: eventKinds.length + ' 种' })
+      ),
+      h('p', { class: 'card-desc', text: '宿主事件白名单与已安装插件声明的自定义事件（plugin.<插件 id>.<事件 id>）；不可用事件不会出现在可订阅白名单中。' })
+    );
+    if (!eventKinds.length) {
+      kindsCard.appendChild(h('div', { class: 'empty', text: '暂无可用事件类型。' }));
+    } else {
+      var kindsList = h('div', { class: 'item-list' });
+      eventKinds.forEach(function (item) {
+        kindsList.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title mono', text: item.kind }),
+              h('span', { class: 'badge ' + (item.source === 'plugin' ? 'accent' : 'muted'), text: item.source === 'plugin' ? '插件 · ' + (item.pluginName || item.pluginId || '') : '宿主' }),
+              item.source === 'plugin'
+                ? h('span', { class: 'badge ' + (item.available === false ? 'muted' : 'ok'), text: item.available === false ? '不可用' : '可用' })
+                : null
+            ),
+            item.title || item.purpose ? h('p', { class: 'item-desc', text: (item.title || '') + (item.purpose ? ' · ' + item.purpose : '') }) : null
+          )
+        ));
+      });
+      kindsCard.appendChild(kindsList);
+    }
+    wrap.appendChild(kindsCard);
+
+    // 集成接口说明
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '集成接口（Bearer Token）' }),
+      h('p', { class: 'card-desc', text: '仅接受 Authorization: Bearer hpat_…，不使用 Cookie 会话、不要求 CSRF；响应带 Cache-Control: no-store，与登录会话、MCP 令牌完全隔离。' }),
+      snippetBlock('示例请求', 'curl -H "Authorization: Bearer hpat_..." https://<你的站点>/api/integrations/v1/events'),
+      h('div', { class: 'item-list' },
+        h('div', { class: 'item' }, h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' }, h('h3', { class: 'item-title mono', text: 'GET /api/integrations/v1/events' }), h('span', { class: 'badge mono', text: 'events.read' })),
+          h('p', { class: 'item-desc', text: '读取事件总线最近 50 条记录与事件源目录。' })
+        )),
+        h('div', { class: 'item' }, h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' }, h('h3', { class: 'item-title mono', text: 'GET /api/integrations/v1/webhooks' }), h('span', { class: 'badge mono', text: 'webhooks.read' })),
+          h('p', { class: 'item-desc', text: '读取 Webhook 订阅配置与事件源目录（不返回密钥）。' })
+        )),
+        h('div', { class: 'item' }, h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' }, h('h3', { class: 'item-title mono', text: 'GET /api/integrations/v1/webhooks/deliveries' }), h('span', { class: 'badge mono', text: 'webhooks.read' })),
+          h('p', { class: 'item-desc', text: '读取最近 50 条 Webhook 投递记录（仅元信息与载荷摘要）。' })
+        )),
+        h('div', { class: 'item' }, h('div', { class: 'item-body' },
+          h('div', { class: 'item-title-row' }, h('h3', { class: 'item-title mono', text: 'GET /api/integrations/v1/tokens' }), h('span', { class: 'badge mono', text: 'tokens.read' })),
+          h('p', { class: 'item-desc', text: '读取当前 Bearer 令牌的元信息（状态、作用域、到期与最近使用时间）。' })
+        ))
+      )
+    ));
+
     return wrap;
   }
 
