@@ -981,6 +981,37 @@ impl BlockRegistry {
         }
     }
 
+    /// 规范化节点转为控制台/持久化使用的扁平 wire 形状（类型别名 + 平铺 props + schemaVersion）。
+    pub fn node_to_wire_json(&self, node: &BlockNode) -> Value {
+        let type_name = self
+            .plugin_block_by_key(&node.r#type)
+            .map(|def| def.key.clone())
+            .or_else(|| {
+                self.definition_by_key(&node.r#type)
+                    .and_then(|def| def.aliases.first().copied())
+                    .map(str::to_string)
+            })
+            .unwrap_or_else(|| node.r#type.clone());
+        let mut obj = Map::new();
+        obj.insert("type".into(), Value::String(type_name));
+        obj.insert("schemaVersion".into(), Value::from(node.schema_version));
+        for (key, value) in &node.props {
+            obj.insert(key.clone(), value.clone());
+        }
+        if !node.children.is_empty() {
+            obj.insert(
+                "children".into(),
+                Value::Array(
+                    node.children
+                        .iter()
+                        .map(|child| self.node_to_wire_json(child))
+                        .collect(),
+                ),
+            );
+        }
+        Value::Object(obj)
+    }
+
     /// 严格解析单个块（fail-closed）：未知类型、非法 props、子节点违规、版本超前均拒绝。
     pub fn parse_node(
         &self,

@@ -2236,6 +2236,10 @@ mod tests {
             ".agent-rename-form",
             ".agent-run-detail",
             ".agent-context-list",
+            ".content-blocks",
+            ".content-block",
+            ".content-preview-doc",
+            ".content-preview-issue",
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
@@ -2308,7 +2312,13 @@ mod tests {
             "agent-conv-search",
             "agent-conv-status",
             "pluginBlocksBox",
-            ":::plugin/",
+            "renderContentBlockCard",
+            "renderContentBlocks",
+            "createContentBlock",
+            "/api/console/content/preview",
+            "content-preview-doc",
+            "content-block-add",
+            "pluginBlocks",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2379,6 +2389,12 @@ mod tests {
             "'模型调用 {n} 次': 'Model calls: {n}'",
             "'输入 {p} · 输出 {c} · 总计 {t} Token': 'Prompt {p} · Completion {c} · Total {t} tokens'",
             "'自定义块': 'Custom blocks'",
+            "'正文区块': 'Body blocks'",
+            "'添加区块': 'Add block'",
+            "'预览 / 校验': 'Preview / validate'",
+            "'校验通过，共 {n} 个区块': 'Validated: {n} blocks'",
+            "'校验未通过，共 {n} 个问题': 'Validation failed: {n} issues'",
+            "'插件自定义块': 'Plugin custom blocks'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

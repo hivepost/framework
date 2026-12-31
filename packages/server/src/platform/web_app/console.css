@@ -773,6 +773,44 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
 .content-insert-image .select { min-width: 130px; max-width: 200px; }
 .content-insert-image .input { flex: 1; min-width: 90px; }
 
+/* 内容块编辑器（结构化区块 + 插件块字段表单 + 预览 / 校验） */
+.content-blocks { display: flex; flex-direction: column; gap: var(--space-5); margin-top: var(--space-5); }
+.content-blocks-empty { margin: 0; padding: var(--space-8); border: 1px dashed var(--line-strong); border-radius: var(--radius-sm); text-align: center; }
+.content-block { display: flex; flex-direction: column; gap: var(--space-5); padding: var(--space-6); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-subtle); }
+.content-block-head { display: flex; align-items: center; justify-content: space-between; gap: var(--space-4); flex-wrap: wrap; }
+.content-block-title { font-size: var(--text-sm); font-weight: var(--weight-semibold); color: var(--ink); }
+.content-block-actions { display: flex; align-items: center; gap: var(--space-2); flex-wrap: wrap; }
+.content-block-fields { display: flex; flex-direction: column; gap: var(--space-4); }
+.content-block-row { display: flex; align-items: flex-start; gap: var(--space-4); flex-wrap: wrap; }
+.content-block-row .content-block-field { flex: 1; min-width: 150px; }
+.content-block-field { margin: 0; }
+.content-block-check { margin: 0; }
+.content-block-textarea { min-height: 78px; font-family: var(--font); font-size: var(--text-base); }
+.content-block-code { font-family: var(--mono); }
+.content-block-unknown { margin: 0; color: var(--danger); }
+.content-block-add { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; margin-top: var(--space-5); }
+.content-block-add .select { min-width: 190px; }
+.content-preview-head { display: flex; align-items: center; gap: var(--space-4); flex-wrap: wrap; margin-top: var(--space-5); }
+.content-preview-status { margin: 0; }
+.content-preview-issues { display: flex; flex-direction: column; gap: var(--space-2); margin-top: var(--space-4); }
+.content-preview-issue { margin: 0; padding: var(--space-3) var(--space-4); border: 1px solid var(--danger); border-radius: var(--radius-xs); background: var(--danger-soft); color: var(--danger); font-size: var(--text-sm); }
+.content-preview-doc { margin-top: var(--space-4); padding: var(--space-8); border: 1px solid var(--line); border-radius: var(--radius-sm); background: var(--bg-elev); max-height: 360px; overflow: auto; }
+.content-preview-doc:empty { display: none; }
+.content-preview-doc .hp-page-title { margin: 0 0 var(--space-4); font-size: var(--text-2xl); font-weight: var(--weight-bold); }
+.content-preview-doc .hp-page-lead { margin: 0 0 var(--space-5); color: var(--ink-2); }
+.content-preview-doc .hp-block-heading { margin: var(--space-5) 0 var(--space-3); font-size: var(--text-xl); }
+.content-preview-doc .hp-paragraph { margin: 0 0 var(--space-4); line-height: var(--leading-relaxed); white-space: pre-line; }
+.content-preview-doc .hp-list { margin: 0 0 var(--space-4); padding-left: 20px; line-height: var(--leading-relaxed); }
+.content-preview-doc .hp-quote { margin: 0 0 var(--space-4); padding: var(--space-4) var(--space-7); border-left: 3px solid var(--accent); background: var(--accent-soft); }
+.content-preview-doc .hp-code { margin: 0 0 var(--space-4); padding: var(--space-5); border-radius: var(--radius-xs); background: var(--bg-subtle); font-family: var(--mono); font-size: var(--text-sm); overflow: auto; }
+.content-preview-doc .hp-note { margin: 0 0 var(--space-4); padding: var(--space-5); border-left: 3px solid var(--warn); background: var(--warn-soft); }
+.content-preview-doc .hp-figure { margin: 0 0 var(--space-4); }
+.content-preview-doc .hp-image { max-width: 100%; height: auto; border-radius: var(--radius-xs); }
+.content-preview-doc .hp-caption { color: var(--ink-3); font-size: var(--text-sm); }
+.content-preview-doc .hp-plugin-block { margin: 0 0 var(--space-4); padding: var(--space-5); border: 1px solid var(--line); border-radius: var(--radius-xs); background: var(--bg-subtle); }
+.content-preview-doc .hp-plugin-field { margin: 0 0 var(--space-2); }
+.content-preview-doc .hp-plugin-field-label { margin-right: var(--space-3); color: var(--ink-3); }
+
 /* 统一骨架屏与加载/错误态 */
 .sr-only {
   position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px;

@@ -401,6 +401,11 @@ pub(crate) fn render_page_document(page: &PublicPageDocument, registry: &BlockRe
     out
 }
 
+/// 控制台内容预览：只渲染页面标题与正文块片段（不套主题外壳），全部由统一渲染器转义。
+pub fn render_page_preview(page: &PublicPageDocument, registry: &BlockRegistry) -> String {
+    render_page_document(page, registry)
+}
+
 /// 服务端渲染公开只读页：主题外壳 + 页面文档，全部文本 HTML 转义，输出独立 HTML 文档。
 pub fn render_public_page(ctx: &PublicRenderContext<'_>) -> String {
     let mut vars: Vec<(String, String)> = vec![

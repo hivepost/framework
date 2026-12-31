@@ -1960,6 +1960,11 @@
     return wrap;
   }
 
+  function cloneContentBlocks(raw) {
+    if (!Array.isArray(raw)) return [];
+    try { return JSON.parse(JSON.stringify(raw)); } catch (_) { return []; }
+  }
+
   function openContentEditor(entryId) {
     var data = state.content;
     if (!data) return;
@@ -1974,14 +1979,14 @@
         title: entry.title || '',
         slug: entry.slug || '',
         excerpt: entry.excerpt || '',
-        body: entry.body || '',
+        blocks: cloneContentBlocks(entry.blocks),
         fields: entry.fields || {},
         termIds: entry.termIds || [],
         featuredMediaId: entry.featuredMediaId || '',
         status: entry.status || 'draft'
       } : {
         typeKey: (state.contentFilters.type && contentTypeByKey(types, state.contentFilters.type)) ? state.contentFilters.type : types[0].key,
-        title: '', slug: '', excerpt: '', body: '', fields: {}, termIds: [], featuredMediaId: '', status: 'draft'
+        title: '', slug: '', excerpt: '', blocks: [], fields: {}, termIds: [], featuredMediaId: '', status: 'draft'
       };
       var slugTouched = !!entry;
       var backdrop = h('div', { class: 'modal-backdrop', role: 'presentation' });
@@ -2012,8 +2017,6 @@
       });
       var excerptInput = h('textarea', { class: 'input textarea content-excerpt-input', id: 'content-excerpt', maxlength: 300, placeholder: '显示在列表卡片与页面描述中（最多 300 字符）' });
       excerptInput.value = draft.excerpt;
-      var bodyInput = h('textarea', { class: 'input textarea content-body-input', id: 'content-body', placeholder: '输入正文；支持 ## 标题、> 引用、- 列表、1. 有序列表、``` 代码块' });
-      bodyInput.value = draft.body;
       var fieldsBox = h('div', { class: 'content-fields-box' });
       var fieldInputs = [];
 
@@ -2091,6 +2094,230 @@
         });
       }
 
+      var pluginBlocks = data.pluginBlocks || [];
+      var draftBlocks = draft.blocks;
+      var coreBlockDefs = [
+        { type: 'paragraph', label: '段落' },
+        { type: 'heading', label: '标题' },
+        { type: 'list', label: '列表' },
+        { type: 'quote', label: '引用' },
+        { type: 'code', label: '代码块' },
+        { type: 'image', label: '图片' },
+        { type: 'note', label: '提示框' }
+      ];
+      function findPluginBlockDef(type) {
+        for (var p = 0; p < pluginBlocks.length; p++) {
+          if (pluginBlocks[p].key === type) return pluginBlocks[p];
+        }
+        return null;
+      }
+      function contentBlockLabel(type) {
+        for (var c = 0; c < coreBlockDefs.length; c++) {
+          if (coreBlockDefs[c].type === type) return coreBlockDefs[c].label;
+        }
+        var pluginDef = findPluginBlockDef(type);
+        if (pluginDef) return pluginDef.title + '（' + pluginDef.key + '）';
+        return type || '未知区块';
+      }
+      function createContentBlock(type) {
+        if (type === 'heading') return { type: 'heading', level: 2, text: '' };
+        if (type === 'list') return { type: 'list', ordered: false, items: [] };
+        if (type === 'quote') return { type: 'quote', text: '' };
+        if (type === 'code') return { type: 'code', language: '', text: '' };
+        if (type === 'note') return { type: 'note', text: '' };
+        if (type === 'image') return { type: 'image', sha256: mediaImages[0] ? mediaImages[0].sha256 : '', alt: '' };
+        if (type.indexOf('plugin/') === 0) return { type: type, schemaVersion: 1 };
+        return { type: 'paragraph', text: '' };
+      }
+      var blocksBox = h('div', { class: 'content-blocks', id: 'content-blocks' });
+      var previewIssues = h('div', { class: 'content-preview-issues' });
+      var previewDoc = h('div', { class: 'content-preview-doc' });
+      var previewStatus = h('p', { class: 'help content-preview-status', text: '尚未预览。点击「预览 / 校验」由服务端按块注册表校验并渲染。' });
+      var addBlockType = h('select', { class: 'select', id: 'content-add-block', 'aria-label': '选择要添加的区块类型' });
+      var coreGroup = h('optgroup', { label: '核心区块' });
+      coreBlockDefs.forEach(function (item) {
+        coreGroup.appendChild(h('option', { value: item.type, text: item.label }));
+      });
+      addBlockType.appendChild(coreGroup);
+      if (pluginBlocks.length) {
+        var pluginGroup = h('optgroup', { label: '插件自定义块' });
+        pluginBlocks.forEach(function (def) {
+          pluginGroup.appendChild(h('option', { value: def.key, text: def.title + '（' + def.key + '）' }));
+        });
+        addBlockType.appendChild(pluginGroup);
+      }
+      function blockFieldRow(labelText, el, helpText) {
+        return h('div', { class: 'field content-block-field' },
+          h('label', null, labelText),
+          el,
+          helpText ? h('span', { class: 'help', text: helpText }) : null);
+      }
+      function renderContentBlockCard(block, index) {
+        var type = block.type || '';
+        var card = h('div', { class: 'content-block', 'data-block-index': String(index), 'data-block-type': type });
+        function moveBy(delta) {
+          var target = index + delta;
+          if (target < 0 || target >= draftBlocks.length) return;
+          var tmp = draftBlocks[target];
+          draftBlocks[target] = draftBlocks[index];
+          draftBlocks[index] = tmp;
+          renderContentBlocks();
+        }
+        card.appendChild(h('div', { class: 'content-block-head' },
+          h('span', { class: 'content-block-title', text: '区块 ' + (index + 1) + ' · ' + contentBlockLabel(type) }),
+          h('div', { class: 'content-block-actions' },
+            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '上移', disabled: index === 0 ? true : null, onclick: function () { moveBy(-1); } }),
+            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '下移', disabled: index === draftBlocks.length - 1 ? true : null, onclick: function () { moveBy(1); } }),
+            h('button', { class: 'btn ghost btn-sm', type: 'button', text: '删除', onclick: function () { draftBlocks.splice(index, 1); renderContentBlocks(); } }))));
+        var fields = h('div', { class: 'content-block-fields' });
+        if (type === 'heading') {
+          var levelSel = h('select', { class: 'select' },
+            h('option', { value: '2', text: '二级标题（##）' }),
+            h('option', { value: '3', text: '三级标题（###）' }));
+          levelSel.value = block.level === 3 ? '3' : '2';
+          levelSel.addEventListener('change', function () { block.level = Number(levelSel.value) || 2; });
+          var headingInput = h('input', { class: 'input', maxlength: 160, placeholder: '最多 160 字符' });
+          headingInput.value = block.text || '';
+          headingInput.addEventListener('input', function () { block.text = headingInput.value; });
+          fields.appendChild(h('div', { class: 'content-block-row' },
+            blockFieldRow('级别', levelSel),
+            blockFieldRow('标题文本', headingInput)));
+        } else if (type === 'paragraph' || type === 'quote' || type === 'note') {
+          var limits = type === 'paragraph' ? 2000 : (type === 'quote' ? 1000 : 500);
+          var textArea = h('textarea', { class: 'input textarea content-block-textarea', rows: '4', maxlength: limits, placeholder: '最多 ' + limits + ' 字符' });
+          textArea.value = block.text || '';
+          textArea.addEventListener('input', function () { block.text = textArea.value; });
+          fields.appendChild(blockFieldRow(type === 'quote' ? '引用内容' : (type === 'note' ? '提示内容' : '段落内容'), textArea));
+        } else if (type === 'list') {
+          var orderCheck = h('input', { type: 'checkbox' });
+          orderCheck.checked = !!block.ordered;
+          orderCheck.addEventListener('change', function () { block.ordered = orderCheck.checked; });
+          var itemsArea = h('textarea', { class: 'input textarea content-block-textarea', rows: '4', placeholder: '每行一个列表项（最多 50 项，每项最多 300 字符）' });
+          itemsArea.value = (block.items || []).join('\n');
+          itemsArea.addEventListener('input', function () {
+            block.items = itemsArea.value.split('\n').map(function (line) { return line.trim(); }).filter(function (line) { return line.length > 0; });
+          });
+          fields.appendChild(h('label', { class: 'field-inline content-block-check' }, orderCheck, document.createTextNode('有序列表')));
+          fields.appendChild(blockFieldRow('列表项', itemsArea, '每行一个列表项；空行会被忽略。'));
+        } else if (type === 'code') {
+          var langInput = h('input', { class: 'input', maxlength: 20, placeholder: '可选，如 rust / js' });
+          langInput.value = block.language || '';
+          langInput.addEventListener('input', function () {
+            var trimmed = langInput.value.trim();
+            if (trimmed) block.language = trimmed; else delete block.language;
+          });
+          var codeArea = h('textarea', { class: 'input textarea content-block-textarea content-block-code', rows: '7', maxlength: 8000, placeholder: '最多 8000 字符' });
+          codeArea.value = block.text || '';
+          codeArea.addEventListener('input', function () { block.text = codeArea.value; });
+          fields.appendChild(blockFieldRow('语言标记', langInput));
+          fields.appendChild(blockFieldRow('代码内容', codeArea));
+        } else if (type === 'image') {
+          var imageSel = h('select', { class: 'select' });
+          if (!mediaImages.length) imageSel.appendChild(h('option', { value: '', text: '暂无图片，请先到媒体页上传' }));
+          mediaImages.forEach(function (m) {
+            imageSel.appendChild(h('option', { value: m.sha256, text: m.filename + '（' + m.sha256.slice(0, 8) + '…）' }));
+          });
+          if (block.sha256 && !mediaImages.some(function (m) { return m.sha256 === block.sha256; })) {
+            imageSel.appendChild(h('option', { value: block.sha256, text: '当前图片（' + block.sha256.slice(0, 8) + '…）' }));
+          }
+          imageSel.value = block.sha256 || (mediaImages[0] ? mediaImages[0].sha256 : '');
+          if (!block.sha256 && imageSel.value) block.sha256 = imageSel.value;
+          imageSel.addEventListener('change', function () { block.sha256 = imageSel.value; });
+          var altInput = h('input', { class: 'input', maxlength: 120, placeholder: '图片 alt（最多 120 字符）' });
+          altInput.value = block.alt || '';
+          altInput.addEventListener('input', function () { block.alt = altInput.value; });
+          if (typeof block.alt !== 'string') block.alt = '';
+          fields.appendChild(blockFieldRow('图片', imageSel));
+          fields.appendChild(blockFieldRow('Alt 文本', altInput));
+        } else if (type.indexOf('plugin/') === 0) {
+          var pluginDef = findPluginBlockDef(type);
+          if (pluginDef) {
+            fields.appendChild(h('p', { class: 'help', text: pluginDef.title + ' — ' + pluginDef.purpose }));
+            (pluginDef.fields || []).forEach(function (field) {
+              var maxChars = field.maxChars || 2000;
+              var ctrl;
+              if (field.multiline) {
+                ctrl = h('textarea', { class: 'input textarea content-block-textarea', rows: '3', maxlength: maxChars, placeholder: '最多 ' + maxChars + ' 字符' });
+              } else {
+                ctrl = h('input', { class: 'input', maxlength: maxChars, placeholder: '最多 ' + maxChars + ' 字符' });
+              }
+              ctrl.value = block[field.name] == null ? '' : String(block[field.name]);
+              ctrl.addEventListener('input', function () {
+                if (ctrl.value === '') delete block[field.name];
+                else block[field.name] = ctrl.value;
+              });
+              fields.appendChild(blockFieldRow((field.label || field.name) + (field.required ? ' *' : ''), ctrl, '字段键：' + field.name + (field.required ? ' · 必填' : '')));
+            });
+          } else {
+            fields.appendChild(h('p', { class: 'help content-block-unknown', text: '未知或未启用插件的区块类型：' + type + '。保存前请删除该区块或重新启用对应插件。' }));
+          }
+        } else {
+          fields.appendChild(h('p', { class: 'help content-block-unknown', text: '不支持的区块类型：' + (type || '（空）') + '。保存前请删除该区块。' }));
+        }
+        card.appendChild(fields);
+        return card;
+      }
+      function renderContentBlocks() {
+        clear(blocksBox);
+        if (!draftBlocks.length) {
+          blocksBox.appendChild(h('p', { class: 'help content-blocks-empty', text: '还没有正文区块，从下方选择类型并添加。' }));
+          return;
+        }
+        draftBlocks.forEach(function (block, index) {
+          blocksBox.appendChild(renderContentBlockCard(block, index));
+        });
+      }
+      renderContentBlocks();
+      blocksBox.addEventListener('input', function () {
+        previewStatus.textContent = '内容已修改，请重新预览 / 校验。';
+      });
+      blocksBox.addEventListener('change', function () {
+        previewStatus.textContent = '内容已修改，请重新预览 / 校验。';
+      });
+      var addBlockBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: '添加区块',
+        onclick: function () {
+          draftBlocks.push(createContentBlock(addBlockType.value));
+          renderContentBlocks();
+          previewStatus.textContent = '内容已修改，请重新预览 / 校验。';
+        }
+      });
+      var previewBtn = h('button', {
+        class: 'btn btn-sm', type: 'button', text: '预览 / 校验',
+        onclick: function () {
+          previewBtn.disabled = true;
+          previewBtn.textContent = '正在校验…';
+          previewStatus.textContent = '正在由服务端校验并渲染预览…';
+          clear(previewIssues);
+          clear(previewDoc);
+          function finishPreview() {
+            previewBtn.disabled = false;
+            previewBtn.textContent = '预览 / 校验';
+          }
+          api('POST', '/api/console/content/preview', {
+            title: titleInput.value.trim() || '内容预览',
+            description: excerptInput.value.trim(),
+            blocks: draftBlocks
+          }).then(function (res) {
+            clear(previewIssues);
+            if (res.valid) {
+              previewStatus.textContent = '校验通过，共 ' + ((res.blocks || []).length) + ' 个区块';
+              previewDoc.innerHTML = res.html || '';
+            } else {
+              previewStatus.textContent = '校验未通过，共 ' + ((res.issues || []).length) + ' 个问题';
+              clear(previewDoc);
+              (res.issues || []).forEach(function (issue) {
+                previewIssues.appendChild(h('p', { class: 'content-preview-issue', text: '区块 ' + (Number(issue.index) + 1) + '：' + (issue.message || issue.code) }));
+              });
+            }
+            finishPreview();
+          }).catch(function (err) {
+            previewStatus.textContent = '预览失败：' + ((err && err.message) || String(err));
+            finishPreview();
+          });
+        }
+      });
+
       var errorLine = h('p', { class: 'modal-error', role: 'alert' });
       var saveBtn = h('button', { class: 'btn primary', type: 'button', text: entry ? '保存修改' : '保存内容' });
 
@@ -2115,10 +2342,14 @@
       dialog.appendChild(h('div', { class: 'field' },
         h('label', { for: 'content-excerpt' }, '摘要'),
         excerptInput));
-      dialog.appendChild(h('div', { class: 'field' },
-        h('label', { for: 'content-body' }, '正文'),
-        bodyInput,
-        h('span', { class: 'help', text: '正文支持：## 小标题、### 三级标题、> 引用、- 列表、1. 有序列表、``` 代码块；插件自定义块用 :::plugin/<插件 id>/<块 id> 开始、字段行 name: value、::: 结束；空行分段。全部按纯文本转义渲染。' })));
+      dialog.appendChild(h('div', { class: 'content-editor-section' },
+        h('h3', { class: 'content-editor-subtitle', text: '正文区块' }),
+        h('p', { class: 'help', text: '正文由结构化区块组成：段落、标题、列表、引用、代码块、图片、提示框与插件自定义块表单；可先预览 / 校验，保存时由服务端严格校验并按块注册表渲染。' }),
+        blocksBox,
+        h('div', { class: 'content-block-add' }, addBlockType, addBlockBtn),
+        h('div', { class: 'content-preview-head' }, previewBtn, previewStatus),
+        previewIssues,
+        previewDoc));
       var featuredSel = h('select', { class: 'select', id: 'content-featured' },
         h('option', { value: '', text: '无封面图' }),
         mediaImages.map(function (m) {
@@ -2131,32 +2362,6 @@
       dialog.appendChild(h('div', { class: 'field' },
         h('label', { for: 'content-featured' }, '封面图（可选，用于详情页顶部与 og:image）'),
         featuredSel));
-      var imageInsertSel = h('select', { class: 'select', 'aria-label': '选择要插入的图片' },
-        mediaImages.map(function (m) {
-          return h('option', { value: m.id, text: m.filename });
-        }));
-      var imageInsertAlt = h('input', { class: 'input', maxlength: 120, placeholder: '图片 alt（可选）' });
-      var insertImageBtn = h('button', {
-        class: 'btn btn-sm', type: 'button', text: '插入图片',
-        disabled: mediaImages.length ? null : true,
-        onclick: function () {
-          var chosen = null;
-          for (var i = 0; i < mediaImages.length; i++) {
-            if (mediaImages[i].id === imageInsertSel.value) { chosen = mediaImages[i]; break; }
-          }
-          if (!chosen) return;
-          var alt = imageInsertAlt.value.trim();
-          var snippet = '![' + alt + '](/media/' + chosen.sha256 + ')';
-          bodyInput.value = (bodyInput.value.trim() ? bodyInput.value.replace(/\s+$/, '') + '\n\n' : '') + snippet + '\n';
-          imageInsertAlt.value = '';
-          toast('已插入图片到正文末尾', 'success');
-        }
-      });
-      dialog.appendChild(h('div', { class: 'field content-insert-image' },
-        h('label', null, '插入正文图片'),
-        mediaImages.length
-          ? h('div', { class: 'content-slug-row' }, imageInsertSel, imageInsertAlt, insertImageBtn)
-          : h('span', { class: 'help', text: '还没有可用的图片，请先到「媒体」页上传图片。' })));
       dialog.appendChild(h('div', { class: 'content-editor-section' },
         h('h3', { class: 'content-editor-subtitle', text: '自定义字段' }), fieldsBox));
       dialog.appendChild(h('div', { class: 'content-editor-section' },
@@ -2173,7 +2378,7 @@
           title: titleInput.value.trim(),
           slug: slugInput.value.trim(),
           excerpt: excerptInput.value.trim(),
-          body: bodyInput.value,
+          blocks: draftBlocks,
           fields: {},
           termIds: [],
           featuredMediaId: featuredSel.value || null,

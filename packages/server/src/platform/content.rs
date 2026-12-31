@@ -18,7 +18,8 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
-use hivepost_host::blocks::{BlockContext, BlockRegistry};
+use hivepost_host::blocks::{BlockContext, BlockNode, BlockRegistry};
+use hivepost_host::public_page::{render_page_preview, PublicPageDocument};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -485,6 +486,32 @@ fn flush_paragraph(
     push_block(blocks, json!({ "type": "paragraph", "text": text }))
 }
 
+/// 校验并规范化控制台结构化块编辑器的 `blocks` 数组（扁平 wire 形状，持久化 schemaVersion）。
+fn normalize_structured_blocks(
+    items: &[Value],
+    block_registry: &BlockRegistry,
+) -> Result<Vec<Value>, ContentError> {
+    if items.len() > MAX_BODY_BLOCKS {
+        return Err(ContentError::bad_request(
+            "content.body",
+            format!("正文区块最多 {MAX_BODY_BLOCKS} 个"),
+        ));
+    }
+    let mut blocks = Vec::with_capacity(items.len());
+    for (index, item) in items.iter().enumerate() {
+        let node = block_registry
+            .parse_node(BlockContext::Document, item, &format!("正文区块[{index}]"))
+            .map_err(|error| {
+                ContentError::bad_request(
+                    "content.body",
+                    format!("正文区块[{}]不合法：{}", index, error.message),
+                )
+            })?;
+        blocks.push(block_registry.node_to_wire_json(&node));
+    }
+    Ok(blocks)
+}
+
 /// 把控制台编辑的轻量标记正文解析为受控结构化区块：
 /// `## ` / `### ` 标题、`> ` 引用、`- ` / `1. ` 列表、``` 代码块、空行分段、其余为段落。
 fn parse_body_blocks(raw: &str) -> Result<Vec<Value>, ContentError> {
@@ -832,6 +859,8 @@ struct EntryWriteRequest {
     #[serde(default)]
     body: String,
     #[serde(default)]
+    blocks: Option<Vec<Value>>,
+    #[serde(default)]
     fields: Map<String, Value>,
     #[serde(default)]
     term_ids: Vec<String>,
@@ -849,6 +878,17 @@ fn default_status() -> String {
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 struct EntryStatusRequest {
     status: String,
+}
+
+#[derive(Clone, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PreviewRequest {
+    #[serde(default)]
+    title: String,
+    #[serde(default)]
+    description: String,
+    #[serde(default)]
+    blocks: Vec<Value>,
 }
 
 #[derive(Clone, Deserialize)]
@@ -1061,6 +1101,7 @@ pub fn console_routes() -> Router<PlatformWebState> {
     Router::new()
         .route("/api/console/content", get(content_overview))
         .route("/api/console/content/entries", post(entry_create))
+        .route("/api/console/content/preview", post(content_preview))
         .route(
             "/api/console/content/entries/{entry_id}",
             get(entry_get).post(entry_update).delete(entry_delete),
@@ -1112,9 +1153,31 @@ async fn content_overview(
     if !type_filter.is_empty() && !is_valid_type_key(&type_filter) {
         return ContentError::bad_request("content.type", "内容类型筛选值非法").into_response();
     }
+    let block_registry = super::plugin_blocks::registry_for_state(&state);
+    let plugin_blocks: Vec<Value> = block_registry
+        .plugin_blocks()
+        .iter()
+        .map(|def| {
+            json!({
+                "key": def.key,
+                "pluginId": def.plugin_id,
+                "id": def.id,
+                "title": def.title,
+                "purpose": def.purpose,
+                "fields": def.fields.iter().map(|field| json!({
+                    "name": field.name,
+                    "label": field.label,
+                    "required": field.required,
+                    "maxChars": field.max_chars,
+                    "multiline": field.multiline,
+                })).collect::<Vec<_>>(),
+            })
+        })
+        .collect();
     let outcome = state
         .db
         .run(move |client| {
+            let plugin_blocks = plugin_blocks.clone();
             let type_filter = type_filter.clone();
             let status_filter = status_filter.clone();
             let search = search.clone();
@@ -1208,6 +1271,7 @@ async fn content_overview(
                     "terms": terms,
                     "entries": { "items": entries, "total": entries.len(), "limit": MAX_CONSOLE_ENTRIES },
                     "mediaImages": media_images,
+                    "pluginBlocks": plugin_blocks,
                 })))
             })
         })
@@ -1222,6 +1286,124 @@ async fn content_overview(
         )
         .into_response(),
     }
+}
+
+async fn content_preview(State(state): State<PlatformWebState>, body: Bytes) -> Response {
+    let request: PreviewRequest = match parse_request(&body) {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let title = if request.title.trim().is_empty() {
+        "内容预览".to_string()
+    } else {
+        match clean_text(&request.title, "标题", 1, MAX_TITLE_CHARS, false) {
+            Ok(value) => value,
+            Err(error) => return error.into_response(),
+        }
+    };
+    let description = if request.description.trim().is_empty() {
+        None
+    } else {
+        match clean_text(&request.description, "摘要", 1, MAX_EXCERPT_CHARS, true) {
+            Ok(value) => Some(value),
+            Err(error) => return error.into_response(),
+        }
+    };
+    let block_registry = super::plugin_blocks::registry_for_state(&state);
+    let mut issues: Vec<Value> = Vec::new();
+    if request.blocks.len() > MAX_BODY_BLOCKS {
+        issues.push(json!({
+            "index": MAX_BODY_BLOCKS,
+            "code": "content.body",
+            "message": format!("正文区块最多 {MAX_BODY_BLOCKS} 个"),
+        }));
+    }
+    let mut normalized_blocks: Vec<Value> = Vec::new();
+    let mut nodes: Vec<BlockNode> = Vec::new();
+    let mut image_checks: Vec<(usize, String)> = Vec::new();
+    for (index, item) in request.blocks.iter().take(MAX_BODY_BLOCKS).enumerate() {
+        match block_registry.parse_node(BlockContext::Document, item, &format!("正文区块[{index}]"))
+        {
+            Ok(node) => {
+                let wire = block_registry.node_to_wire_json(&node);
+                if wire.get("type").and_then(Value::as_str) == Some("image") {
+                    if let Some(sha) = wire.get("sha256").and_then(Value::as_str) {
+                        image_checks.push((index, sha.to_string()));
+                    }
+                }
+                normalized_blocks.push(wire);
+                nodes.push(node);
+            }
+            Err(error) => issues.push(json!({
+                "index": index,
+                "code": error.code,
+                "message": error.message,
+            })),
+        }
+    }
+    if !image_checks.is_empty() {
+        let shas: Vec<String> = image_checks.iter().map(|(_, sha)| sha.clone()).collect();
+        let found = state
+            .db
+            .run(move |client| {
+                let shas = shas.clone();
+                Box::pin(async move {
+                    client
+                        .query(
+                            "SELECT sha256 FROM hivepost_platform.media_assets
+                             WHERE sha256 = ANY($1) AND mime LIKE 'image/%'",
+                            &[&shas],
+                        )
+                        .await
+                        .map(|rows| {
+                            rows.iter()
+                                .map(|row| row.get::<_, String>("sha256"))
+                                .collect::<Vec<_>>()
+                        })
+                })
+            })
+            .await;
+        match found {
+            Ok(existing) => {
+                for (index, sha) in image_checks {
+                    if !existing.iter().any(|item| item == &sha) {
+                        issues.push(json!({
+                            "index": index,
+                            "code": "content.media",
+                            "message": "正文引用的图片不存在或不是图片类型",
+                        }));
+                    }
+                }
+            }
+            Err(_) => {
+                return ContentError::new(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "content.db",
+                    "校验正文图片失败",
+                )
+                .into_response();
+            }
+        }
+    }
+    issues.sort_by_key(|issue| issue.get("index").and_then(Value::as_u64).unwrap_or(0));
+    let valid = issues.is_empty();
+    let html = if valid {
+        let page = PublicPageDocument {
+            title,
+            description,
+            blocks: nodes,
+        };
+        Some(render_page_preview(&page, &block_registry))
+    } else {
+        None
+    };
+    Json(json!({
+        "valid": valid,
+        "issues": issues,
+        "blocks": normalized_blocks,
+        "html": html,
+    }))
+    .into_response()
 }
 
 async fn entry_get(
@@ -1286,17 +1468,23 @@ async fn validate_entry_request(
         clean_text(&request.excerpt, "摘要", 1, MAX_EXCERPT_CHARS, true)?
     };
     let status = validate_status(&request.status)?;
-    let blocks = parse_body_blocks(&request.body)?;
-    for (index, block) in blocks.iter().enumerate() {
-        block_registry
-            .validate_node(BlockContext::Document, block)
-            .map_err(|error| {
-                ContentError::bad_request(
-                    "content.body",
-                    format!("正文区块[{}]不合法：{}", index, error.message),
-                )
-            })?;
-    }
+    let blocks = match request.blocks.as_deref() {
+        Some(items) => normalize_structured_blocks(items, block_registry)?,
+        None => {
+            let parsed = parse_body_blocks(&request.body)?;
+            for (index, block) in parsed.iter().enumerate() {
+                block_registry
+                    .validate_node(BlockContext::Document, block)
+                    .map_err(|error| {
+                        ContentError::bad_request(
+                            "content.body",
+                            format!("正文区块[{}]不合法：{}", index, error.message),
+                        )
+                    })?;
+            }
+            parsed
+        }
+    };
     let type_row = client
         .query_opt(
             "SELECT fields::text AS fields_text FROM hivepost_platform.content_types WHERE key = $1",

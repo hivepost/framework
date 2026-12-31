@@ -666,4 +666,360 @@ async fn block_registry_contract_preserves_content_api_and_public_render() {
         json_body(&body)["entry"]["blocks"][0]["type"],
         "plugin/block-demo/callout"
     );
+
+    // 5) 控制台内容块编辑器最小闭环：插件块元数据 + 结构化块服务端预览/校验 + 结构化保存/更新。
+    let (status, _, body) = http(port, "GET", "/api/console/content", None, &admin_only);
+    assert_eq!(status, 200, "{body}");
+    let overview = json_body(&body);
+    let plugin_blocks = overview["pluginBlocks"]
+        .as_array()
+        .expect("缺少 pluginBlocks");
+    let callout = plugin_blocks
+        .iter()
+        .find(|item| item["key"] == "plugin/block-demo/callout")
+        .expect("缺少插件块定义");
+    assert_eq!(callout["title"], "提示框");
+    assert_eq!(callout["pluginId"], BLOCK_PLUGIN_ID);
+    assert_eq!(callout["fields"][0]["name"], "title");
+    assert_eq!(callout["fields"][0]["required"], true);
+    assert_eq!(callout["fields"][0]["maxChars"], 60);
+    assert_eq!(callout["fields"][1]["name"], "text");
+    assert_eq!(callout["fields"][1]["multiline"], true);
+
+    let structured_blocks = json!([
+        { "type": "heading", "level": 2, "text": "结构化标题 <b>x</b>" },
+        { "type": "paragraph", "text": "段落 <script>alert(1)</script>" },
+        { "type": "list", "ordered": true, "items": ["第一项", "第二项"] },
+        { "type": "quote", "text": "引用 <i>y</i>" },
+        { "type": "code", "language": "rust", "text": "fn main() {}" },
+        { "type": "image", "sha256": image_sha.as_str(), "alt": "示意 <alt>" },
+        { "type": "note", "text": "提示 <em>z</em>" },
+        { "type": "plugin/block-demo/callout", "schemaVersion": 1, "title": "插件标题 <b>t</b>", "text": "插件正文" }
+    ]);
+    let preview_payload = json!({
+        "title": "预览标题 <b>t</b>",
+        "description": "预览摘要",
+        "blocks": structured_blocks.clone(),
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/preview",
+        Some(&preview_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "预览失败：{body}");
+    let preview = json_body(&body);
+    assert_eq!(preview["valid"], true, "{preview}");
+    assert_eq!(preview["issues"].as_array().unwrap().len(), 0, "{preview}");
+    let normalized = preview["blocks"].as_array().unwrap();
+    assert_eq!(normalized.len(), 8, "{preview}");
+    for block in normalized {
+        assert_eq!(block["schemaVersion"], 1, "{block}");
+    }
+    assert_eq!(normalized[0]["type"], "heading");
+    assert_eq!(normalized[0]["level"], 2);
+    assert!(normalized[0].get("props").is_none());
+    assert_eq!(normalized[7]["type"], "plugin/block-demo/callout");
+    assert_eq!(normalized[7]["title"], "插件标题 <b>t</b>");
+    let html = preview["html"].as_str().expect("valid preview 缺少 html");
+    assert!(
+        html.contains("<h1 class=\"hp-page-title\">预览标题 &lt;b&gt;t&lt;/b&gt;</h1>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<p class=\"hp-page-lead\">预览摘要</p>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<h2 class=\"hp-block-heading\">结构化标题 &lt;b&gt;x&lt;/b&gt;</h2>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<p class=\"hp-paragraph\">段落 &lt;script&gt;alert(1)&lt;/script&gt;</p>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("<ol class=\"hp-list\"><li>第一项</li><li>第二项</li></ol>"),
+        "{html}"
+    );
+    assert!(
+        html.contains(
+            "<blockquote class=\"hp-quote\"><p>引用 &lt;i&gt;y&lt;/i&gt;</p></blockquote>"
+        ),
+        "{html}"
+    );
+    assert!(
+        html.contains("<pre class=\"hp-code\"><code data-lang=\"rust\">fn main() {}</code></pre>"),
+        "{html}"
+    );
+    assert!(
+        html.contains(&format!(
+            "<img class=\"hp-image\" src=\"/media/{image_sha}\" alt=\"示意 &lt;alt&gt;\""
+        )),
+        "{html}"
+    );
+    assert!(
+        html.contains("<aside class=\"hp-note\">提示 &lt;em&gt;z&lt;/em&gt;</aside>"),
+        "{html}"
+    );
+    assert!(
+        html.contains("data-block=\"plugin/block-demo/callout\""),
+        "{html}"
+    );
+    assert!(html.contains("插件标题 &lt;b&gt;t&lt;/b&gt;"), "{html}");
+    assert!(!html.contains("<script"), "{html}");
+    assert!(!html.contains("<b>x</b>"), "{html}");
+    assert!(!html.contains("<b>t</b>"), "{html}");
+
+    // 预览校验：缺必填插件字段、未知插件块、不存在的图片均返回 issues 且 html 为空。
+    let bad_preview = json!({
+        "blocks": [
+            { "type": "plugin/block-demo/callout", "schemaVersion": 1, "text": "缺少必填标题" },
+        ],
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/preview",
+        Some(&bad_preview.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let bad_preview = json_body(&body);
+    assert_eq!(bad_preview["valid"], false, "{bad_preview}");
+    assert!(bad_preview["html"].is_null(), "{bad_preview}");
+    assert_eq!(bad_preview["issues"][0]["index"], 0, "{bad_preview}");
+    assert!(
+        bad_preview["issues"][0]["message"]
+            .as_str()
+            .unwrap_or("")
+            .contains("缺少必填字段"),
+        "{bad_preview}"
+    );
+
+    let missing_sha = "0".repeat(64);
+    let mixed_preview = json!({
+        "blocks": [
+            { "type": "paragraph", "text": "正常段落" },
+            { "type": "plugin/block-demo/missing", "schemaVersion": 1, "title": "未知" },
+            { "type": "image", "sha256": missing_sha, "alt": "缺图" },
+        ],
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/preview",
+        Some(&mixed_preview.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let mixed = json_body(&body);
+    assert_eq!(mixed["valid"], false, "{mixed}");
+    assert!(mixed["html"].is_null(), "{mixed}");
+    let issues = mixed["issues"].as_array().unwrap();
+    assert_eq!(issues.len(), 2, "{mixed}");
+    assert_eq!(issues[0]["index"], 1, "{mixed}");
+    assert_eq!(issues[0]["code"], "block.unknown-type", "{mixed}");
+    assert_eq!(issues[1]["index"], 2, "{mixed}");
+    assert_eq!(issues[1]["code"], "content.media", "{mixed}");
+
+    // 预览接口权限：未登录 401、缺 CSRF 403、成员 403 console.forbidden。
+    let (status, _, _) = http(
+        port,
+        "POST",
+        "/api/console/content/preview",
+        Some(&preview_payload.to_string()),
+        &[],
+    );
+    assert_eq!(status, 401);
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/preview",
+        Some(&preview_payload.to_string()),
+        &admin_only,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    let create_member = json!({
+        "username": "block_member",
+        "password": "Cedar-Vault-Pass-Block-2026",
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_member),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let member_login = json!({
+        "username": "block_member",
+        "password": "Cedar-Vault-Pass-Block-2026",
+    })
+    .to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&member_login), &[]);
+    assert_eq!(status, 200, "{body}");
+    let member_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let member_cookie = cookie_from_head(&head);
+    let member_headers = [
+        ("Cookie", member_cookie.as_str()),
+        ("X-Hivepost-CSRF", member_csrf.as_str()),
+    ];
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/preview",
+        Some(&preview_payload.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+
+    // 结构化块保存：blocks 数组直接落库（扁平形状 + schemaVersion），公开页按注册表渲染并全转义。
+    let create_payload = json!({
+        "typeKey": "post",
+        "title": "结构块文章",
+        "slug": "structured-blocks",
+        "excerpt": "结构块摘要",
+        "blocks": structured_blocks.clone(),
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&create_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "结构化保存失败：{body}");
+    let created = json_body(&body);
+    let structured_id = created["entry"]["id"].as_str().unwrap().to_string();
+    let saved_blocks = created["entry"]["blocks"].as_array().unwrap();
+    assert_eq!(saved_blocks.len(), 8, "{created}");
+    for block in saved_blocks {
+        assert_eq!(block["schemaVersion"], 1, "{block}");
+    }
+    assert_eq!(saved_blocks[0]["type"], "heading");
+    assert_eq!(saved_blocks[4]["type"], "code");
+    assert_eq!(saved_blocks[4]["language"], "rust");
+    assert_eq!(saved_blocks[5]["type"], "image");
+    assert_eq!(saved_blocks[5]["sha256"], image_sha.as_str());
+    assert_eq!(saved_blocks[7]["type"], "plugin/block-demo/callout");
+    assert_eq!(saved_blocks[7]["title"], "插件标题 <b>t</b>");
+
+    let (status, _, body) = http(port, "GET", "/c/post/structured-blocks", None, &[]);
+    assert_eq!(status, 200, "结构化内容公开页失败：{body}");
+    assert!(
+        body.contains("<h2 class=\"hp-block-heading\">结构化标题 &lt;b&gt;x&lt;/b&gt;</h2>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<p class=\"hp-paragraph\">段落 &lt;script&gt;alert(1)&lt;/script&gt;</p>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<ol class=\"hp-list\"><li>第一项</li><li>第二项</li></ol>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<aside class=\"hp-note\">提示 &lt;em&gt;z&lt;/em&gt;</aside>"),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<img class=\"hp-image\" src=\"/media/{image_sha}\" alt=\"示意 &lt;alt&gt;\""
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("data-block=\"plugin/block-demo/callout\""),
+        "{body}"
+    );
+    assert!(body.contains("插件标题 &lt;b&gt;t&lt;/b&gt;"), "{body}");
+    assert!(!body.contains("<script"), "{body}");
+    assert!(!body.contains("<b>x</b>"), "{body}");
+    assert!(!body.contains("<b>t</b>"), "{body}");
+
+    // 结构化更新与严格校验：非法插件块/空标题返回 400 content.body。
+    let update_payload = json!({
+        "typeKey": "post",
+        "title": "结构块文章（更新）",
+        "slug": "structured-blocks",
+        "excerpt": "结构块摘要",
+        "blocks": [
+            { "type": "paragraph", "text": "更新后的段落 <b>ok</b>" },
+        ],
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/content/entries/{structured_id}"),
+        Some(&update_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "结构化更新失败：{body}");
+    let updated = json_body(&body);
+    assert_eq!(updated["entry"]["blocks"].as_array().unwrap().len(), 1);
+    assert_eq!(
+        updated["entry"]["blocks"][0]["text"],
+        "更新后的段落 <b>ok</b>"
+    );
+    let (status, _, body) = http(port, "GET", "/c/post/structured-blocks", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("<p class=\"hp-paragraph\">更新后的段落 &lt;b&gt;ok&lt;/b&gt;</p>"),
+        "{body}"
+    );
+    assert!(!body.contains("结构化标题"), "{body}");
+
+    let invalid_save = json!({
+        "typeKey": "post",
+        "title": "非法结构块",
+        "slug": "invalid-structured",
+        "blocks": [
+            { "type": "plugin/block-demo/callout", "schemaVersion": 1, "text": "缺少必填标题" },
+        ],
+        "fields": {},
+        "termIds": [],
+        "status": "draft",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&invalid_save.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "content.body");
+    let invalid_heading = json!({
+        "typeKey": "post",
+        "title": "非法标题块",
+        "slug": "invalid-heading",
+        "blocks": [
+            { "type": "heading", "level": 2, "text": "" },
+        ],
+        "fields": {},
+        "termIds": [],
+        "status": "draft",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&invalid_heading.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "content.body");
 }
