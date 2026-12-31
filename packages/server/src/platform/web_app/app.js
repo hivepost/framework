@@ -2224,6 +2224,7 @@
     }
     if (IS_ACCOUNT_VIEW) {
       elements.viewNav.appendChild(navLink("/workspace", "nav-workspace-link", "进入工作区"));
+      elements.viewNav.appendChild(navLink("/studio", "nav-studio-link", "创作台"));
     } else {
       elements.viewNav.appendChild(
         h("a", {
@@ -2272,6 +2273,7 @@
           },
         })
       );
+      elements.viewNav.appendChild(navLink("/studio", "nav-studio-link", "创作台"));
       elements.viewNav.appendChild(navLink("/account", "nav-account-link", "账户设置"));
     }
     if (session.username) {

@@ -705,6 +705,7 @@
     var userName = (account && account.username) || root.getAttribute('data-user') || '';
     var foot = h('div', { class: 'side-foot' },
       h('a', { class: 'side-link', href: '/workspace' }, svgIcon('external'), h('span', { text: '打开工作区' })),
+      h('a', { class: 'side-link', href: '/studio' }, svgIcon('external'), h('span', { text: '创作台' })),
       h('a', { class: 'side-link', href: '/account' }, svgIcon('external'), h('span', { text: '账户设置' })),
       h('div', { class: 'account' },
         h('div', { class: 'avatar', text: (userName || '?').charAt(0).toUpperCase() }),
@@ -9107,6 +9108,7 @@
       list.push({ label: '打开插件视图：' + sec.title, hint: '插件', run: function () { navigate('section', sec.pluginId); } });
     });
     list.push({ label: '打开工作区', hint: '/workspace', run: function () { location.href = '/workspace'; } });
+    list.push({ label: '创作台', hint: '/studio', run: function () { location.href = '/studio'; } });
     list.push({ label: '账户设置', hint: '/account', run: function () { location.href = '/account'; } });
     list.push({ label: '退出登录', hint: '账号', run: logout });
     return list;

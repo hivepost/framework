@@ -327,6 +327,7 @@ async fn public_space(
             "type": "links",
             "items": [
                 { "label": "进入工作区", "href": "/workspace" },
+                { "label": "创作台", "href": "/studio" },
                 { "label": "账户设置", "href": "/account" }
             ]
         }));

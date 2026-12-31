@@ -512,6 +512,25 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
     let blocked_privacy = session_get(port, &legacy, "/api/account/privacy/export");
     assert_eq!(blocked_privacy.status, 403, "{}", blocked_privacy.text());
     assert_eq!(blocked_privacy.code(), "auth.password-change-required");
+    let legacy_studio_page = http(
+        port,
+        "GET",
+        "/studio",
+        &[("Cookie".to_string(), legacy.cookie.clone())],
+        None,
+    );
+    assert_eq!(
+        legacy_studio_page.status,
+        200,
+        "{}",
+        legacy_studio_page.text()
+    );
+    assert!(legacy_studio_page
+        .text()
+        .contains("data-studio-shell=\"true\""));
+    let blocked_studio = session_get(port, &legacy, "/api/studio/content");
+    assert_eq!(blocked_studio.status, 403, "{}", blocked_studio.text());
+    assert_eq!(blocked_studio.code(), "auth.password-change-required");
     let blocked = session_get(port, &legacy, "/api/workspaces");
     assert_eq!(blocked.status, 403, "{}", blocked.text());
     assert_eq!(blocked.code(), "auth.password-change-required");

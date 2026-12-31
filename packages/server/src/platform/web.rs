@@ -31,6 +31,8 @@ const LOGIN_JS: &str = include_str!("web_app/login.js");
 const LOGIN_CSS: &str = include_str!("web_app/login.css");
 const CONSOLE_JS: &str = include_str!("web_app/console.js");
 const CONSOLE_CSS: &str = include_str!("web_app/console.css");
+const STUDIO_JS: &str = include_str!("web_app/studio.js");
+const STUDIO_CSS: &str = include_str!("web_app/studio.css");
 const PUBLIC_CSS: &str = include_str!("web_app/public.css");
 const CONSOLE_HTML: &str = r#"<!doctype html>
 <html lang="zh-CN" data-brand="__BRAND__">
@@ -63,6 +65,8 @@ pub struct WebAppAssets {
     i18n_js_path: String,
     console_js_path: String,
     console_css_path: String,
+    studio_js_path: String,
+    studio_css_path: String,
     public_css_path: String,
     wasm: Option<Vec<u8>>,
     wasm_path: Option<String>,
@@ -101,6 +105,8 @@ impl WebAppAssets {
             i18n_js_path: content_addressed("i18n", "js", I18N_JS.as_bytes()),
             console_js_path: content_addressed("console", "js", CONSOLE_JS.as_bytes()),
             console_css_path: content_addressed("console", "css", CONSOLE_CSS.as_bytes()),
+            studio_js_path: content_addressed("studio", "js", STUDIO_JS.as_bytes()),
+            studio_css_path: content_addressed("studio", "css", STUDIO_CSS.as_bytes()),
             public_css_path: content_addressed("public", "css", PUBLIC_CSS.as_bytes()),
             wasm,
             wasm_path,
@@ -130,7 +136,7 @@ impl WebAppAssets {
     /// 与 `/workspace` 的工作区、保险柜、首次体验视图分离；由同一 `app.js` 按视图构建。
     pub fn render_account_page(&self, site_name: &str, username: &str, is_admin: bool) -> String {
         let space_href = format!("/space/{}", percent_encode(username.trim().as_bytes()));
-        let mut quick_nav = "<nav class=\"view-nav\" id=\"account-quick-nav\" aria-label=\"账户导航\"><a href=\"/workspace\">进入工作区</a>".to_string();
+        let mut quick_nav = "<nav class=\"view-nav\" id=\"account-quick-nav\" aria-label=\"账户导航\"><a href=\"/workspace\">进入工作区</a><a href=\"/studio\">创作台</a>".to_string();
         if !username.trim().is_empty() {
             quick_nav.push_str(&format!(
                 "<a href=\"{}\">我的个人空间</a>",
@@ -177,6 +183,29 @@ impl WebAppAssets {
             .replace("__VIEW_TITLE__", view_title)
             .replace("__VIEW_HINT__", view_hint)
             .replace("__NOSCRIPT__", noscript)
+    }
+
+    pub fn render_studio_page(&self, site_name: &str, username: &str, is_admin: bool) -> String {
+        let space_href = format!("/space/{}", percent_encode(username.trim().as_bytes()));
+        let mut quick_nav = String::from(
+            "<nav class=\"studio-nav\" id=\"studio-quick-nav\" aria-label=\"创作台导航\"><a href=\"/workspace\">进入工作区</a><a href=\"/account\">账户设置</a>",
+        );
+        if !username.trim().is_empty() {
+            quick_nav.push_str(&format!(
+                "<a href=\"{}\">我的个人空间</a>",
+                escape_html(&space_href)
+            ));
+        }
+        if is_admin {
+            quick_nav.push_str("<a href=\"/console\">控制台</a>");
+        }
+        quick_nav.push_str("</nav>");
+        STUDIO_HTML
+            .replace("__STUDIO_JS__", &Self::asset_url(&self.studio_js_path))
+            .replace("__STUDIO_CSS__", &Self::asset_url(&self.studio_css_path))
+            .replace("__I18N_JS__", &Self::asset_url(&self.i18n_js_path))
+            .replace("__BRAND__", &escape_html(site_name))
+            .replace("__STUDIO_QUICK_NAV__", &quick_nav)
     }
 
     pub fn render_login_page(
@@ -235,6 +264,12 @@ impl WebAppAssets {
         if path == self.console_css_path {
             return Some((css, CONSOLE_CSS.as_bytes()));
         }
+        if path == self.studio_js_path {
+            return Some((js, STUDIO_JS.as_bytes()));
+        }
+        if path == self.studio_css_path {
+            return Some((css, STUDIO_CSS.as_bytes()));
+        }
         if path == self.public_css_path {
             return Some((css, PUBLIC_CSS.as_bytes()));
         }
@@ -289,6 +324,7 @@ pub struct PeerInfo {
 pub fn router(state: PlatformWebState) -> Router {
     let protected = Router::new()
         .route("/workspace", get(web_app_page))
+        .route("/studio", get(studio_page))
         .route("/account", get(account_page))
         .route("/console", get(super::console::console_page))
         .route("/api/auth/logout", post(auth_logout))
@@ -320,6 +356,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::privacy::routes())
         .merge(super::console::routes())
         .merge(super::content::console_routes())
+        .merge(super::content::studio_routes())
         .merge(super::media::console_routes())
         .merge(super::workspace_e2ee_http::routes())
         .merge(super::admin_plugins::routes())
@@ -427,6 +464,7 @@ async fn security_guard(
             .extensions_mut()
             .insert(RequestLogContext::default());
     }
+    let is_studio_page = request.uri().path() == "/studio";
     let is_web_app_page = matches!(request.uri().path(), "/workspace" | "/account");
     let is_console_plugin_page = request.uri().path().starts_with("/console/plugin/");
     let is_platform_app_path = request.uri().path().starts_with("/apps/");
@@ -464,6 +502,8 @@ async fn security_guard(
                 PLATFORM_APP_CSP
             } else if is_web_app_page {
                 APP_CSP
+            } else if is_studio_page {
+                PLATFORM_APP_CSP
             } else {
                 DEFAULT_CSP
             }),
@@ -498,6 +538,7 @@ async fn protected_guard(
     let path = request.uri().path().to_string();
     let is_known_page = path == "/workspace"
         || path == "/account"
+        || path == "/studio"
         || path == "/console"
         || path.starts_with("/console/plugin/")
         || path.starts_with("/apps/");
@@ -616,6 +657,7 @@ fn restriction_allowed_path(method: &Method, path: &str) -> bool {
     if matches!(*method, Method::GET | Method::HEAD)
         && (path == "/workspace"
             || path == "/account"
+            || path == "/studio"
             || path == "/console"
             || path.starts_with("/console/plugin/"))
     {
@@ -829,6 +871,7 @@ fn allowed_login_next_paths() -> Vec<String> {
         "/workspace".to_string(),
         "/console".to_string(),
         "/account".to_string(),
+        "/studio".to_string(),
     ]
 }
 
@@ -849,7 +892,7 @@ fn escape_html(raw: &str) -> String {
 
 async fn login_page(State(state): State<PlatformWebState>) -> Response {
     let allowed = serde_json::to_string(&allowed_login_next_paths())
-        .unwrap_or_else(|_| "[\"/workspace\",\"/console\",\"/account\"]".to_string());
+        .unwrap_or_else(|_| "[\"/workspace\",\"/console\",\"/account\",\"/studio\"]".to_string());
     let site_name = super::console::effective_site_name(&state.data_dir);
     let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
     let notice = if maintenance {
@@ -881,6 +924,18 @@ async fn account_page(
 ) -> Response {
     let site_name = super::console::effective_site_name(&state.data_dir);
     html_response_owned(state.web_app.render_account_page(
+        &site_name,
+        &session.username,
+        session.instance_admin,
+    ))
+}
+
+async fn studio_page(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    html_response_owned(state.web_app.render_studio_page(
         &site_name,
         &session.username,
         session.instance_admin,
@@ -2089,6 +2144,28 @@ __VIEW_HINT__
 </html>
 "#;
 
+const STUDIO_HTML: &str = r#"<!doctype html>
+<html lang="zh-CN" data-brand="__BRAND__">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="referrer" content="no-referrer">
+<title>__BRAND__ 创作台</title>
+<link rel="stylesheet" href="__STUDIO_CSS__">
+</head>
+<body data-studio-shell="true">
+<main id="studio-root">
+<h1>__BRAND__ 创作台</h1>
+__STUDIO_QUICK_NAV__
+<p id="studio-status" role="status">正在加载…</p>
+<noscript>需要启用 JavaScript 才能使用创作台。</noscript>
+</main>
+<script src="__STUDIO_JS__" defer></script>
+<script src="__I18N_JS__" defer></script>
+</body>
+</html>
+"#;
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2100,17 +2177,18 @@ mod tests {
             vec![
                 "/workspace".to_string(),
                 "/console".to_string(),
-                "/account".to_string()
+                "/account".to_string(),
+                "/studio".to_string()
             ]
         );
         let assets = WebAppAssets::new(None);
         let html = assets.render_login_page(
-            "[\"/workspace\",\"/console\",\"/account\"]",
+            "[\"/workspace\",\"/console\",\"/account\",\"/studio\"]",
             "HivePost",
             None,
         );
         assert!(html.contains(
-            "data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;,&quot;/account&quot;]\""
+            "data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;,&quot;/account&quot;,&quot;/studio&quot;]\""
         ));
         assert!(html.contains("/assets/login."));
         assert!(html.contains("src=\"/assets/login."));
@@ -2122,6 +2200,7 @@ mod tests {
         assert!(LOGIN_JS.contains("ALLOWED_NEXT.includes(next)"));
         assert!(LOGIN_JS.contains("safeNextTarget"));
         assert!(LOGIN_JS.contains("next === \"/account\""));
+        assert!(LOGIN_JS.contains("next === \"/studio\""));
         assert!(!LOGIN_JS.contains("next.startsWith('/')"));
     }
 
@@ -2138,6 +2217,7 @@ mod tests {
         assert!(account.contains("账号与安全"), "{account}");
         assert!(account.contains("隐私与数据导出"), "{account}");
         assert!(account.contains("href=\"/workspace\""), "{account}");
+        assert!(account.contains("href=\"/studio\""), "{account}");
         assert!(account.contains("href=\"/console\""), "{account}");
         assert!(account.contains("href=\"/space/owner\""), "{account}");
         assert!(!account.contains("<style"));
@@ -2167,7 +2247,49 @@ mod tests {
         assert!(APP_JS.contains("/api/account/privacy/export"));
         assert!(APP_JS.contains("nav-account-link"));
         assert!(APP_JS.contains("nav-workspace-link"));
+        assert!(APP_JS.contains("nav-studio-link"));
         assert!(APP_JS.contains("/account?onboarding=password"));
+
+        // 创作台页面壳与资源分离：登录后成员/管理员共用，含严格 CSP 外置资源。
+        let studio = assets.render_studio_page("我的站点", "member", false);
+        assert!(
+            studio.contains("<title>我的站点 创作台</title>"),
+            "{studio}"
+        );
+        assert!(studio.contains("<h1>我的站点 创作台</h1>"), "{studio}");
+        assert!(studio.contains("data-studio-shell=\"true\""), "{studio}");
+        assert!(studio.contains("href=\"/workspace\""), "{studio}");
+        assert!(studio.contains("href=\"/account\""), "{studio}");
+        assert!(studio.contains("href=\"/space/member\""), "{studio}");
+        assert!(!studio.contains("href=\"/console\""), "{studio}");
+        assert!(studio.contains("/assets/studio."), "{studio}");
+        assert!(!studio.contains("<style"));
+        assert!(!studio.contains("<script>"));
+        assert!(!studio.contains("style="));
+        assert!(!studio.contains("onclick="));
+        assert!(!studio.contains("__STUDIO_QUICK_NAV__"));
+        let studio_admin = assets.render_studio_page("我的站点", "owner", true);
+        assert!(studio_admin.contains("href=\"/console\""), "{studio_admin}");
+        for marker in [
+            "/api/studio/content",
+            "/api/studio/content/entries",
+            "studio-entry-form",
+            "studio-entry-list",
+            "studio-new-entry",
+            "studio-save-draft",
+            "studio-publish",
+            "/api/auth/me",
+        ] {
+            assert!(STUDIO_JS.contains(marker), "studio.js 缺少 {marker}");
+        }
+        for marker in [
+            ".studio-card",
+            ".studio-row",
+            ".studio-editor",
+            ".studio-badge",
+        ] {
+            assert!(STUDIO_CSS.contains(marker), "studio.css 缺少 {marker}");
+        }
     }
 
     #[test]
@@ -2249,6 +2371,16 @@ mod tests {
                 "text/css; charset=utf-8",
                 ".console-root",
             ),
+            (
+                assets.studio_js_path.clone(),
+                "text/javascript; charset=utf-8",
+                "studio",
+            ),
+            (
+                assets.studio_css_path.clone(),
+                "text/css; charset=utf-8",
+                ".studio-card",
+            ),
         ] {
             let (kind, bytes) = assets.asset(&path).unwrap();
             assert_eq!(kind, content_type);
@@ -2279,7 +2411,7 @@ mod tests {
             .render_page("HivePost")
             .contains("hivepost_workspace_wasm"));
 
-        for template in [LOGIN_HTML, APP_HTML, CONSOLE_HTML] {
+        for template in [LOGIN_HTML, APP_HTML, STUDIO_HTML, CONSOLE_HTML] {
             assert!(!template.contains("<style"));
             assert!(!template.contains("<script>"));
             assert!(!template.contains("style="));

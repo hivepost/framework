@@ -1116,6 +1116,25 @@ pub fn console_routes() -> Router<PlatformWebState> {
         .route("/api/console/content/terms/{term_id}", delete(term_delete))
 }
 
+/// 普通成员创作台（`/studio`）：登录后任意账号可用，仅限本人创建的内容；
+/// 类型/分类法的创建删除仍只属于控制台（不在此路由暴露）。
+pub fn studio_routes() -> Router<PlatformWebState> {
+    Router::new()
+        .route("/api/studio/content", get(studio_overview))
+        .route("/api/studio/content/entries", post(entry_create))
+        .route("/api/studio/content/preview", post(content_preview))
+        .route(
+            "/api/studio/content/entries/{entry_id}",
+            get(studio_entry_get)
+                .post(studio_entry_update)
+                .delete(studio_entry_delete),
+        )
+        .route(
+            "/api/studio/content/entries/{entry_id}/status",
+            post(studio_entry_status),
+        )
+}
+
 async fn audit_content(
     state: &PlatformWebState,
     session: &PlatformSession,
@@ -1144,6 +1163,22 @@ async fn content_overview(
     State(state): State<PlatformWebState>,
     Query(query): Query<ContentQuery>,
 ) -> Response {
+    content_overview_for(state, None, query).await
+}
+
+async fn studio_overview(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Query(query): Query<ContentQuery>,
+) -> Response {
+    content_overview_for(state, Some(session.account_id), query).await
+}
+
+async fn content_overview_for(
+    state: PlatformWebState,
+    author_filter: Option<String>,
+    query: ContentQuery,
+) -> Response {
     let type_filter = query.type_key.unwrap_or_default().trim().to_string();
     let status_filter = query.status.unwrap_or_default().trim().to_string();
     let search = query.q.unwrap_or_default().trim().to_string();
@@ -1153,6 +1188,7 @@ async fn content_overview(
     if !type_filter.is_empty() && !is_valid_type_key(&type_filter) {
         return ContentError::bad_request("content.type", "内容类型筛选值非法").into_response();
     }
+    let author_filter = author_filter.unwrap_or_default();
     let block_registry = super::plugin_blocks::registry_for_state(&state);
     let plugin_blocks: Vec<Value> = block_registry
         .plugin_blocks()
@@ -1181,6 +1217,7 @@ async fn content_overview(
             let type_filter = type_filter.clone();
             let status_filter = status_filter.clone();
             let search = search.clone();
+            let author_filter = author_filter.clone();
             Box::pin(async move {
                 let type_rows = client
                     .query(
@@ -1199,9 +1236,10 @@ async fn content_overview(
                                 (extract(epoch from m.created_at) * 1000)::bigint AS created_at_ms
                          FROM hivepost_platform.media_assets m
                          WHERE m.mime LIKE 'image/%'
+                           AND ($1 = '' OR m.created_by = $1)
                          ORDER BY m.created_at DESC, m.id DESC
                          LIMIT 100",
-                        &[],
+                        &[&author_filter],
                     )
                     .await?;
                 let term_rows = client
@@ -1229,10 +1267,17 @@ async fn content_overview(
                          WHERE ($1 = '' OR e.type_key = $1)
                            AND ($2 = '' OR e.status = $2)
                            AND ($3 = '' OR e.title ILIKE '%' || $3 || '%' OR e.slug ILIKE '%' || $3 || '%')
+                           AND ($5 = '' OR e.author_id = $5)
                          GROUP BY e.id, t.label
                          ORDER BY e.updated_at DESC, e.id DESC
                          LIMIT $4",
-                        &[&type_filter, &status_filter, &search, &MAX_CONSOLE_ENTRIES],
+                        &[
+                            &type_filter,
+                            &status_filter,
+                            &search,
+                            &MAX_CONSOLE_ENTRIES,
+                            &author_filter,
+                        ],
                     )
                     .await?;
                 let mut types = Vec::with_capacity(type_rows.len());
@@ -1982,6 +2027,308 @@ async fn entry_delete(
                     .execute(
                         "DELETE FROM hivepost_platform.content_entries WHERE id = $1",
                         &[&id],
+                    )
+                    .await;
+                Ok(deleted)
+            })
+        })
+        .await;
+    match outcome {
+        Ok(Ok(count)) if count > 0 => {
+            audit_content(
+                &state,
+                &session,
+                &request_ctx,
+                "content.entry.delete",
+                "content_entry",
+                &entry_id,
+                json!({}),
+            )
+            .await;
+            Json(json!({ "deleted": true, "id": entry_id })).into_response()
+        }
+        Ok(Ok(_)) => ContentError::not_found("内容不存在").into_response(),
+        Ok(Err(error)) => db_or_internal(error).into_response(),
+        Err(_) => ContentError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "content.db",
+            "删除内容失败",
+        )
+        .into_response(),
+    }
+}
+
+async fn studio_entry_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    AxumPath(entry_id): AxumPath<String>,
+) -> Response {
+    let author_id = session.account_id.clone();
+    let outcome = state
+        .db
+        .run(move |client| {
+            let entry_id = entry_id.clone();
+            let author_id = author_id.clone();
+            Box::pin(async move {
+                let owned = client
+                    .query_opt(
+                        "SELECT 1 FROM hivepost_platform.content_entries
+                         WHERE id = $1 AND author_id = $2",
+                        &[&entry_id, &author_id],
+                    )
+                    .await;
+                match owned {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(Ok(None)),
+                    Err(_) => {
+                        return Ok(Err(ContentError::new(
+                            StatusCode::INTERNAL_SERVER_ERROR,
+                            "content.db",
+                            "读取内容失败",
+                        )))
+                    }
+                }
+                Ok(load_entry_detail(client, &entry_id).await)
+            })
+        })
+        .await;
+    match outcome {
+        Ok(Ok(Some(entry))) => Json(json!({ "entry": entry })).into_response(),
+        Ok(Ok(None)) => ContentError::not_found("内容不存在").into_response(),
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ContentError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "content.db",
+            "读取内容失败",
+        )
+        .into_response(),
+    }
+}
+
+async fn studio_entry_update(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(entry_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let request: EntryWriteRequest = match parse_request(&body) {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let author_id = session.account_id.clone();
+    let entry_id_db = entry_id.clone();
+    let block_registry = super::plugin_blocks::registry_for_state(&state);
+    let outcome = state
+        .db
+        .run(move |client| {
+            let request = request.clone();
+            let entry_id = entry_id_db.clone();
+            let author_id = author_id.clone();
+            let block_registry = block_registry.clone();
+            Box::pin(async move {
+                let owned = client
+                    .query_opt(
+                        "SELECT 1 FROM hivepost_platform.content_entries
+                         WHERE id = $1 AND author_id = $2",
+                        &[&entry_id, &author_id],
+                    )
+                    .await;
+                match owned {
+                    Ok(Some(_)) => {}
+                    Ok(None) => return Ok(Err(ContentError::not_found("内容不存在"))),
+                    Err(error) => return Ok(Err(db_or_internal(error))),
+                }
+                let validated = match validate_entry_request(client, request, &block_registry).await {
+                    Ok(value) => value,
+                    Err(error) => return Ok(Err(error)),
+                };
+                let tx = match client.transaction().await {
+                    Ok(tx) => tx,
+                    Err(error) => return Ok(Err(db_or_internal(error))),
+                };
+                let updated = tx
+                    .execute(
+                        "UPDATE hivepost_platform.content_entries
+                         SET type_key = $2, slug = $3, title = $4, excerpt = $5,
+                             body = $6::text::jsonb, fields = $7::text::jsonb, status = $8,
+                             published_at = CASE WHEN $8 = 'published' THEN COALESCE(published_at, now()) ELSE NULL END,
+                             featured_media_id = $9,
+                             updated_at = now()
+                         WHERE id = $1 AND author_id = $10",
+                        &[
+                            &entry_id,
+                            &validated.type_key,
+                            &validated.slug,
+                            &validated.title,
+                            &validated.excerpt,
+                            &validated.body.to_string(),
+                            &validated.fields.to_string(),
+                            &validated.status,
+                            &validated.featured_media_id,
+                            &author_id,
+                        ],
+                    )
+                    .await;
+                let updated = match updated {
+                    Ok(count) => count,
+                    Err(error) => return Ok(Err(db_or_internal(error))),
+                };
+                if updated == 0 {
+                    return Ok(Err(ContentError::not_found("内容不存在")));
+                }
+                if let Err(error) = replace_entry_terms(&tx, &entry_id, &validated.term_ids).await {
+                    return Ok(Err(error));
+                }
+                if tx.commit().await.is_err() {
+                    return Ok(Err(ContentError::new(
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        "content.db",
+                        "保存内容失败",
+                    )));
+                }
+                let detail = match load_entry_detail(client, &entry_id).await {
+                    Ok(Some(detail)) => detail,
+                    Ok(None) => return Ok(Err(ContentError::not_found("内容不存在"))),
+                    Err(error) => return Ok(Err(error)),
+                };
+                Ok(Ok((
+                    detail,
+                    validated.type_key,
+                    validated.slug,
+                    validated.status,
+                )))
+            })
+        })
+        .await;
+    match outcome {
+        Ok(Ok((detail, type_key, slug, status))) => {
+            audit_content(
+                &state,
+                &session,
+                &request_ctx,
+                "content.entry.update",
+                "content_entry",
+                &entry_id,
+                json!({ "typeKey": type_key, "slug": slug, "status": status }),
+            )
+            .await;
+            Json(json!({ "entry": detail })).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ContentError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "content.db",
+            "保存内容失败",
+        )
+        .into_response(),
+    }
+}
+
+async fn studio_entry_status(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(entry_id): AxumPath<String>,
+    body: Bytes,
+) -> Response {
+    let request: EntryStatusRequest = match parse_request(&body) {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let status = match validate_status(&request.status) {
+        Ok(value) => value,
+        Err(error) => return error.into_response(),
+    };
+    let author_id = session.account_id.clone();
+    let entry_id_db = entry_id.clone();
+    let status_db = status.clone();
+    let outcome = state
+        .db
+        .run(move |client| {
+            let entry_id = entry_id_db.clone();
+            let status = status_db.clone();
+            let author_id = author_id.clone();
+            Box::pin(async move {
+                let updated = client
+                    .execute(
+                        "UPDATE hivepost_platform.content_entries
+                         SET status = $2,
+                             published_at = CASE WHEN $2 = 'published' THEN COALESCE(published_at, now()) ELSE NULL END,
+                             updated_at = now()
+                         WHERE id = $1 AND author_id = $3",
+                        &[&entry_id, &status, &author_id],
+                    )
+                    .await;
+                let updated = match updated {
+                    Ok(count) => count,
+                    Err(error) => return Ok(Err(db_or_internal(error))),
+                };
+                if updated == 0 {
+                    return Ok(Err(ContentError::not_found("内容不存在")));
+                }
+                let detail = match load_entry_detail(client, &entry_id).await {
+                    Ok(Some(detail)) => detail,
+                    Ok(None) => return Ok(Err(ContentError::not_found("内容不存在"))),
+                    Err(error) => return Ok(Err(error)),
+                };
+                let type_key = detail
+                    .get("typeKey")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let slug = detail
+                    .get("slug")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                Ok(Ok((detail, type_key, slug)))
+            })
+        })
+        .await;
+    match outcome {
+        Ok(Ok((detail, type_key, slug))) => {
+            audit_content(
+                &state,
+                &session,
+                &request_ctx,
+                "content.entry.status",
+                "content_entry",
+                &entry_id,
+                json!({ "typeKey": type_key, "slug": slug, "status": status }),
+            )
+            .await;
+            Json(json!({ "entry": detail })).into_response()
+        }
+        Ok(Err(error)) => error.into_response(),
+        Err(_) => ContentError::new(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "content.db",
+            "更新内容状态失败",
+        )
+        .into_response(),
+    }
+}
+
+async fn studio_entry_delete(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(entry_id): AxumPath<String>,
+) -> Response {
+    let author_id = session.account_id.clone();
+    let id = entry_id.clone();
+    let outcome = state
+        .db
+        .run(move |client| {
+            let id = id.clone();
+            let author_id = author_id.clone();
+            Box::pin(async move {
+                let deleted = client
+                    .execute(
+                        "DELETE FROM hivepost_platform.content_entries
+                         WHERE id = $1 AND author_id = $2",
+                        &[&id, &author_id],
                     )
                     .await;
                 Ok(deleted)
