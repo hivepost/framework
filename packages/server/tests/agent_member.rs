@@ -34,6 +34,10 @@ const SECRET_STREAM: &str = "SECRET-STREAM-BODY-R3";
 const SECRET_TOOL_INPUT: &str = "SECRET-TOOL-INPUT-R3";
 const SECRET_TOOL_REPLY: &str = "SECRET-TOOL-REPLY-R3";
 const SECRET_CONTEXT_SNIPPET: &str = "SECRET-CONTEXT-SNIPPET-R3";
+const SECRET_CANCEL_INPUT: &str = "SECRET-CANCEL-INPUT-R3";
+const SECRET_RETRY_REPLY: &str = "SECRET-RETRY-REPLY-R3";
+const SECRET_DENY_INPUT: &str = "SECRET-DENY-INPUT-R3";
+const SECRET_DENY_REPLY: &str = "SECRET-DENY-REPLY-R3";
 
 /* -------------------- 假 OpenAI 兼容模型服务 -------------------- */
 
@@ -949,6 +953,106 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         "上下文片段应只作为临时 system 消息发给模型"
     );
 
+    // 6.5) 成员运行生命周期复用：取消（等待审批中）、重试（已取消最近运行）与拒绝工具调用。
+    model.push_reply(assistant_tool_calls(&[(
+        "call_cancel_1",
+        "host__system-health",
+        json!({}),
+    )]));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/messages"),
+        Some(&json!({ "text": format!("取消运行测试 {SECRET_CANCEL_INPUT}") }).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let waiting = json_body(&body)["conversation"].clone();
+    let cancel_run_id = last_run(&waiting)["runId"].as_str().unwrap().to_string();
+    assert_eq!(last_run(&waiting)["status"], "waiting_approval");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/runs/{cancel_run_id}/cancel"),
+        Some(&json!({}).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let cancelled = json_body(&body)["conversation"].clone();
+    assert_eq!(last_run(&cancelled)["status"], "cancelled");
+    assert_eq!(last_run(&cancelled)["error"], "agent.cancelled");
+    assert!(
+        messages_of(&cancelled)
+            .iter()
+            .any(|msg| msg["role"] == "tool" && msg["toolName"] == "host__system-health"),
+        "取消运行应补齐工具占位消息：{cancelled}"
+    );
+
+    model.push_reply(assistant_text(SECRET_RETRY_REPLY));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/runs/{cancel_run_id}/retry"),
+        Some(&json!({}).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let retried = json_body(&body)["conversation"].clone();
+    assert_eq!(last_run(&retried)["status"], "completed");
+    assert_eq!(last_run(&retried)["retriedFrom"], cancel_run_id.as_str());
+    assert_eq!(
+        messages_of(&retried).last().unwrap()["content"],
+        SECRET_RETRY_REPLY
+    );
+
+    model.push_reply(assistant_tool_calls(&[(
+        "call_deny_1",
+        "host__system-health",
+        json!({}),
+    )]));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/messages"),
+        Some(&json!({ "text": format!("拒绝工具测试 {SECRET_DENY_INPUT}") }).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let waiting = json_body(&body)["conversation"].clone();
+    let deny_run_id = last_run(&waiting)["runId"].as_str().unwrap().to_string();
+    let deny_invocation = last_run(&waiting)["pending"][0]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!(
+            "/api/agent/conversations/{conv_a_id}/runs/{deny_run_id}/pending/{deny_invocation}/deny"
+        ),
+        Some(&json!({}).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let denied = json_body(&body);
+    assert_eq!(denied["denied"], true);
+    assert_eq!(denied["executed"], false);
+    model.push_reply(assistant_text(SECRET_DENY_REPLY));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/runs/{deny_run_id}/continue"),
+        Some(&json!({}).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let denied_conv = json_body(&body)["conversation"].clone();
+    assert_eq!(last_run(&denied_conv)["status"], "completed");
+    assert_eq!(
+        messages_of(&denied_conv).last().unwrap()["content"],
+        SECRET_DENY_REPLY
+    );
+
     // 7) 审计：沿用 agent.* 动作，补齐操作者/归属，只记元信息、不记消息/回复/工具输入输出/上下文片段。
     let (status, _, body) = http(
         port,
@@ -967,6 +1071,9 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         "agent.run.completed",
         "agent.tool.request",
         "agent.tool.approve",
+        "agent.tool.deny",
+        "agent.run.cancelled",
+        "agent.run.retry",
         "agent.context.assemble",
         "agent.context.update",
     ] {
@@ -1007,6 +1114,10 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         SECRET_TOOL_INPUT,
         SECRET_TOOL_REPLY,
         SECRET_CONTEXT_SNIPPET,
+        SECRET_CANCEL_INPUT,
+        SECRET_RETRY_REPLY,
+        SECRET_DENY_INPUT,
+        SECRET_DENY_REPLY,
     ] {
         assert!(!body.contains(secret), "审计不得包含正文或密钥（{secret}）");
     }
