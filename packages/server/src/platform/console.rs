@@ -16,6 +16,7 @@ use super::site_backup;
 use super::smtp;
 use super::web::PlatformWebState;
 use super::workspace::{audit_workspace, json_error, kernel_error_response, workspace_access};
+use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
@@ -323,6 +324,8 @@ pub fn routes() -> Router<PlatformWebState> {
         .route("/api/themes", get(themes_get))
         .route("/api/themes/active", post(theme_activate))
         .route("/api/themes/settings", post(theme_settings))
+        .route("/api/themes/{theme_id}/preview", get(theme_preview))
+        .route("/api/themes/{theme_id}/screenshot", get(theme_screenshot))
         .route("/api/apps", get(apps_get))
         .route("/api/console/sections", get(sections_get))
         .route("/console/plugin/{plugin_id}", get(plugin_panel_page))
@@ -2416,6 +2419,126 @@ async fn theme_settings(
             Json(view).into_response()
         }
         Err(error) => kernel_error_response(error),
+    }
+}
+
+fn theme_preview_truncate(raw: &str, max_chars: usize) -> String {
+    if raw.chars().count() <= max_chars {
+        return raw.to_string();
+    }
+    let mut out: String = raw.chars().take(max_chars.saturating_sub(1)).collect();
+    out.push('…');
+    out
+}
+
+fn theme_preview_error(error: hivepost_core::error::KernelError, theme_id: &str) -> Response {
+    if error.code() == Some("theme.not-found") {
+        json_error(
+            StatusCode::NOT_FOUND,
+            "theme.not-found",
+            format!("找不到主题：{theme_id}"),
+        )
+    } else {
+        kernel_error_response(error)
+    }
+}
+
+fn theme_preview_document(theme_name: &str) -> Value {
+    let name = theme_preview_truncate(theme_name, 80);
+    json!({
+        "title": format!("{name} · 主题预览"),
+        "description": "主题外壳与示例内容预览；不改变当前启用主题，不缓存且不执行脚本。",
+        "blocks": [
+            { "type": "heading", "level": 2, "text": "示例标题" },
+            { "type": "paragraph", "text": "这是主题预览中的示例正文，用来查看主题外壳、排版与间距。" },
+            {
+                "type": "cards",
+                "items": [
+                    { "title": "示例卡片一", "text": "展示主题在卡片列表上的排版效果。", "meta": "示例" },
+                    { "title": "示例卡片二", "text": "预览使用该主题已保存的设置值，不会切换当前主题。", "meta": "预览" }
+                ]
+            },
+            { "type": "note", "text": "这是主题预览的示例提示块。" }
+        ]
+    })
+}
+
+async fn theme_preview(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    AxumPath(theme_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = workspace_access(&session, false) {
+        return response;
+    }
+    let data = match hivepost_host::theme::theme_preview_data(&state.data_dir, &theme_id) {
+        Ok(data) => data,
+        Err(error) => return theme_preview_error(error, &theme_id),
+    };
+    let layout = data
+        .public_layout
+        .as_ref()
+        .and_then(|raw| hivepost_host::public_page::PublicLayout::parse(raw).ok());
+    let page = match hivepost_host::public_page::PublicPageDocument::parse(&theme_preview_document(
+        &data.name,
+    )) {
+        Ok(page) => page,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "theme.preview",
+                "主题预览文档无效",
+            )
+        }
+    };
+    let site_name = effective_site_name(&state.data_dir);
+    let html = hivepost_host::public_page::render_public_page(
+        &hivepost_host::public_page::PublicRenderContext {
+            site_name: &site_name,
+            theme_id: &data.id,
+            theme_name: &data.name,
+            settings: &data.values,
+            layout: layout.as_ref(),
+            page: &page,
+            stylesheet: &state.web_app.public_css_url(),
+            canonical: None,
+            robots: Some("noindex,nofollow"),
+            og_type: Some("website"),
+            og_image: None,
+        },
+    );
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "text/html; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header(
+            header::CONTENT_SECURITY_POLICY,
+            hivepost_host::public_page::PUBLIC_PAGE_CSP,
+        )
+        .body(Body::from(html))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+async fn theme_screenshot(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    AxumPath(theme_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = workspace_access(&session, false) {
+        return response;
+    }
+    match hivepost_host::theme::theme_screenshot_svg(&state.data_dir, &theme_id) {
+        Ok(svg) => Response::builder()
+            .status(StatusCode::OK)
+            .header(header::CONTENT_TYPE, "image/svg+xml; charset=utf-8")
+            .header(header::CACHE_CONTROL, "no-store")
+            .header(
+                header::CONTENT_SECURITY_POLICY,
+                "default-src 'none'; style-src 'unsafe-inline'",
+            )
+            .body(Body::from(svg))
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response()),
+        Err(error) => theme_preview_error(error, &theme_id),
     }
 }
 

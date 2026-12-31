@@ -811,3 +811,16 @@ iframe.plugin-frame { display: block; width: 100%; height: calc(100vh - 258px); 
 }
 .media-card.is-selected { border-color: var(--accent); box-shadow: 0 0 0 2px var(--accent-soft); }
 .batch-inline-check { display: inline-flex; align-items: center; vertical-align: middle; margin-right: var(--space-3); }
+
+/* 主题预览与缩略图 */
+.theme-item { align-items: center; }
+.theme-shot-wrap {
+  flex: none; width: 144px; aspect-ratio: 16 / 9; overflow: hidden;
+  border: 1px solid var(--line); border-radius: var(--radius-sm);
+  background: var(--bg-subtle);
+}
+.theme-shot { display: block; width: 100%; height: 100%; object-fit: cover; }
+@media (max-width: 720px) {
+  .theme-item { flex-wrap: wrap; }
+  .theme-shot-wrap { width: 108px; }
+}

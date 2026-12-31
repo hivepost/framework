@@ -1997,6 +1997,10 @@
     '批量操作部分失败': 'Some batch actions failed',
     '还有 {n} 项失败': '{n} more failed',
     '知道了': 'OK',
+    /* 主题预览与缩略图 */
+    '预览': 'Preview',
+    '主题预览图': 'Theme preview image',
+    '主题预览': 'Theme preview',
   };
 
   var lang = 'zh';

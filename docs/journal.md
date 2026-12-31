@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-31 · 主题预览与缩略图（候选主题服务端预览 + SVG 截图）
+- 做了什么：`packages/host/src/theme.rs` 新增 `ThemePreviewData` / `theme_preview_data(_assembled)`（按 id 取候选主题及已保存设置覆盖、不切换启用主题）与 `render_theme_screenshot_svg` / `theme_screenshot_svg(_assembled)`（无脚本 SVG 缩略图：主题名/版本/描述/标题说明/安全颜色 token，全部文本转义）；`console.rs` 新增 `GET /api/themes/{theme_id}/preview`（候选主题 `publicLayout` + 已保存设置渲染示例公开页，`noindex,nofollow`、`no-store`、严格公开页 CSP、缺失主题 404 `theme.not-found`、未登录 401）与 `GET /api/themes/{theme_id}/screenshot`（`image/svg+xml`、no-store、严格 CSP）；控制台「外观」主题列表展示缩略图并提供「预览」新窗口入口，同步 i18n 词条、CSS 样式；README 中英与架构基线 §3/§8 同步。
+- 验证：host `theme.rs` 单测覆盖候选主题预览数据、设置覆盖、SVG 颜色 token 白名单与文本转义、缺失主题 `theme.not-found`；`tests/public_site.rs` 集成测试覆盖未激活候选主题预览（不切换 activeThemeId、设置生效且转义、安全头/未登录 401/未知主题 404）与 SVG 截图（类型/no-store/内容/无脚本）；`web.rs` 资产单测与 `console_settings.rs` 集成断言补齐外观缩略图/预览与词条标记；`cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，79 个测试目标，464 passed / 0 failed / 1 ignored）全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo run -p xtask -- verify-template`、`node --check` console.js/app.js/i18n.js、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：按用户选择继续下一项基线任务（作用域 Token / Webhook、插件自定义事件发布或 Agent 体验完善等）。
+
 ## 2026-12-31 · 控制台交互第二批：批量操作框架（内容 / 媒体 / 备份）
 - 做了什么：`console.js` 新增统一批量操作框架（`batchSelectionIds`/`batchSelectionPrune`/`createBatchBar`/`runBatchItems`/`showBatchResultDialog`/`reportBatchOutcome`，`showConfirmDialog` 支持 `confirmOnly`），接入内容列表（表头与行多选、当前列表全选、批量发布/撤回/归档/删除）、媒体库（仅未引用媒体可勾选、批量删除）与备份列表（批量删除，恢复前安全备份二次确认并带 `confirmProtected`）；所有删除类操作二次确认、逐项顺序执行并弹出部分失败汇总，选择随筛选/数据自动裁剪，复用既有单项接口与审计；`console.css` 新增批量栏/选择样式，`i18n.js` 补齐中英词条（含 `{n}` 模板）；README 中英与架构基线 §3/§8 同步；纯前端实现无后端接口/字段改动。
 - 验证：`web.rs` 资产单测扩展覆盖批量框架函数、样式与词条；`tests/console_settings.rs` 集成断言补齐批量操作资源标记；`node --check` console.js/app.js/i18n.js 通过并用 Node 校验批量选择/裁剪与顺序执行/部分失败汇总逻辑；`cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，79 个测试目标，463 passed / 0 failed / 1 ignored）全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo run -p xtask -- verify-template`、`git diff --check` 全绿。

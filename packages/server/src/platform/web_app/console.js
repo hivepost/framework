@@ -5447,8 +5447,23 @@
     var list = h('div', { class: 'item-list' });
     (data.themes || []).forEach(function (theme) {
       var active = theme.id === data.activeThemeId;
-      list.appendChild(h('div', { class: 'item' },
-        h('div', { class: 'item-icon', text: (theme.name || theme.id).charAt(0) }),
+      var previewHref = '/api/themes/' + encodeURIComponent(theme.id) + '/preview';
+      var shotSrc = '/api/themes/' + encodeURIComponent(theme.id) + '/screenshot';
+      var actions = [
+        h('a', {
+          class: 'btn btn-sm', href: previewHref, target: '_blank', rel: 'noopener',
+          text: '预览'
+        })
+      ];
+      if (active) actions.push(h('span', { class: 'badge ok', text: '当前主题' }));
+      else actions.push(h('button', { class: 'btn btn-sm primary', type: 'button', text: '启用', onclick: function () { activateTheme(theme.id); } }));
+      list.appendChild(h('div', { class: 'item theme-item' },
+        h('div', { class: 'theme-shot-wrap' },
+          h('img', {
+            class: 'theme-shot', src: shotSrc, width: 144, height: 81, loading: 'lazy',
+            alt: settingsUiLang() === 'en' ? 'Theme preview image' : '主题预览图'
+          })
+        ),
         h('div', { class: 'item-body' },
           h('div', { class: 'item-title-row' },
             h('h3', { class: 'item-title', text: theme.name || theme.id }),
@@ -5458,11 +5473,7 @@
           ),
           theme.description ? h('p', { class: 'item-desc', text: theme.description }) : null
         ),
-        h('div', { class: 'item-actions' },
-          active
-            ? h('span', { class: 'badge ok', text: '当前主题' })
-            : h('button', { class: 'btn btn-sm', type: 'button', text: '启用', onclick: function () { activateTheme(theme.id); } })
-        )
+        h('div', { class: 'item-actions' }, actions)
       ));
     });
     wrap.appendChild(h('section', { class: 'card' },

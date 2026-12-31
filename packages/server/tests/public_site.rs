@@ -474,6 +474,82 @@ async fn public_readonly_page_vertical_slice_end_to_end() {
     assert!(!body.contains("rawHtml"), "{body}");
     assert!(!body.contains("坏页面"), "{body}");
 
+    // 4b) 主题预览与截图：预览按候选主题的 publicLayout 与设置值渲染，不切换当前启用主题；
+    // 截图返回转义后的 SVG；未登录 401、未知主题 404 theme.not-found。
+    let (status, head, body) = http(
+        port,
+        "GET",
+        "/api/themes/pub-theme/preview",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "主题预览应成功：{body}");
+    assert_public_page_security(&head, &body, "主题预览");
+    assert!(body.contains("data-theme=\"pub-theme\""), "{body}");
+    assert!(
+        body.contains("<title>公开测试主题 · 主题预览 · 公开站点</title>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("noindex,nofollow"),
+        "预览页不应被索引：{body}"
+    );
+    assert!(
+        body.contains("<h2 class=\"hp-heading\">默认横幅</h2>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("主题：公开测试主题"),
+        "预览应使用候选主题 publicLayout 与主题名：{body}"
+    );
+    assert!(body.contains("/assets/public."), "{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/themes",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        json_body(&body)["activeThemeId"],
+        "hivepost-default",
+        "预览不得切换当前启用主题"
+    );
+    let (status, _, body) = http(port, "GET", "/api/themes/pub-theme/preview", None, &[]);
+    assert_eq!(status, 401, "未登录预览应被拒绝：{body}");
+    assert_eq!(json_body(&body)["code"], "auth.required");
+    let (status, head, body) = http(
+        port,
+        "GET",
+        "/api/themes/pub-theme/screenshot",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "主题截图应成功：{body}");
+    let shot_head = head.to_ascii_lowercase();
+    assert!(shot_head.contains("content-type: image/svg+xml"), "{head}");
+    assert!(shot_head.contains("cache-control: no-store"), "{head}");
+    assert!(body.starts_with("<svg"), "{body}");
+    assert!(
+        body.contains("公开测试主题")
+            && body.contains("测试 publicLayout 渲染与设置覆盖")
+            && body.contains("pub-theme · v0.1.0 · 主题预览"),
+        "{body}"
+    );
+    assert!(!body.contains("<script"), "{body}");
+    for path in ["/api/themes/ghost/preview", "/api/themes/ghost/screenshot"] {
+        let (status, _, body) = http(
+            port,
+            "GET",
+            path,
+            None,
+            &[("Cookie", admin_cookie.as_str())],
+        );
+        assert_eq!(status, 404, "{path} 未知主题应 404：{body}");
+        assert_eq!(json_body(&body)["code"], "theme.not-found", "{path}");
+    }
+
     // 5) 切换主题与保存设置：公开页按新主题 publicLayout 渲染，设置值同样转义。
     let activate = json!({ "themeId": "pub-theme" }).to_string();
     let (status, _, body) = http(
@@ -517,6 +593,19 @@ async fn public_readonly_page_vertical_slice_end_to_end() {
         &admin_headers,
     );
     assert_eq!(status, 200, "保存主题设置失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/themes/pub-theme/preview",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "保存设置后的主题预览应成功：{body}");
+    assert!(
+        body.contains("<h2 class=\"hp-heading\">新横幅 &lt;i&gt;注入&lt;/i&gt;</h2>"),
+        "预览应使用已保存设置并转义：{body}"
+    );
+    assert!(!body.contains("<i>注入"), "{body}");
     let (status, _, body) = http(port, "GET", "/p/demo", None, &[]);
     assert_eq!(status, 200, "{body}");
     assert!(

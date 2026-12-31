@@ -2217,6 +2217,8 @@ mod tests {
             ".batch-bar",
             ".batch-check-cell",
             ".media-card.is-selected",
+            ".theme-shot-wrap",
+            ".theme-shot",
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
@@ -2248,6 +2250,10 @@ mod tests {
             "batch-check-cell",
             "media-select-row",
             "batch-inline-check",
+            "theme-shot-wrap",
+            "theme-shot",
+            "/screenshot",
+            "/preview",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2287,6 +2293,8 @@ mod tests {
             "'批量删除': 'Batch delete'",
             "'批量操作部分失败': 'Some batch actions failed'",
             "'选中的恢复前安全备份默认受保护，确认后还需要再次显式确认。被恢复计划引用的备份会被服务端拒绝删除。':",
+            "'预览': 'Preview'",
+            "'主题预览图': 'Theme preview image'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }
