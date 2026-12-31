@@ -18,7 +18,7 @@ use super::model_gateway::{self, ChatRequest};
 use super::web::PlatformWebState;
 use super::workspace::json_error;
 use super::PlatformError;
-use axum::body::Body;
+use axum::body::{Body, Bytes};
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
@@ -40,6 +40,8 @@ const STATE_REL: &str = "ops/agent.json";
 const STATE_SCHEMA: u32 = 1;
 const MAX_STATE_BYTES: u64 = 2 * 1024 * 1024;
 pub const MAX_CONVERSATIONS: usize = 20;
+/// 状态文件中所有账号对话的总上限（每账号仍受 `MAX_CONVERSATIONS` 约束）。
+const MAX_TOTAL_CONVERSATIONS: usize = 200;
 pub const MAX_MESSAGES_PER_CONVERSATION: usize = 100;
 const MAX_RUNS_PER_CONVERSATION: usize = 20;
 const MAX_USER_MESSAGE_CHARS: usize = 4000;
@@ -106,6 +108,98 @@ pub fn routes() -> Router<PlatformWebState> {
         .route(
             "/api/console/agent/scheduled/{task_id}/run",
             post(scheduled_run_now),
+        )
+}
+
+/// 成员侧 Agent 工作台 API（`/api/agent/*`）：
+/// - 任意登录账号可用，仅能读写归属本人 `account_id` 的对话与运行（越权一律 404 `agent.not-found`）；
+/// - 对话/运行/工具审批/取消/重试/流式回复/上下文检索复用同一运行时；
+/// - 模型网关、工具策略、上下文来源、定时任务与桌面桥仍由实例管理员配置，成员只读不可改
+///   （配置写接口显式返回 403 `agent.read-only`，控制台 `/api/console/agent*` 对成员保持 403）。
+pub fn member_routes() -> Router<PlatformWebState> {
+    Router::new()
+        .route("/api/agent", get(member_agent_view))
+        .route(
+            "/api/agent/gateway",
+            get(member_gateway_get)
+                .post(member_read_only)
+                .put(member_read_only)
+                .delete(member_read_only),
+        )
+        .route("/api/agent/gateway/test", post(member_read_only))
+        .route(
+            "/api/agent/policy",
+            get(member_policy_get)
+                .post(member_read_only)
+                .put(member_read_only)
+                .delete(member_read_only),
+        )
+        .route(
+            "/api/agent/context",
+            get(member_context_get)
+                .post(member_read_only)
+                .put(member_read_only)
+                .delete(member_read_only),
+        )
+        .route("/api/agent/tools", get(member_tools_get))
+        .route(
+            "/api/agent/scheduled",
+            get(member_scheduled_get).post(member_read_only),
+        )
+        .route(
+            "/api/agent/scheduled/{task_id}",
+            post(member_read_only).delete(member_read_only),
+        )
+        .route(
+            "/api/agent/scheduled/{task_id}/run",
+            post(member_read_only),
+        )
+        .route("/api/agent/bridge", get(member_bridge_get))
+        .route("/api/agent/bridge/nodes", post(member_read_only))
+        .route(
+            "/api/agent/bridge/nodes/{node_id}",
+            axum::routing::delete(member_read_only),
+        )
+        .route(
+            "/api/agent/bridge/jobs/{job_id}/approve",
+            post(member_read_only),
+        )
+        .route(
+            "/api/agent/bridge/jobs/{job_id}/deny",
+            post(member_read_only),
+        )
+        .route("/api/agent/conversations", post(member_conversation_create))
+        .route(
+            "/api/agent/conversations/{conversation_id}",
+            get(member_conversation_get).delete(member_conversation_delete),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/rename",
+            post(member_conversation_rename),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/messages",
+            post(member_conversation_send),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/runs/{run_id}/continue",
+            post(member_run_continue),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/runs/{run_id}/cancel",
+            post(member_run_cancel),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/runs/{run_id}/retry",
+            post(member_run_retry),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/runs/{run_id}/pending/{invocation_id}/approve",
+            post(member_pending_approve),
+        )
+        .route(
+            "/api/agent/conversations/{conversation_id}/runs/{run_id}/pending/{invocation_id}/deny",
+            post(member_pending_deny),
         )
 }
 
@@ -183,6 +277,10 @@ struct AgentRun {
 struct AgentConversation {
     id: String,
     title: String,
+    /// 对话归属账号：成员工作台只读写 `account_id` 与当前会话账号一致的对话；
+    /// 旧数据与系统定时任务对话可为空（仅控制台实例管理员可见）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    account_id: Option<String>,
     created_at_ms: u64,
     updated_at_ms: u64,
     #[serde(default)]
@@ -410,6 +508,44 @@ fn require_admin(session: &PlatformSession, message: &str) -> Result<(), Respons
     }
 }
 
+/// 审计详情补齐操作者与对话归属元信息（只增 id 字段，不碰消息/回复/工具正文）。
+fn enrich_audit_detail(
+    state: &PlatformWebState,
+    actor_id: Option<&str>,
+    mut detail: Value,
+) -> Value {
+    let Some(map) = detail.as_object_mut() else {
+        return detail;
+    };
+    if let Some(actor) = actor_id {
+        map.entry("actorAccountId".to_string())
+            .or_insert_with(|| json!(actor));
+    }
+    if let Some(conv_id) = map
+        .get("conversationId")
+        .and_then(Value::as_str)
+        .map(str::to_string)
+    {
+        if !map.contains_key("ownerAccountId") {
+            let owner = state.agent.lock().ok().and_then(|store| {
+                store
+                    .state
+                    .conversations
+                    .iter()
+                    .find(|conv| conv.id == conv_id)
+                    .map(|conv| conv.account_id.clone())
+            });
+            if let Some(owner) = owner {
+                map.insert(
+                    "ownerAccountId".to_string(),
+                    owner.map(Value::String).unwrap_or(Value::Null),
+                );
+            }
+        }
+    }
+    detail
+}
+
 #[allow(clippy::too_many_arguments)]
 async fn audit_agent(
     state: &PlatformWebState,
@@ -421,6 +557,7 @@ async fn audit_agent(
     target_id: Option<&str>,
     detail: Value,
 ) {
+    let detail = enrich_audit_detail(state, Some(&session.account_id), detail);
     state
         .auth
         .record_instance_audit(
@@ -473,6 +610,7 @@ async fn audit_run(
     target_id: Option<&str>,
     detail: Value,
 ) {
+    let detail = enrich_audit_detail(state, actor.account_id.as_deref(), detail);
     state
         .auth
         .record_instance_audit(
@@ -944,19 +1082,175 @@ fn mark_run_failed(
     Ok(())
 }
 
-fn conversation_response(state: &PlatformWebState, conv_id: &str) -> Response {
+/// 对话访问范围：控制台实例管理员可访问全部对话；成员工作台仅限归属本人 `account_id` 的对话。
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum ConversationAccess {
+    Admin,
+    Owned(String),
+}
+
+impl ConversationAccess {
+    fn find_index(&self, store: &AgentStore, conv_id: &str) -> Option<usize> {
+        let index = store.conversation_index(conv_id)?;
+        match self {
+            Self::Admin => Some(index),
+            Self::Owned(owner) => {
+                let conv = &store.state.conversations[index];
+                (conv.account_id.as_deref() == Some(owner.as_str())).then_some(index)
+            }
+        }
+    }
+}
+
+/// 记录对话归属（`agent_conversations`，迁移 15）：成员 API 的 SQL 归属校验数据源。
+async fn record_conversation_owner(
+    state: &PlatformWebState,
+    conversation_id: &str,
+    account_id: &str,
+) -> Result<(), Response> {
+    let conversation_id = conversation_id.to_string();
+    let account_id = account_id.to_string();
+    state
+        .db
+        .run(move |client| {
+            let conversation_id = conversation_id.clone();
+            let account_id = account_id.clone();
+            Box::pin(async move {
+                client
+                    .execute(
+                        "INSERT INTO hivepost_platform.agent_conversations (id, account_id) \
+                         VALUES ($1, $2) \
+                         ON CONFLICT (id) DO UPDATE SET account_id = EXCLUDED.account_id",
+                        &[&conversation_id, &account_id],
+                    )
+                    .await
+            })
+        })
+        .await
+        .map(|_| ())
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "agent.db",
+                "记录 Agent 对话归属失败",
+            )
+        })
+}
+
+/// 删除对话归属记录（对话被删除或按账号上限回收时调用；幂等，忽略缺失行）。
+async fn remove_conversation_owner(state: &PlatformWebState, conversation_id: &str) {
+    let conversation_id = conversation_id.to_string();
+    let _ = state
+        .db
+        .run(move |client| {
+            let conversation_id = conversation_id.clone();
+            Box::pin(async move {
+                client
+                    .execute(
+                        "DELETE FROM hivepost_platform.agent_conversations WHERE id = $1",
+                        &[&conversation_id],
+                    )
+                    .await
+            })
+        })
+        .await;
+}
+
+/// SQL 归属校验：对话必须归属当前账号才可访问（成员 API 每次读写前调用）。
+async fn db_owns_conversation(
+    state: &PlatformWebState,
+    account_id: &str,
+    conversation_id: &str,
+) -> Result<bool, Response> {
+    let account_id = account_id.to_string();
+    let conversation_id = conversation_id.to_string();
+    state
+        .db
+        .run(move |client| {
+            let account_id = account_id.clone();
+            let conversation_id = conversation_id.clone();
+            Box::pin(async move {
+                client
+                    .query_opt(
+                        "SELECT 1 FROM hivepost_platform.agent_conversations \
+                         WHERE id = $1 AND account_id = $2",
+                        &[&conversation_id, &account_id],
+                    )
+                    .await
+                    .map(|row| row.is_some())
+            })
+        })
+        .await
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "agent.db",
+                "校验 Agent 对话归属失败",
+            )
+        })
+}
+
+async fn db_owned_conversation_ids(
+    state: &PlatformWebState,
+    account_id: &str,
+) -> Result<BTreeSet<String>, Response> {
+    let account_id = account_id.to_string();
+    let rows = state
+        .db
+        .run(move |client| {
+            let account_id = account_id.clone();
+            Box::pin(async move {
+                client
+                    .query(
+                        "SELECT id FROM hivepost_platform.agent_conversations WHERE account_id = $1",
+                        &[&account_id],
+                    )
+                    .await
+            })
+        })
+        .await
+        .map_err(|_| {
+            json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "agent.db",
+                "读取 Agent 对话归属失败",
+            )
+        })?;
+    Ok(rows
+        .into_iter()
+        .map(|row| row.get::<_, String>(0))
+        .collect())
+}
+
+async fn member_require_owned(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    conversation_id: &str,
+) -> Result<(), Response> {
+    if db_owns_conversation(state, &session.account_id, conversation_id).await? {
+        Ok(())
+    } else {
+        Err(json_error(
+            StatusCode::NOT_FOUND,
+            "agent.not-found",
+            "对话不存在",
+        ))
+    }
+}
+
+fn conversation_response_with(
+    state: &PlatformWebState,
+    conv_id: &str,
+    access: &ConversationAccess,
+) -> Response {
     let store = match lock_store(state) {
         Ok(store) => store,
         Err(response) => return response,
     };
-    let Some(conv) = store
-        .state
-        .conversations
-        .iter()
-        .find(|item| item.id == conv_id)
-    else {
+    let Some(index) = access.find_index(&store, conv_id) else {
         return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
     };
+    let conv = &store.state.conversations[index];
     match serde_json::to_value(conv) {
         Ok(value) => Json(json!({ "conversation": value })).into_response(),
         Err(_) => json_error(
@@ -967,8 +1261,20 @@ fn conversation_response(state: &PlatformWebState, conv_id: &str) -> Response {
     }
 }
 
-fn conversation_summaries(store: &AgentStore) -> Vec<Value> {
-    let mut list: Vec<&AgentConversation> = store.state.conversations.iter().collect();
+fn conversation_response(state: &PlatformWebState, conv_id: &str) -> Response {
+    conversation_response_with(state, conv_id, &ConversationAccess::Admin)
+}
+
+fn conversation_summaries(store: &AgentStore, owned_ids: Option<&BTreeSet<String>>) -> Vec<Value> {
+    let mut list: Vec<&AgentConversation> = store
+        .state
+        .conversations
+        .iter()
+        .filter(|conv| match owned_ids {
+            Some(ids) => ids.contains(&conv.id) && conv.account_id.is_some(),
+            None => true,
+        })
+        .collect();
     list.sort_by_key(|conv| std::cmp::Reverse(conv.updated_at_ms));
     list.into_iter()
         .map(|conv| {
@@ -976,6 +1282,7 @@ fn conversation_summaries(store: &AgentStore) -> Vec<Value> {
             json!({
                 "id": conv.id,
                 "title": conv.title,
+                "accountId": conv.account_id,
                 "createdAtMs": conv.created_at_ms,
                 "updatedAtMs": conv.updated_at_ms,
                 "messageCount": conv.messages.len(),
@@ -2035,7 +2342,7 @@ async fn agent_view(
     let config = console::saved_model_gateway_config(&state.data_dir);
     let (conversations, policy_mode, scheduled_tasks, context_config) = match lock_store(&state) {
         Ok(store) => (
-            conversation_summaries(&store),
+            conversation_summaries(&store, None),
             store.tool_policy_mode(),
             scheduled_tasks_view(&store, now_ms()),
             store.context_config(),
@@ -2347,6 +2654,42 @@ async fn conversation_create(
     if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 对话") {
         return response;
     }
+    create_conversation_inner(
+        &state,
+        &session,
+        &request_ctx,
+        request,
+        ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_conversation_create(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<ConversationCreateRequest>,
+) -> Response {
+    create_conversation_inner(
+        &state,
+        &session,
+        &request_ctx,
+        request,
+        ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn create_conversation_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    request: ConversationCreateRequest,
+    access: ConversationAccess,
+) -> Response {
+    let state = state.clone();
+    let session = session.clone();
+    let request_ctx = request_ctx.clone();
     let title = match request.title.as_deref().map(str::trim) {
         Some("") => DEFAULT_TITLE.to_string(),
         Some(raw) => {
@@ -2361,28 +2704,47 @@ async fn conversation_create(
         }
         None => DEFAULT_TITLE.to_string(),
     };
-    let created = {
+    let owner_id = session.account_id.clone();
+    let (created, pruned_id) = {
         let mut store = match lock_store(&state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        if store.state.conversations.len() >= MAX_CONVERSATIONS {
+        if store.state.conversations.len() >= MAX_TOTAL_CONVERSATIONS {
+            return json_error(
+                StatusCode::CONFLICT,
+                "agent.too-many-conversations",
+                "站点 Agent 对话总数已达上限，请先删除旧对话",
+            );
+        }
+        let own_count = store
+            .state
+            .conversations
+            .iter()
+            .filter(|conv| conv.account_id.as_deref() == Some(owner_id.as_str()))
+            .count();
+        let mut pruned_id: Option<String> = None;
+        if own_count >= MAX_CONVERSATIONS {
+            // 仅回收当前账号自己的空闲对话，绝不影响其他成员或管理员/系统对话。
             let removable = store
                 .state
                 .conversations
                 .iter()
                 .enumerate()
                 .filter(|(_, conv)| {
-                    conv.runs
-                        .last()
-                        .map(|run| run.status != "running" && run.status != "waiting_approval")
-                        .unwrap_or(true)
+                    conv.account_id.as_deref() == Some(owner_id.as_str())
+                        && conv
+                            .runs
+                            .last()
+                            .map(|run| run.status != "running" && run.status != "waiting_approval")
+                            .unwrap_or(true)
                 })
                 .min_by_key(|(_, conv)| conv.updated_at_ms)
                 .map(|(index, _)| index);
             match removable {
                 Some(index) => {
-                    store.state.conversations.remove(index);
+                    let removed = store.state.conversations.remove(index);
+                    pruned_id = Some(removed.id);
                 }
                 None => {
                     return json_error(
@@ -2400,14 +2762,28 @@ async fn conversation_create(
         store.state.conversations.push(AgentConversation {
             id: id.clone(),
             title,
+            account_id: Some(owner_id.clone()),
             created_at_ms: now,
             updated_at_ms: now,
             messages: Vec::new(),
             runs: Vec::new(),
         });
         store.save();
-        id
+        (id, pruned_id)
     };
+    if let Some(old_id) = pruned_id {
+        remove_conversation_owner(&state, &old_id).await;
+    }
+    if let Err(response) = record_conversation_owner(&state, &created, &owner_id).await {
+        // 归属记录写入失败时回滚内存中的新对话，避免出现无 SQL 归属的孤儿对话。
+        if let Ok(mut store) = lock_store(&state) {
+            if let Some(index) = store.conversation_index(&created) {
+                store.state.conversations.remove(index);
+                store.save();
+            }
+        }
+        return response;
+    }
     audit_agent(
         &state,
         &session,
@@ -2419,7 +2795,7 @@ async fn conversation_create(
         json!({ "conversationId": created }),
     )
     .await;
-    conversation_response(&state, &created)
+    conversation_response_with(&state, &created, &access)
 }
 
 async fn conversation_get(
@@ -2433,6 +2809,21 @@ async fn conversation_get(
     conversation_response(&state, &conversation_id)
 }
 
+async fn member_conversation_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    AxumPath(conversation_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    conversation_response_with(
+        &state,
+        &conversation_id,
+        &ConversationAccess::Owned(session.account_id),
+    )
+}
+
 async fn conversation_delete(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
@@ -2442,12 +2833,48 @@ async fn conversation_delete(
     if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 对话") {
         return response;
     }
+    delete_conversation_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_conversation_delete(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(conversation_id): AxumPath<String>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    delete_conversation_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn delete_conversation_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conversation_id: &str,
+    access: &ConversationAccess,
+) -> Response {
     {
-        let mut store = match lock_store(&state) {
+        let mut store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(index) = store.conversation_index(&conversation_id) else {
+        let Some(index) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
         let active = store.state.conversations[index]
@@ -2465,14 +2892,15 @@ async fn conversation_delete(
         store.state.conversations.remove(index);
         store.save();
     }
+    remove_conversation_owner(state, conversation_id).await;
     audit_agent(
-        &state,
-        &session,
-        &request_ctx,
+        state,
+        session,
+        request_ctx,
         "agent.conversation.delete",
         "success",
         Some("agent_conversation"),
-        Some(&conversation_id),
+        Some(conversation_id),
         json!({ "conversationId": conversation_id }),
     )
     .await;
@@ -2495,6 +2923,46 @@ async fn conversation_rename(
     if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 对话") {
         return response;
     }
+    rename_conversation_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        request,
+        &ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_conversation_rename(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(conversation_id): AxumPath<String>,
+    Json(request): Json<ConversationRenameRequest>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    rename_conversation_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        request,
+        &ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn rename_conversation_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conversation_id: &str,
+    request: ConversationRenameRequest,
+    access: &ConversationAccess,
+) -> Response {
     let raw = request.title.trim();
     if raw.is_empty() || raw.chars().count() > MAX_TITLE_CHARS || raw.chars().any(char::is_control)
     {
@@ -2507,11 +2975,11 @@ async fn conversation_rename(
     let title = raw.to_string();
     let title_chars = title.chars().count();
     {
-        let mut store = match lock_store(&state) {
+        let mut store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(index) = store.conversation_index(&conversation_id) else {
+        let Some(index) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
         store.state.schema = STATE_SCHEMA;
@@ -2519,20 +2987,20 @@ async fn conversation_rename(
         store.save();
     }
     audit_agent(
-        &state,
-        &session,
-        &request_ctx,
+        state,
+        session,
+        request_ctx,
         "agent.conversation.rename",
         "success",
         Some("agent_conversation"),
-        Some(&conversation_id),
+        Some(conversation_id),
         json!({
             "conversationId": conversation_id,
             "titleChars": title_chars,
         }),
     )
     .await;
-    conversation_response(&state, &conversation_id)
+    conversation_response_with(state, conversation_id, access)
 }
 
 #[derive(Deserialize)]
@@ -2552,6 +3020,50 @@ async fn conversation_send(
     if let Err(response) = require_admin(&session, "仅实例管理员可使用 Agent") {
         return response;
     }
+    send_message_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &query,
+        request,
+        ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_conversation_send(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(conversation_id): AxumPath<String>,
+    Query(query): Query<AgentStreamQuery>,
+    Json(request): Json<SendMessageRequest>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    send_message_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &query,
+        request,
+        ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn send_message_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conversation_id: &str,
+    query: &AgentStreamQuery,
+    request: SendMessageRequest,
+    access: ConversationAccess,
+) -> Response {
     let text = request.text.trim().to_string();
     if text.is_empty() {
         return json_error(StatusCode::BAD_REQUEST, "agent.message", "消息内容不能为空");
@@ -2575,11 +3087,11 @@ async fn conversation_send(
         );
     }
     let run_id = {
-        let mut store = match lock_store(&state) {
+        let mut store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+        let Some(conv_idx) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
         let conv = &store.state.conversations[conv_idx];
@@ -2664,13 +3176,13 @@ async fn conversation_send(
         run_id
     };
     audit_agent(
-        &state,
-        &session,
-        &request_ctx,
+        state,
+        session,
+        request_ctx,
         "agent.message.send",
         "success",
         Some("agent_conversation"),
-        Some(&conversation_id),
+        Some(conversation_id),
         json!({
             "conversationId": conversation_id,
             "runId": run_id,
@@ -2678,22 +3190,22 @@ async fn conversation_send(
         }),
     )
     .await;
-    let actor = AgentActor::from_session(&session);
-    if stream_requested(&query) {
+    let actor = AgentActor::from_session(session);
+    if stream_requested(query) {
         return drive_run_streaming_response(
-            state,
+            state.clone(),
             actor,
             Some(request_ctx.request_id.clone()),
-            conversation_id,
+            conversation_id.to_string(),
             run_id,
         )
         .await;
     }
     if let Err(response) = drive_run(
-        &state,
+        state,
         &actor,
         Some(&request_ctx.request_id),
-        &conversation_id,
+        conversation_id,
         &run_id,
         None,
     )
@@ -2701,7 +3213,7 @@ async fn conversation_send(
     {
         return response;
     }
-    conversation_response(&state, &conversation_id)
+    conversation_response_with(state, conversation_id, &access)
 }
 
 async fn run_continue(
@@ -2711,16 +3223,59 @@ async fn run_continue(
     AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
     Query(query): Query<AgentStreamQuery>,
 ) -> Response {
-    let stream_mode = stream_requested(&query);
     if let Err(response) = require_admin(&session, "仅实例管理员可继续 Agent 运行") {
         return response;
     }
+    continue_run_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &run_id,
+        &query,
+        &ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_run_continue(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<AgentStreamQuery>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    continue_run_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &run_id,
+        &query,
+        &ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn continue_run_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conversation_id: &str,
+    run_id: &str,
+    query: &AgentStreamQuery,
+    access: &ConversationAccess,
+) -> Response {
+    let stream_mode = stream_requested(query);
     let pending = {
-        let store = match lock_store(&state) {
+        let store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+        let Some(conv_idx) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
         let Some(run) = store.state.conversations[conv_idx]
@@ -2745,15 +3300,15 @@ async fn run_continue(
     let Some(pending) = pending else {
         // 运行已结束：幂等返回当前对话详情。
         return if stream_mode {
-            conversation_stream_response(&state, &conversation_id)
+            conversation_stream_response(state, conversation_id)
         } else {
-            conversation_response(&state, &conversation_id)
+            conversation_response_with(state, conversation_id, access)
         };
     };
     let mut resolved = Vec::new();
     let mut still_pending = Vec::new();
     for item in pending {
-        match resolve_pending(&state, &item) {
+        match resolve_pending(state, &item) {
             Some(done) => resolved.push(done),
             None => still_pending.push(item),
         }
@@ -2762,21 +3317,21 @@ async fn run_continue(
     let mut needs_drive = false;
     let mut failure: Option<(String, String)> = None;
     {
-        let mut store = match lock_store(&state) {
+        let mut store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+        let Some(conv_idx) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
-        let Some(run_idx) = store.run_index(&conversation_id, &run_id) else {
+        let Some(run_idx) = store.run_index(conversation_id, run_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
         };
         if store.state.conversations[conv_idx].runs[run_idx].status != "waiting_approval" {
             return if stream_mode {
-                conversation_stream_response(&state, &conversation_id)
+                conversation_stream_response(state, conversation_id)
             } else {
-                conversation_response(&state, &conversation_id)
+                conversation_response_with(state, conversation_id, access)
             };
         }
         for done in resolved {
@@ -2825,69 +3380,69 @@ async fn run_continue(
     }
     if let Some((code, _)) = &failure {
         audit_agent(
-            &state,
-            &session,
-            &request_ctx,
+            state,
+            session,
+            request_ctx,
             "agent.run.failed",
             "failure",
             Some("agent_run"),
-            Some(&run_id),
+            Some(run_id),
             json!({ "conversationId": conversation_id, "runId": run_id, "error": code }),
         )
         .await;
         publish_agent_event(
-            &state,
+            state,
             "agent.run.failed",
             json!({ "conversationId": conversation_id, "runId": run_id, "error": code }),
         );
     } else {
         audit_agent(
-            &state,
-            &session,
-            &request_ctx,
+            state,
+            session,
+            request_ctx,
             "agent.run.continue",
             "success",
             Some("agent_run"),
-            Some(&run_id),
+            Some(run_id),
             json!({
                 "conversationId": conversation_id,
                 "runId": run_id,
                 "resolved": resolved_count,
-                "remaining": still_pending_count(&state, &conversation_id, &run_id),
+                "remaining": still_pending_count(state, conversation_id, run_id),
             }),
         )
         .await;
     }
-    let actor = AgentActor::from_session(&session);
+    let actor = AgentActor::from_session(session);
     if needs_drive {
         if stream_mode {
             return drive_run_streaming_response(
-                state,
+                state.clone(),
                 actor,
                 Some(request_ctx.request_id.clone()),
-                conversation_id,
-                run_id,
+                conversation_id.to_string(),
+                run_id.to_string(),
             )
             .await;
         }
         if let Err(response) = drive_run(
-            &state,
+            state,
             &actor,
             Some(&request_ctx.request_id),
-            &conversation_id,
-            &run_id,
+            conversation_id,
+            run_id,
             None,
         )
         .await
         {
             return response;
         }
-        return conversation_response(&state, &conversation_id);
+        return conversation_response_with(state, conversation_id, access);
     }
     if stream_mode {
-        conversation_stream_response(&state, &conversation_id)
+        conversation_stream_response(state, conversation_id)
     } else {
-        conversation_response(&state, &conversation_id)
+        conversation_response_with(state, conversation_id, access)
     }
 }
 
@@ -2902,15 +3457,54 @@ async fn run_cancel(
     if let Err(response) = require_admin(&session, "仅实例管理员可取消 Agent 运行") {
         return response;
     }
+    cancel_run_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &run_id,
+        &ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_run_cancel(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    cancel_run_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &run_id,
+        &ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn cancel_run_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conversation_id: &str,
+    run_id: &str,
+    access: &ConversationAccess,
+) -> Response {
     let pending = {
-        let mut store = match lock_store(&state) {
+        let mut store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+        let Some(conv_idx) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
-        let Some(run_idx) = store.run_index(&conversation_id, &run_id) else {
+        let Some(run_idx) = store.run_index(conversation_id, run_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
         };
         let status = store.state.conversations[conv_idx].runs[run_idx]
@@ -2970,13 +3564,13 @@ async fn run_cancel(
         }
     }
     audit_agent(
-        &state,
-        &session,
-        &request_ctx,
+        state,
+        session,
+        request_ctx,
         "agent.run.cancelled",
         "success",
         Some("agent_run"),
-        Some(&run_id),
+        Some(run_id),
         json!({
             "conversationId": conversation_id,
             "runId": run_id,
@@ -2985,7 +3579,7 @@ async fn run_cancel(
     )
     .await;
     publish_agent_event(
-        &state,
+        state,
         "agent.run.cancelled",
         json!({
             "conversationId": conversation_id,
@@ -2993,7 +3587,7 @@ async fn run_cancel(
             "pendingCount": pending.len(),
         }),
     );
-    conversation_response(&state, &conversation_id)
+    conversation_response_with(state, conversation_id, access)
 }
 
 /// 为仍有工具调用但缺少工具结果的助手消息补齐取消占位，保证重试时对话对模型保持合法。
@@ -3038,6 +3632,49 @@ async fn run_retry(
     if let Err(response) = require_admin(&session, "仅实例管理员可重试 Agent 运行") {
         return response;
     }
+    retry_run_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &run_id,
+        &query,
+        &ConversationAccess::Admin,
+    )
+    .await
+}
+
+async fn member_run_retry(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<AgentStreamQuery>,
+) -> Response {
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    retry_run_inner(
+        &state,
+        &session,
+        &request_ctx,
+        &conversation_id,
+        &run_id,
+        &query,
+        &ConversationAccess::Owned(session.account_id.clone()),
+    )
+    .await
+}
+
+async fn retry_run_inner(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    conversation_id: &str,
+    run_id: &str,
+    query: &AgentStreamQuery,
+    access: &ConversationAccess,
+) -> Response {
     if console::saved_model_gateway_config(&state.data_dir).is_none() {
         return json_error(
             StatusCode::CONFLICT,
@@ -3046,14 +3683,14 @@ async fn run_retry(
         );
     }
     let new_run_id = {
-        let mut store = match lock_store(&state) {
+        let mut store = match lock_store(state) {
             Ok(store) => store,
             Err(response) => return response,
         };
-        let Some(conv_idx) = store.conversation_index(&conversation_id) else {
+        let Some(conv_idx) = access.find_index(&store, conversation_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
         };
-        let Some(run_idx) = store.run_index(&conversation_id, &run_id) else {
+        let Some(run_idx) = store.run_index(conversation_id, run_id) else {
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
         };
         let status = store.state.conversations[conv_idx].runs[run_idx]
@@ -3108,7 +3745,7 @@ async fn run_retry(
                 error: None,
                 error_message: None,
                 usage: RunUsage::default(),
-                retried_from: Some(run_id.clone()),
+                retried_from: Some(run_id.to_string()),
                 context: None,
             });
             conv.updated_at_ms = now;
@@ -3117,9 +3754,9 @@ async fn run_retry(
         new_run_id
     };
     audit_agent(
-        &state,
-        &session,
-        &request_ctx,
+        state,
+        session,
+        request_ctx,
         "agent.run.retry",
         "success",
         Some("agent_run"),
@@ -3131,22 +3768,22 @@ async fn run_retry(
         }),
     )
     .await;
-    let actor = AgentActor::from_session(&session);
-    if stream_requested(&query) {
+    let actor = AgentActor::from_session(session);
+    if stream_requested(query) {
         return drive_run_streaming_response(
-            state,
+            state.clone(),
             actor,
             Some(request_ctx.request_id.clone()),
-            conversation_id,
+            conversation_id.to_string(),
             new_run_id,
         )
         .await;
     }
     if let Err(response) = drive_run(
-        &state,
+        state,
         &actor,
         Some(&request_ctx.request_id),
-        &conversation_id,
+        conversation_id,
         &new_run_id,
         None,
     )
@@ -3154,7 +3791,520 @@ async fn run_retry(
     {
         return response;
     }
-    conversation_response(&state, &conversation_id)
+    conversation_response_with(state, conversation_id, access)
+}
+
+/* -------------------- 成员侧 Agent 工作台（/api/agent 路由） -------------------- */
+
+async fn member_read_only(
+    State(_state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    json_error(
+        StatusCode::FORBIDDEN,
+        "agent.read-only",
+        "Agent 配置由实例管理员维护，成员只读",
+    )
+}
+
+async fn member_agent_view(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    let specs = match tool_catalog(&state) {
+        Ok(specs) => specs,
+        Err(message) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "agent.catalog", message)
+        }
+    };
+    let config = console::saved_model_gateway_config(&state.data_dir);
+    let owned_ids = match db_owned_conversation_ids(&state, &session.account_id).await {
+        Ok(ids) => ids,
+        Err(response) => return response,
+    };
+    let (conversations, policy_mode, scheduled_tasks, context_config) = match lock_store(&state) {
+        Ok(store) => (
+            conversation_summaries(&store, Some(&owned_ids)),
+            store.tool_policy_mode(),
+            scheduled_tasks_view(&store, now_ms()),
+            store.context_config(),
+        ),
+        Err(response) => return response,
+    };
+    Json(json!({
+        "scope": "member",
+        "accountId": session.account_id,
+        "gateway": model_gateway::settings_view(config.as_ref()),
+        "toolPolicy": policy_view(&policy_mode),
+        "context": context_config.view(),
+        "tools": tool_catalog_view(&specs),
+        "conversations": conversations,
+        "scheduledTasks": scheduled_tasks,
+        "bridge": super::agent_bridge::member_view_json(&state),
+        "readOnly": {
+            "gateway": true,
+            "toolPolicy": true,
+            "context": true,
+            "scheduledTasks": true,
+            "desktopBridge": true,
+        },
+        "limits": {
+            "maxConversations": MAX_CONVERSATIONS,
+            "maxMessagesPerConversation": MAX_MESSAGES_PER_CONVERSATION,
+            "maxTurnsPerRun": MAX_TURNS_PER_RUN,
+            "maxScheduledTasks": MAX_SCHEDULED_TASKS,
+            "minScheduledIntervalHours": MIN_SCHEDULED_INTERVAL_HOURS,
+            "maxScheduledIntervalHours": MAX_SCHEDULED_INTERVAL_HOURS,
+            "maxContextChars": context_config.max_chars,
+        },
+    }))
+    .into_response()
+}
+
+async fn member_gateway_get(
+    State(state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    let config = console::saved_model_gateway_config(&state.data_dir);
+    Json(model_gateway::settings_view(config.as_ref())).into_response()
+}
+
+async fn member_policy_get(
+    State(state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    let mode = match lock_store(&state) {
+        Ok(store) => store.tool_policy_mode(),
+        Err(response) => return response,
+    };
+    Json(policy_view(&mode)).into_response()
+}
+
+async fn member_context_get(
+    State(state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    let config = match lock_store(&state) {
+        Ok(store) => store.context_config(),
+        Err(response) => return response,
+    };
+    Json(config.view()).into_response()
+}
+
+async fn member_tools_get(
+    State(state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    let specs = match tool_catalog(&state) {
+        Ok(specs) => specs,
+        Err(message) => {
+            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "agent.catalog", message)
+        }
+    };
+    Json(json!({ "tools": tool_catalog_view(&specs) })).into_response()
+}
+
+async fn member_scheduled_get(
+    State(state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    let tasks = match lock_store(&state) {
+        Ok(store) => scheduled_tasks_view(&store, now_ms()),
+        Err(response) => return response,
+    };
+    Json(json!({ "scheduledTasks": tasks })).into_response()
+}
+
+async fn member_bridge_get(
+    State(state): State<PlatformWebState>,
+    Extension(_session): Extension<PlatformSession>,
+) -> Response {
+    Json(super::agent_bridge::member_view_json(&state)).into_response()
+}
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct PendingDecisionRequest {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+fn parse_optional_agent_body<T: serde::de::DeserializeOwned + Default>(
+    body: &Bytes,
+) -> Result<T, Response> {
+    let text = std::str::from_utf8(body)
+        .map_err(|_| json_error(StatusCode::BAD_REQUEST, "agent.request", "请求体不是 UTF-8"))?;
+    if text.trim().is_empty() {
+        return Ok(T::default());
+    }
+    serde_json::from_str::<T>(text).map_err(|_| {
+        json_error(
+            StatusCode::BAD_REQUEST,
+            "agent.request",
+            "请求体不是合法 JSON 或含未知字段",
+        )
+    })
+}
+
+/// 成员工具审批前置校验：对话必须归属当前账号，运行与待审批调用必须真实存在且仍处于待确认状态；
+/// 任何越权或不匹配一律 404 `agent.not-found`（不泄露他人对话/运行是否存在）。
+fn owned_pending_tool_name(
+    state: &PlatformWebState,
+    owner: &str,
+    conversation_id: &str,
+    run_id: &str,
+    invocation_id: &str,
+) -> Result<String, Response> {
+    let store = lock_store(state)?;
+    let Some(conv_idx) = store.conversation_index(conversation_id) else {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "agent.not-found",
+            "对话不存在",
+        ));
+    };
+    if store.state.conversations[conv_idx].account_id.as_deref() != Some(owner) {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "agent.not-found",
+            "对话不存在",
+        ));
+    }
+    let Some(run) = store.state.conversations[conv_idx]
+        .runs
+        .iter()
+        .find(|run| run.run_id == run_id)
+    else {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "agent.not-found",
+            "运行记录不存在",
+        ));
+    };
+    if run.status != "waiting_approval" {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "agent.not-found",
+            "待审批调用不存在",
+        ));
+    }
+    let Some(pending) = run
+        .pending
+        .iter()
+        .find(|item| item.invocation_id == invocation_id)
+    else {
+        return Err(json_error(
+            StatusCode::NOT_FOUND,
+            "agent.not-found",
+            "待审批调用不存在",
+        ));
+    };
+    Ok(pending.tool_name.clone())
+}
+
+fn member_host_tool_error(error: host_tools::HostToolError) -> Response {
+    let status = match error.code {
+        "capability.not-found" => StatusCode::NOT_FOUND,
+        "kernel.unavailable" => StatusCode::INTERNAL_SERVER_ERROR,
+        _ => StatusCode::BAD_REQUEST,
+    };
+    json_error(status, error.code, &error.message)
+}
+
+fn member_kernel_error(error: hivepost_core::KernelError) -> Response {
+    super::workspace::kernel_error_response(error)
+}
+
+enum PendingDecisionOutcome {
+    Decided {
+        executed: bool,
+        failure: Option<String>,
+        job: Option<Value>,
+    },
+    Rejected(Response),
+}
+
+async fn decide_member_pending(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    invocation_id: &str,
+    approve: bool,
+    note: Option<&str>,
+) -> PendingDecisionOutcome {
+    if invocation_id.starts_with("bridge-") {
+        return match super::agent_bridge::decide_job_for_member(
+            state,
+            invocation_id,
+            approve,
+            &session.username,
+        ) {
+            Ok(job) => PendingDecisionOutcome::Decided {
+                executed: approve,
+                failure: None,
+                job: Some(job),
+            },
+            Err((status, code, message)) => {
+                PendingDecisionOutcome::Rejected(json_error(status, code, &message))
+            }
+        };
+    }
+    if invocation_id.starts_with("tool-") {
+        if approve {
+            if let Err(error) = host_tools::decide(
+                &state.host_tools,
+                invocation_id,
+                true,
+                &session.username,
+                note,
+            ) {
+                return PendingDecisionOutcome::Rejected(member_host_tool_error(error));
+            }
+            return match host_tools::execute(state, invocation_id, &session.username).await {
+                Ok(_) => PendingDecisionOutcome::Decided {
+                    executed: true,
+                    failure: None,
+                    job: None,
+                },
+                Err(error) => PendingDecisionOutcome::Decided {
+                    executed: false,
+                    failure: Some(error.code.to_string()),
+                    job: None,
+                },
+            };
+        }
+        return match host_tools::decide(
+            &state.host_tools,
+            invocation_id,
+            false,
+            &session.username,
+            note,
+        ) {
+            Ok(_) => PendingDecisionOutcome::Decided {
+                executed: false,
+                failure: None,
+                job: None,
+            },
+            Err(error) => PendingDecisionOutcome::Rejected(member_host_tool_error(error)),
+        };
+    }
+    // 插件动作（内核能力调用）：批准后执行并发布插件事件；拒绝只记录决定。
+    let decided = match state.kernel.lock() {
+        Ok(mut kernel) => {
+            kernel.decide_capability_invocation(invocation_id, approve, &session.username, note)
+        }
+        Err(_) => {
+            return PendingDecisionOutcome::Rejected(json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "kernel.unavailable",
+                "内核状态锁不可用",
+            ))
+        }
+    };
+    if let Err(error) = decided {
+        return PendingDecisionOutcome::Rejected(member_kernel_error(error));
+    }
+    if !approve {
+        return PendingDecisionOutcome::Decided {
+            executed: false,
+            failure: None,
+            job: None,
+        };
+    }
+    let executed = match state.kernel.lock() {
+        Ok(mut kernel) => kernel.execute_capability_invocation(invocation_id, &session.username),
+        Err(_) => {
+            return PendingDecisionOutcome::Decided {
+                executed: false,
+                failure: Some("kernel.unavailable".to_string()),
+                job: None,
+            };
+        }
+    };
+    match executed {
+        Ok(result) => {
+            super::events::publish_plugin_events(
+                state,
+                Some(&session.account_id),
+                "account",
+                Some(&request_ctx.request_id),
+                "capability",
+                &result.published_events,
+            )
+            .await;
+            PendingDecisionOutcome::Decided {
+                executed: true,
+                failure: None,
+                job: None,
+            }
+        }
+        Err(error) => PendingDecisionOutcome::Decided {
+            executed: false,
+            failure: Some(error.code().unwrap_or("capability.failed").to_string()),
+            job: None,
+        },
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn member_pending_decision(
+    state: PlatformWebState,
+    session: PlatformSession,
+    request_ctx: RequestContext,
+    conversation_id: String,
+    run_id: String,
+    invocation_id: String,
+    body: Bytes,
+    approve: bool,
+) -> Response {
+    let request: PendingDecisionRequest = match parse_optional_agent_body(&body) {
+        Ok(value) => value,
+        Err(response) => return response,
+    };
+    if let Err(response) = member_require_owned(&state, &session, &conversation_id).await {
+        return response;
+    }
+    let tool_name = match owned_pending_tool_name(
+        &state,
+        &session.account_id,
+        &conversation_id,
+        &run_id,
+        &invocation_id,
+    ) {
+        Ok(name) => name,
+        Err(response) => return response,
+    };
+    let transport = if invocation_id.starts_with("bridge-") {
+        "desktop"
+    } else if invocation_id.starts_with("tool-") {
+        "host"
+    } else {
+        "plugin"
+    };
+    let base_detail = json!({
+        "conversationId": conversation_id,
+        "runId": run_id,
+        "invocationId": invocation_id,
+        "tool": tool_name,
+        "transport": transport,
+    });
+    let action = if approve {
+        "agent.tool.approve"
+    } else {
+        "agent.tool.deny"
+    };
+    match decide_member_pending(
+        &state,
+        &session,
+        &request_ctx,
+        &invocation_id,
+        approve,
+        request.note.as_deref(),
+    )
+    .await
+    {
+        PendingDecisionOutcome::Rejected(response) => {
+            let mut detail = base_detail;
+            detail["result"] = json!("rejected");
+            audit_agent(
+                &state,
+                &session,
+                &request_ctx,
+                action,
+                "failure",
+                Some("capability"),
+                Some(&invocation_id),
+                detail,
+            )
+            .await;
+            response
+        }
+        PendingDecisionOutcome::Decided {
+            executed,
+            failure,
+            job,
+        } => {
+            let mut audit_detail = base_detail.clone();
+            audit_detail["executed"] = json!(executed);
+            if let Some(code) = &failure {
+                audit_detail["failure"] = json!(code);
+            }
+            audit_agent(
+                &state,
+                &session,
+                &request_ctx,
+                action,
+                if failure.is_some() {
+                    "failure"
+                } else {
+                    "success"
+                },
+                Some("capability"),
+                Some(&invocation_id),
+                audit_detail,
+            )
+            .await;
+            let mut payload = json!({
+                "invocationId": invocation_id,
+                "tool": tool_name,
+                "conversationId": conversation_id,
+                "runId": run_id,
+                "executed": executed,
+            });
+            if approve {
+                payload["approved"] = json!(true);
+            } else {
+                payload["denied"] = json!(true);
+            }
+            if let Some(code) = failure {
+                payload["failure"] = json!(code);
+            }
+            if let Some(job) = job {
+                payload["job"] = job;
+            }
+            Json(payload).into_response()
+        }
+    }
+}
+
+async fn member_pending_approve(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id, invocation_id)): AxumPath<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    member_pending_decision(
+        state,
+        session,
+        request_ctx,
+        conversation_id,
+        run_id,
+        invocation_id,
+        body,
+        true,
+    )
+    .await
+}
+
+async fn member_pending_deny(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath((conversation_id, run_id, invocation_id)): AxumPath<(String, String, String)>,
+    body: Bytes,
+) -> Response {
+    member_pending_decision(
+        state,
+        session,
+        request_ctx,
+        conversation_id,
+        run_id,
+        invocation_id,
+        body,
+        false,
+    )
+    .await
 }
 
 /* -------------------- Agent 定时任务（定义 + 手动触发 + 调度器执行） -------------------- */
@@ -3481,17 +4631,27 @@ async fn trigger_scheduled_task(
             }
         }
         if conv_idx.is_none() {
-            if store.state.conversations.len() >= MAX_CONVERSATIONS {
+            let unowned_count = store
+                .state
+                .conversations
+                .iter()
+                .filter(|conv| conv.account_id.is_none())
+                .count();
+            if unowned_count >= MAX_CONVERSATIONS {
                 let removable = store
                     .state
                     .conversations
                     .iter()
                     .enumerate()
                     .filter(|(_, conv)| {
-                        conv.runs
-                            .last()
-                            .map(|run| run.status != "running" && run.status != "waiting_approval")
-                            .unwrap_or(true)
+                        conv.account_id.is_none()
+                            && conv
+                                .runs
+                                .last()
+                                .map(|run| {
+                                    run.status != "running" && run.status != "waiting_approval"
+                                })
+                                .unwrap_or(true)
                     })
                     .min_by_key(|(_, conv)| conv.updated_at_ms)
                     .map(|(index, _)| index);
@@ -3502,6 +4662,9 @@ async fn trigger_scheduled_task(
                     None => return Err("agent.too-many-conversations".to_string()),
                 }
             }
+            if store.state.conversations.len() >= MAX_TOTAL_CONVERSATIONS {
+                return Err("agent.too-many-conversations".to_string());
+            }
             store.state.schema = STATE_SCHEMA;
             store.state.next_seq = store.state.next_seq.saturating_add(1);
             let id = format!("conv-{:06}", store.state.next_seq);
@@ -3509,6 +4672,7 @@ async fn trigger_scheduled_task(
             store.state.conversations.push(AgentConversation {
                 id,
                 title,
+                account_id: None,
                 created_at_ms: now,
                 updated_at_ms: now,
                 messages: Vec::new(),

@@ -94,6 +94,18 @@
     accountProfile: null,
     accountProfileError: "",
     profileAvatarDraft: null,
+    agent: {
+      loading: false,
+      loaded: false,
+      overview: null,
+      conversations: [],
+      activeId: null,
+      conversation: null,
+      error: "",
+      notice: "",
+      busy: false,
+      streaming: null,
+    },
   };
   var wasm = null;
   var idleTimer = null;
@@ -160,6 +172,16 @@
       "plugin.delisted": "插件已下架，禁止安装/启用",
       "plugin.advisory.blocked": "插件存在严重安全公告，已阻止操作",
       "platform.unavailable": "服务暂时不可用，请稍后重试",
+      "agent.not-found": "对话或运行不存在（或无权访问）",
+      "agent.gateway-unconfigured": "模型网关尚未由实例管理员配置",
+      "agent.read-only": "Agent 配置由实例管理员维护，成员只读",
+      "agent.run-active": "对话有进行中或待审批的运行，请先处理",
+      "agent.busy": "上一次运行仍在进行中，请稍候",
+      "agent.message": "消息内容不能为空或超过长度/字符限制",
+      "agent.title": "对话标题需为 1–40 个字符且不含控制字符",
+      "agent.conversation-full": "对话消息已达上限，请新建对话",
+      "agent.too-many-conversations": "对话数量已达上限，请先删除旧对话",
+      "agent.internal": "Agent 请求失败，请稍后重试",
     };
     if (code && map[code]) return map[code];
     if (error && error.message) return error.message;
@@ -979,6 +1001,13 @@
     appRoot.appendChild(elements.error);
     appRoot.appendChild(elements.settingsPanel);
     appRoot.appendChild(elements.ordinaryPanel);
+    elements.agentPanel = h("section", {
+      id: "agent-workbench",
+      className: "panel agent-workbench",
+      "aria-labelledby": "agent-workbench-title",
+      hidden: true,
+    });
+    appRoot.appendChild(elements.agentPanel);
     appRoot.appendChild(elements.onboardingPanel);
     appRoot.appendChild(elements.vaultPanel);
   }
@@ -2233,6 +2262,9 @@
     }
     if (IS_ACCOUNT_VIEW) {
       elements.viewNav.appendChild(navLink("/workspace", "nav-workspace-link", "进入工作区"));
+      elements.viewNav.appendChild(
+        navLink("/workspace#agent-workbench", "nav-agent-link", "Agent 工作台")
+      );
       elements.viewNav.appendChild(navLink("/studio", "nav-studio-link", "创作台"));
     } else {
       elements.viewNav.appendChild(
@@ -2245,6 +2277,24 @@
             if (elements.ordinaryPanel && elements.ordinaryPanel.scrollIntoView) {
               try {
                 elements.ordinaryPanel.scrollIntoView({ block: "start" });
+              } catch (_) {}
+            }
+          },
+        })
+      );
+      elements.viewNav.appendChild(
+        h("a", {
+          href: "#agent-workbench",
+          id: "nav-agent-view",
+          text: "Agent 工作台",
+          onclick: function (event) {
+            event.preventDefault();
+            if (!local.agent.loaded && !local.agent.loading) {
+              loadAgentWorkbench().catch(function () {});
+            }
+            if (elements.agentPanel && elements.agentPanel.scrollIntoView) {
+              try {
+                elements.agentPanel.scrollIntoView({ block: "start" });
               } catch (_) {}
             }
           },
@@ -2295,6 +2345,808 @@
     }
   }
 
+  // ---------------- 成员 Agent 工作台（/workspace 内视图，API /api/agent/*） ----------------
+
+  function agentTime(ms) {
+    if (!ms) return "—";
+    try {
+      return new Date(ms).toLocaleString("zh-CN", { hour12: false });
+    } catch (_) {
+      return "—";
+    }
+  }
+
+  function agentStatusLabel(status) {
+    var map = {
+      idle: "空闲",
+      running: "运行中",
+      waiting_approval: "等待工具审批",
+      completed: "已完成",
+      failed: "失败",
+      cancelled: "已取消",
+    };
+    return map[status] || status || "空闲";
+  }
+
+  async function agentNdjsonFetch(path, body, onEvent) {
+    if (!session.csrfToken) throw new AppError("auth.required", "缺少会话令牌");
+    var response;
+    try {
+      response = await fetch(path, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Accept: "application/x-ndjson",
+          "X-Hivepost-CSRF": session.csrfToken,
+        },
+        credentials: "same-origin",
+        body: JSON.stringify(body || {}),
+      });
+    } catch (_) {
+      throw new AppError("workspace.http", "网络请求失败，请检查连接后重试");
+    }
+    if (!response.ok) {
+      var data = null;
+      try {
+        data = await response.json();
+      } catch (_) {
+        data = null;
+      }
+      var code = (data && data.code) || (response.status === 401 ? "auth.required" : "workspace.http");
+      var message = (data && data.error) || "请求失败（HTTP " + response.status + "）";
+      throw new AppError(code, message, response.status);
+    }
+    function dispatchLine(line) {
+      var trimmed = String(line || "").trim();
+      if (!trimmed) return;
+      try {
+        onEvent(JSON.parse(trimmed));
+      } catch (_) {}
+    }
+    if (!response.body || !response.body.getReader) {
+      var text = await response.text();
+      text.split("\n").forEach(dispatchLine);
+      return;
+    }
+    var reader = response.body.getReader();
+    var decoder = new TextDecoder();
+    var buffer = "";
+    while (true) {
+      var chunk = await reader.read();
+      if (chunk.done) break;
+      buffer += decoder.decode(chunk.value, { stream: true });
+      var lines = buffer.split("\n");
+      buffer = lines.pop();
+      lines.forEach(dispatchLine);
+    }
+    buffer += decoder.decode();
+    if (buffer.trim()) dispatchLine(buffer);
+  }
+
+  async function loadAgentWorkbench() {
+    if (IS_ACCOUNT_VIEW || local.restricted === "password") return;
+    if (!elements.agentPanel) return;
+    local.agent.loading = true;
+    local.agent.error = "";
+    renderAgentPanel();
+    try {
+      var overview = await apiJson("GET", "/api/agent");
+      local.agent.overview = overview;
+      local.agent.conversations = overview.conversations || [];
+      local.agent.loaded = true;
+      if (local.agent.activeId) {
+        var stillThere = local.agent.conversations.some(function (item) {
+          return item.id === local.agent.activeId;
+        });
+        if (stillThere) {
+          await loadAgentConversation(local.agent.activeId, true);
+        } else {
+          local.agent.activeId = null;
+          local.agent.conversation = null;
+        }
+      }
+    } catch (error) {
+      local.agent.error = humanize(error);
+    }
+    local.agent.loading = false;
+    renderAgentPanel();
+  }
+
+  async function loadAgentConversation(conversationId, skipRender) {
+    var data = await apiJson(
+      "GET",
+      "/api/agent/conversations/" + encodeURIComponent(conversationId)
+    );
+    local.agent.activeId = conversationId;
+    local.agent.conversation = data.conversation || null;
+    if (!skipRender) renderAgentPanel();
+  }
+
+  async function createAgentConversation(title) {
+    if (local.agent.busy) return;
+    local.agent.busy = true;
+    local.agent.error = "";
+    renderAgentPanel();
+    try {
+      var payload = {};
+      var trimmed = (title || "").trim();
+      if (trimmed) payload.title = trimmed;
+      var created = await apiJson("POST", "/api/agent/conversations", payload);
+      local.agent.activeId = created.conversation.id;
+      local.agent.conversation = created.conversation;
+      var overview = await apiJson("GET", "/api/agent");
+      local.agent.overview = overview;
+      local.agent.conversations = overview.conversations || [];
+      local.agent.notice = "已新建对话。";
+    } catch (error) {
+      local.agent.error = humanize(error);
+    }
+    local.agent.busy = false;
+    renderAgentPanel();
+  }
+
+  async function renameAgentConversation(conversationId) {
+    if (local.agent.busy) return;
+    var current = (local.agent.conversations || []).find(function (item) {
+      return item.id === conversationId;
+    });
+    var next = window.prompt("重命名对话（1–40 个字符）", current ? current.title : "");
+    if (next === null) return;
+    next = next.trim();
+    if (!next) return;
+    local.agent.busy = true;
+    local.agent.error = "";
+    try {
+      var result = await apiJson(
+        "POST",
+        "/api/agent/conversations/" + encodeURIComponent(conversationId) + "/rename",
+        { title: next }
+      );
+      if (local.agent.activeId === conversationId) {
+        local.agent.conversation = result.conversation || local.agent.conversation;
+      }
+      var overview = await apiJson("GET", "/api/agent");
+      local.agent.overview = overview;
+      local.agent.conversations = overview.conversations || [];
+      local.agent.notice = "已重命名对话。";
+    } catch (error) {
+      local.agent.error = humanize(error);
+    }
+    local.agent.busy = false;
+    renderAgentPanel();
+  }
+
+  async function deleteAgentConversation(conversationId) {
+    if (local.agent.busy) return;
+    if (!window.confirm("删除这个对话及其消息与运行记录？")) return;
+    local.agent.busy = true;
+    local.agent.error = "";
+    renderAgentPanel();
+    try {
+      await apiJson(
+        "DELETE",
+        "/api/agent/conversations/" + encodeURIComponent(conversationId)
+      );
+      if (local.agent.activeId === conversationId) {
+        local.agent.activeId = null;
+        local.agent.conversation = null;
+      }
+      var overview = await apiJson("GET", "/api/agent");
+      local.agent.overview = overview;
+      local.agent.conversations = overview.conversations || [];
+      local.agent.notice = "已删除对话。";
+    } catch (error) {
+      local.agent.error = humanize(error);
+    }
+    local.agent.busy = false;
+    renderAgentPanel();
+  }
+
+  async function streamAgentRun(path, conversationId) {
+    local.agent.busy = true;
+    local.agent.error = "";
+    local.agent.notice = "";
+    local.agent.streaming = {
+      conversationId: conversationId,
+      runId: "",
+      text: "",
+      cancelled: false,
+    };
+    var streamState = local.agent.streaming;
+    renderAgentPanel();
+    try {
+      await agentNdjsonFetch(path, {}, function (event) {
+        if (!event || !event.type) return;
+        if (event.type === "start") {
+          streamState.runId = event.runId || "";
+        } else if (event.type === "delta") {
+          streamState.text += event.text || "";
+          renderAgentPanel();
+        } else if (event.type === "done") {
+          if (event.conversation) local.agent.conversation = event.conversation;
+        } else if (event.type === "error") {
+          local.agent.error = humanize(
+            new AppError(event.code || "agent.internal", event.message || "运行失败")
+          );
+        }
+      });
+    } catch (error) {
+      local.agent.error = humanize(error);
+    }
+    local.agent.streaming = null;
+    local.agent.busy = false;
+    try {
+      await loadAgentConversation(conversationId, true);
+      var overview = await apiJson("GET", "/api/agent");
+      local.agent.overview = overview;
+      local.agent.conversations = overview.conversations || [];
+    } catch (error) {
+      if (!local.agent.error) local.agent.error = humanize(error);
+    }
+    renderAgentPanel();
+  }
+
+  function sendAgentMessage() {
+    if (local.agent.busy || !local.agent.activeId) return;
+    var input = document.getElementById("agent-message-input");
+    var text = input ? input.value.trim() : "";
+    if (!text) {
+      local.agent.error = "请输入消息内容。";
+      renderAgentPanel();
+      return;
+    }
+    var conversationId = local.agent.activeId;
+    local.agent.error = "";
+    streamAgentRun(
+      "/api/agent/conversations/" + encodeURIComponent(conversationId) + "/messages?stream=1",
+      conversationId
+    ).catch(function () {});
+  }
+
+  function continueAgentRun(conversationId, runId) {
+    if (local.agent.busy) return;
+    streamAgentRun(
+      "/api/agent/conversations/" +
+        encodeURIComponent(conversationId) +
+        "/runs/" +
+        encodeURIComponent(runId) +
+        "/continue?stream=1",
+      conversationId
+    ).catch(function () {});
+  }
+
+  function retryAgentRun(conversationId, runId) {
+    if (local.agent.busy) return;
+    streamAgentRun(
+      "/api/agent/conversations/" +
+        encodeURIComponent(conversationId) +
+        "/runs/" +
+        encodeURIComponent(runId) +
+        "/retry?stream=1",
+      conversationId
+    ).catch(function () {});
+  }
+
+  async function cancelAgentRun(conversationId, runId) {
+    if (local.agent.busy) return;
+    local.agent.busy = true;
+    local.agent.error = "";
+    renderAgentPanel();
+    try {
+      await apiJson(
+        "POST",
+        "/api/agent/conversations/" +
+          encodeURIComponent(conversationId) +
+          "/runs/" +
+          encodeURIComponent(runId) +
+          "/cancel",
+        {}
+      );
+      local.agent.notice = "运行已取消。";
+      await loadAgentConversation(conversationId, true);
+      var overview = await apiJson("GET", "/api/agent");
+      local.agent.overview = overview;
+      local.agent.conversations = overview.conversations || [];
+    } catch (error) {
+      local.agent.error = humanize(error);
+    }
+    local.agent.busy = false;
+    renderAgentPanel();
+  }
+
+  async function decideAgentPending(conversationId, runId, invocationId, approve) {
+    if (local.agent.busy) return;
+    local.agent.busy = true;
+    local.agent.error = "";
+    local.agent.notice = "";
+    renderAgentPanel();
+    try {
+      await apiJson(
+        "POST",
+        "/api/agent/conversations/" +
+          encodeURIComponent(conversationId) +
+          "/runs/" +
+          encodeURIComponent(runId) +
+          "/pending/" +
+          encodeURIComponent(invocationId) +
+          (approve ? "/approve" : "/deny"),
+        {}
+      );
+      local.agent.busy = false;
+      continueAgentRun(conversationId, runId);
+    } catch (error) {
+      local.agent.busy = false;
+      local.agent.error = humanize(error);
+      renderAgentPanel();
+    }
+  }
+
+  function renderAgentPanel() {
+    if (!elements.agentPanel || IS_ACCOUNT_VIEW) return;
+    var panel = elements.agentPanel;
+    panel.hidden = local.restricted === "password";
+    if (panel.hidden) return;
+    clearNode(panel);
+    var overview = local.agent.overview || {};
+    var gateway = overview.gateway || {};
+    var gatewayConfig = gateway.config || {};
+    var policy = overview.toolPolicy || {};
+    var context = overview.context || {};
+    var scheduledTasks = overview.scheduledTasks || [];
+    var bridge = overview.bridge || {};
+    var conversations = local.agent.conversations || [];
+    var active = local.agent.conversation;
+    var streaming = local.agent.streaming;
+
+    panel.appendChild(
+      h(
+        "div",
+        { className: "agent-head" },
+        h(
+          "div",
+          null,
+          h("h2", { id: "agent-workbench-title", text: "Agent 工作台" }),
+          h("p", {
+            className: "hint",
+            text:
+              "与 Agent 对话并完成任务：仅可访问本人的对话与运行；模型网关、工具审批策略、上下文来源、定时任务与桌面桥由实例管理员配置，此处只读。",
+          })
+        ),
+        h("button", {
+          type: "button",
+          id: "agent-refresh",
+          text: local.agent.loading ? "刷新中…" : "刷新",
+          disabled: local.agent.loading,
+          onclick: function () {
+            loadAgentWorkbench().catch(function () {});
+          },
+        })
+      )
+    );
+
+    panel.appendChild(
+      h("p", {
+        id: "agent-readonly-config",
+        className: "hint agent-readonly-config",
+        text:
+          "模型网关：" +
+          (gateway.configured ? gatewayConfig.model || "已配置" : "未配置") +
+          " · 工具策略：" +
+          (policy.mode || "manual") +
+          " · 上下文来源：" +
+          ((context.sources || []).join("、") || "未启用") +
+          " · 定时任务：" +
+          scheduledTasks.length +
+          " 个 · 桌面桥节点：" +
+          ((bridge.nodes || []).length) +
+          " 个（只读）",
+      })
+    );
+    if (local.agent.error) {
+      panel.appendChild(h("p", { id: "agent-error", className: "error", role: "alert", text: local.agent.error }));
+    }
+    if (local.agent.notice) {
+      panel.appendChild(h("p", { id: "agent-notice", className: "hint", text: local.agent.notice }));
+    }
+
+    var titleInput = h("input", {
+      id: "agent-title-input",
+      type: "text",
+      maxlength: "40",
+      autocomplete: "off",
+      placeholder: "新对话标题（可选）",
+      "aria-label": "新对话标题",
+    });
+    var newForm = h(
+      "form",
+      {
+        id: "agent-new-conversation-form",
+        className: "agent-new-form",
+        onsubmit: function (event) {
+          event.preventDefault();
+          var value = titleInput.value || "";
+          titleInput.value = "";
+          createAgentConversation(value).catch(function () {});
+        },
+      },
+      titleInput,
+      h("button", {
+        type: "submit",
+        id: "agent-new-conversation",
+        text: "新建对话",
+        disabled: local.agent.busy,
+      })
+    );
+
+    var convList = h("div", { id: "agent-conversation-list", className: "agent-conversation-list" });
+    if (!conversations.length) {
+      convList.appendChild(
+        h("p", {
+          className: "hint",
+          text: local.agent.loading ? "正在读取 Agent 状态…" : "还没有对话，点击「新建对话」开始。",
+        })
+      );
+    }
+    conversations.forEach(function (item) {
+      var isActive = item.id === local.agent.activeId;
+      convList.appendChild(
+        h(
+          "div",
+          { className: "agent-conversation" + (isActive ? " active" : ""), dataset: { conversationId: item.id } },
+          h(
+            "button",
+            {
+              type: "button",
+              className: "agent-conv-open",
+              disabled: local.agent.busy,
+              onclick: function () {
+                loadAgentConversation(item.id).catch(function (error) {
+                  local.agent.error = humanize(error);
+                  renderAgentPanel();
+                });
+              },
+            },
+            h("strong", { text: item.title || "新对话" }),
+            h("span", {
+              className: "hint",
+              text:
+                agentStatusLabel(item.status) +
+                " · " +
+                (item.messageCount || 0) +
+                " 条消息 · " +
+                agentTime(item.updatedAtMs),
+            })
+          ),
+          h(
+            "div",
+            { className: "agent-conv-actions" },
+            h("button", {
+              type: "button",
+              className: "agent-conv-rename",
+              text: "重命名",
+              disabled: local.agent.busy,
+              onclick: function () {
+                renameAgentConversation(item.id).catch(function () {});
+              },
+            }),
+            h("button", {
+              type: "button",
+              className: "agent-conv-delete danger",
+              text: "删除",
+              disabled: local.agent.busy,
+              onclick: function () {
+                deleteAgentConversation(item.id).catch(function () {});
+              },
+            })
+          )
+        )
+      );
+    });
+
+    var main = h("div", { id: "agent-thread", className: "agent-main" });
+    if (!active) {
+      main.appendChild(
+        h("div", {
+          className: "empty",
+          text: "新建或选择一个对话后即可与 Agent 对话；回复流式显示，工具调用需在本人对话中批准。",
+        })
+      );
+    } else {
+      main.appendChild(
+        h(
+          "div",
+          { className: "agent-thread-head" },
+          h(
+            "div",
+            null,
+            h("strong", { id: "agent-active-title", text: active.title || "新对话" }),
+            h("span", {
+              className: "hint",
+              text:
+                " · " +
+                (active.messages || []).length +
+                " 条消息 · 更新于 " +
+                agentTime(active.updatedAtMs),
+            })
+          ),
+          h(
+            "div",
+            { className: "agent-conv-actions" },
+            h("button", {
+              type: "button",
+              id: "agent-rename-active",
+              text: "重命名",
+              disabled: local.agent.busy,
+              onclick: function () {
+                renameAgentConversation(active.id).catch(function () {});
+              },
+            }),
+            h("button", {
+              type: "button",
+              id: "agent-delete-active",
+              className: "danger",
+              text: "删除",
+              disabled: local.agent.busy,
+              onclick: function () {
+                deleteAgentConversation(active.id).catch(function () {});
+              },
+            })
+          )
+        )
+      );
+
+      var messagesBox = h("div", { id: "agent-messages", className: "agent-messages" });
+      var messages = active.messages || [];
+      if (!messages.length) {
+        messagesBox.appendChild(h("p", { className: "hint", text: "还没有消息。输入任务后，模型会按需调用工具并把结果回填继续生成回复。" }));
+      }
+      messages.forEach(function (msg) {
+        if (msg.role === "user") {
+          messagesBox.appendChild(
+            h(
+              "div",
+              { className: "agent-msg user" },
+              h("div", { className: "agent-msg-meta", text: "你 · " + agentTime(msg.atMs) }),
+              h("div", { className: "agent-msg-text", text: msg.content || "" })
+            )
+          );
+        } else if (msg.role === "assistant") {
+          var assistantBox = h(
+            "div",
+            { className: "agent-msg assistant" },
+            h("div", { className: "agent-msg-meta", text: "Agent · " + agentTime(msg.atMs) })
+          );
+          if (msg.content) {
+            assistantBox.appendChild(h("div", { className: "agent-msg-text", text: msg.content }));
+          }
+          if (msg.toolCalls && msg.toolCalls.length) {
+            var calls = h("div", { className: "agent-tool-calls" });
+            msg.toolCalls.forEach(function (call) {
+              calls.appendChild(h("span", { className: "agent-tool-tag", text: "调用工具 " + (call.name || "tool") }));
+            });
+            assistantBox.appendChild(calls);
+          }
+          messagesBox.appendChild(assistantBox);
+        } else if (msg.role === "tool") {
+          var fullText = msg.content || "";
+          var preview = fullText.length > 1200 ? fullText.slice(0, 1200) + "\n…（已截断显示）" : fullText;
+          messagesBox.appendChild(
+            h(
+              "div",
+              { className: "agent-msg tool" },
+              h("div", { className: "agent-msg-meta", text: "工具结果 · " + (msg.toolName || "tool") }),
+              h("pre", { className: "agent-tool-result", text: preview })
+            )
+          );
+        }
+      });
+      if (streaming && streaming.text) {
+        messagesBox.appendChild(
+          h(
+            "div",
+            { className: "agent-msg assistant streaming" },
+            h("div", { className: "agent-msg-meta", text: "Agent · 正在回复…" }),
+            h("div", { className: "agent-msg-text", text: streaming.text })
+          )
+        );
+      }
+      main.appendChild(messagesBox);
+
+      var runs = active.runs || [];
+      var lastRun = runs.length ? runs[runs.length - 1] : null;
+      if (lastRun) {
+        if (lastRun.context) {
+          var ctx = lastRun.context;
+          main.appendChild(
+            h("p", {
+              id: "agent-context-meta",
+              className: "hint agent-context-meta",
+              text:
+                "上下文引用：" +
+                ((ctx.sources || []).join("、") || "无") +
+                " · 引用 " +
+                ((ctx.items || []).length) +
+                " 条 · " +
+                (ctx.chars || 0) +
+                " 字符" +
+                (ctx.truncated ? " · 已截断" : "") +
+                " · digest " +
+                (ctx.digest || "").slice(0, 12),
+            })
+          );
+        }
+        if (lastRun.status === "waiting_approval") {
+          var pendingList = lastRun.pending || [];
+          var approvalBox = h(
+            "div",
+            { id: "agent-approval", className: "agent-approval" },
+            h("strong", {
+              text:
+                "等待工具审批（" +
+                pendingList.length +
+                " 个待处理调用）",
+            }),
+            h("p", {
+              className: "hint",
+              text: "批准后宿主执行工具并把结果回填给模型继续生成回复；拒绝会告知模型调用被拒。桌面桥任务批准后进入节点队列。",
+            })
+          );
+          pendingList.forEach(function (item) {
+            approvalBox.appendChild(
+              h(
+                "div",
+                { className: "agent-approval-item", dataset: { invocationId: item.invocationId } },
+                h(
+                  "div",
+                  { className: "agent-approval-head" },
+                  h("strong", { text: item.toolName || "tool" }),
+                  h("span", { className: "hint", text: item.invocationId })
+                ),
+                h(
+                  "div",
+                  { className: "actions" },
+                  h("button", {
+                    type: "button",
+                    className: "agent-pending-approve",
+                    text: local.agent.busy ? "处理中…" : "批准并执行",
+                    disabled: local.agent.busy,
+                    onclick: function () {
+                      decideAgentPending(active.id, lastRun.runId, item.invocationId, true).catch(function () {});
+                    },
+                  }),
+                  h("button", {
+                    type: "button",
+                    className: "agent-pending-deny",
+                    text: "拒绝",
+                    disabled: local.agent.busy,
+                    onclick: function () {
+                      decideAgentPending(active.id, lastRun.runId, item.invocationId, false).catch(function () {});
+                    },
+                  })
+                )
+              )
+            );
+          });
+          if (local.agent.busy) {
+            approvalBox.appendChild(h("p", { className: "hint", text: "正在处理审批…" }));
+          }
+          main.appendChild(approvalBox);
+        }
+        if (lastRun.status === "running") {
+          main.appendChild(
+            h(
+              "div",
+              { id: "agent-run-status", className: "agent-run-status" },
+              h("span", { className: "hint", text: "运行中…" }),
+              h("button", {
+                type: "button",
+                id: "agent-cancel-run",
+                className: "danger",
+                text: "取消运行",
+                disabled: local.agent.busy,
+                onclick: function () {
+                  cancelAgentRun(active.id, lastRun.runId).catch(function () {});
+                },
+              })
+            )
+          );
+        } else if (lastRun.status === "failed" || lastRun.status === "cancelled") {
+          main.appendChild(
+            h(
+              "div",
+              { id: "agent-run-status", className: "agent-run-status" },
+              h("span", {
+                className: "error",
+                text:
+                  (lastRun.status === "cancelled" ? "已取消" : "运行失败") +
+                  " · " +
+                  (lastRun.error || "") +
+                  (lastRun.errorMessage ? "：" + lastRun.errorMessage : ""),
+              }),
+              h("button", {
+                type: "button",
+                id: "agent-retry-run",
+                text: "重试",
+                disabled: local.agent.busy,
+                onclick: function () {
+                  retryAgentRun(active.id, lastRun.runId).catch(function () {});
+                },
+              })
+            )
+          );
+        } else if (lastRun.status === "waiting_approval") {
+          main.appendChild(
+            h(
+              "div",
+              { id: "agent-run-status", className: "agent-run-status" },
+              h("button", {
+                type: "button",
+                id: "agent-continue-run",
+                text: "继续运行",
+                disabled: local.agent.busy,
+                onclick: function () {
+                  continueAgentRun(active.id, lastRun.runId);
+                },
+              }),
+              h("button", {
+                type: "button",
+                id: "agent-cancel-run",
+                className: "danger",
+                text: "取消运行",
+                disabled: local.agent.busy,
+                onclick: function () {
+                  cancelAgentRun(active.id, lastRun.runId).catch(function () {});
+                },
+              })
+            )
+          );
+        }
+      }
+      if (streaming && local.agent.busy && !streaming.text) {
+        main.appendChild(h("p", { className: "hint", text: "正在生成回复…" }));
+      }
+
+      var input = h("textarea", {
+        id: "agent-message-input",
+        rows: "3",
+        maxlength: "4000",
+        placeholder: "输入消息（最多 4000 字符）",
+        "aria-label": "消息内容",
+        disabled: local.agent.busy,
+      });
+      var form = h(
+        "form",
+        {
+          id: "agent-message-form",
+          className: "agent-message-form",
+          onsubmit: function (event) {
+            event.preventDefault();
+            sendAgentMessage();
+          },
+        },
+        input,
+        h("div", { className: "actions" },
+          h("button", {
+            type: "submit",
+            id: "agent-send-message",
+            text: local.agent.busy ? "运行中…" : "发送",
+            disabled: local.agent.busy,
+          })
+        )
+      );
+      main.appendChild(form);
+    }
+
+    panel.appendChild(
+      h(
+        "div",
+        { className: "agent-layout" },
+        h("aside", { className: "agent-sidebar" }, newForm, convList),
+        main
+      )
+    );
+  }
+
   function render() {
     if (!elements.status) renderShell();
     renderViewNav();
@@ -2316,6 +3168,7 @@
     var restricted = Boolean(local.restricted);
     renderSettingsPanel();
     renderOrdinaryPanel();
+    renderAgentPanel();
     renderOnboarding();
     renderVaultPanel();
     renderWorkspaceShell();
@@ -6427,6 +7280,7 @@
       setStatus("已登录：" + session.username + "。", "info");
       render();
       await refreshWorkspaces();
+      await loadAgentWorkbench();
       appRoot.setAttribute("aria-busy", "false");
     } catch (error) {
       setError(humanize(error));

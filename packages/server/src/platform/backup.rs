@@ -267,6 +267,42 @@ const BACKUP_TABLES_V13: &[&str] = &[
     "schema_migrations",
 ];
 
+/// schema v15 平台表清单（31 表 = v13 30 表 + `agent_conversations`；v14 只加账号公开资料列，
+/// v15 新增成员 Agent 对话归属表；对话正文仍在本机 `data/ops/agent.json`）。
+const BACKUP_TABLES_V15: &[&str] = &[
+    "roles",
+    "accounts",
+    "agent_conversations",
+    "account_roots",
+    "account_devices",
+    "account_totp",
+    "workspaces",
+    "workspace_memberships",
+    "workspace_invitations",
+    "workspace_directories",
+    "workspace_key_epochs",
+    "workspace_key_envelopes",
+    "workspace_recovery_packages",
+    "workspace_objects",
+    "workspace_object_refs",
+    "workspace_quotas",
+    "workspace_plugins",
+    "workspace_recovery_claims",
+    "server_apps",
+    "server_app_migrations",
+    "workspace_apps",
+    "instance_settings",
+    "media_assets",
+    "content_types",
+    "content_entries",
+    "content_terms",
+    "content_entry_terms",
+    "instance_role_grants",
+    "sessions",
+    "audit_events",
+    "schema_migrations",
+];
+
 fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
     if schema_version <= 2 {
         BACKUP_TABLES_V2
@@ -280,8 +316,10 @@ fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
         BACKUP_TABLES_V8
     } else if schema_version == 12 {
         BACKUP_TABLES_V12
-    } else {
+    } else if schema_version <= 14 {
         BACKUP_TABLES_V13
+    } else {
+        BACKUP_TABLES_V15
     }
 }
 
@@ -289,6 +327,7 @@ fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
 const INSERT_ORDER: &[&str] = &[
     "roles",
     "accounts",
+    "agent_conversations",
     "account_roots",
     "account_devices",
     "account_totp",
@@ -5457,7 +5496,7 @@ mod tests {
             format: PLATFORM_PAYLOAD_FORMAT.to_string(),
             format_version: PLATFORM_FORMAT_VERSION,
             schema_version: PLATFORM_SCHEMA_VERSION,
-            tables: BACKUP_TABLES_V13
+            tables: BACKUP_TABLES_V15
                 .iter()
                 .map(|table| {
                     let rows = if *table == "schema_migrations" {
@@ -5498,7 +5537,7 @@ mod tests {
             format: PLATFORM_PAYLOAD_FORMAT.to_string(),
             format_version: PLATFORM_FORMAT_VERSION,
             schema_version: PLATFORM_SCHEMA_VERSION,
-            tables: BACKUP_TABLES_V12
+            tables: BACKUP_TABLES_V15
                 .iter()
                 .map(|table| ((*table).to_string(), Vec::new()))
                 .collect(),
@@ -5647,7 +5686,7 @@ mod tests {
             schema_version: PLATFORM_SCHEMA_VERSION,
             apps: Vec::new(),
         };
-        let platform = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V13);
+        let platform = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V15);
         validate_app_data_payload(&payload, &platform).unwrap();
         let encrypted = encrypt_app_data_payload(&payload, "synthetic-backup-pass").unwrap();
         let text = String::from_utf8_lossy(&encrypted);
@@ -5911,6 +5950,8 @@ mod tests {
         assert_eq!(backup_tables_for_schema(11), BACKUP_TABLES_V8);
         assert_eq!(backup_tables_for_schema(12), BACKUP_TABLES_V12);
         assert_eq!(backup_tables_for_schema(13), BACKUP_TABLES_V13);
+        assert_eq!(backup_tables_for_schema(14), BACKUP_TABLES_V13);
+        assert_eq!(backup_tables_for_schema(15), BACKUP_TABLES_V15);
         // v3 旧备份：19 表集合可读取/校验（不含 workspace_recovery_claims）。
         assert!(!BACKUP_TABLES_V3.contains(&"workspace_recovery_claims"));
         assert!(BACKUP_TABLES.contains(&"workspace_recovery_claims"));
@@ -5944,10 +5985,14 @@ mod tests {
             assert!(BACKUP_TABLES_V12.contains(&table));
             assert!(!BACKUP_TABLES_V8.contains(&table));
         }
-        // v13 备份：30 表 = v12 + media_assets。
+        // v13/v14 备份：30 表 = v12 + media_assets（v14 只加账号公开资料列）。
         assert_eq!(BACKUP_TABLES_V13.len(), 30);
         assert!(BACKUP_TABLES_V13.contains(&"media_assets"));
         assert!(!BACKUP_TABLES_V12.contains(&"media_assets"));
+        // v15 备份：31 表 = v13 + agent_conversations。
+        assert_eq!(BACKUP_TABLES_V15.len(), 31);
+        assert!(BACKUP_TABLES_V15.contains(&"agent_conversations"));
+        assert!(!BACKUP_TABLES_V13.contains(&"agent_conversations"));
         let v3_payload = payload_with_schema(3, BACKUP_TABLES_V3);
         validate_platform_payload(&v3_payload).unwrap();
         // v4–v6 备份：20 表集合（含 workspace_recovery_claims；v5 仅 RLS 策略、v6 仅实例级临时运维表，均无新备份表）。
@@ -5973,9 +6018,14 @@ mod tests {
         // v12 备份：29 表集合（新增类型化内容 4 表）。
         let v12_payload = payload_with_schema(12, BACKUP_TABLES_V12);
         validate_platform_payload(&v12_payload).unwrap();
-        // v13 备份：30 表集合（新增媒体资产表）。
-        let v13_payload = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V13);
+        // v13/v14 备份：30 表集合（v14 只加账号公开资料列，不增表）。
+        let v13_payload = payload_with_schema(13, BACKUP_TABLES_V13);
         validate_platform_payload(&v13_payload).unwrap();
+        let v14_payload = payload_with_schema(14, BACKUP_TABLES_V13);
+        validate_platform_payload(&v14_payload).unwrap();
+        // v15 备份：31 表集合（新增 agent_conversations 归属表）。
+        let v15_payload = payload_with_schema(PLATFORM_SCHEMA_VERSION, BACKUP_TABLES_V15);
+        validate_platform_payload(&v15_payload).unwrap();
         // 表集合与 schema 版本错配必须 corrupt，不得静默忽略新表/缺表。
         let v4_missing_claims = payload_with_schema(4, BACKUP_TABLES_V3);
         assert_eq!(
@@ -6020,7 +6070,7 @@ mod tests {
             "server-backup.corrupt"
         );
         // 更高 schema 备份：platform.schema-ahead 拒绝。
-        let future = payload_with_schema(PLATFORM_SCHEMA_VERSION + 1, BACKUP_TABLES_V13);
+        let future = payload_with_schema(PLATFORM_SCHEMA_VERSION + 1, BACKUP_TABLES_V15);
         assert_eq!(
             validate_platform_payload(&future).unwrap_err().code,
             "platform.schema-ahead"

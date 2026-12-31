@@ -127,7 +127,7 @@ impl WebAppAssets {
             site_name,
             "workspace",
             "工作区",
-            "<p class=\"hint\" id=\"app-view-hint\">工作区 · 首次体验 · 设置 · 保险柜（可选）</p>",
+            "<p class=\"hint\" id=\"app-view-hint\">工作区 · Agent 工作台 · 首次体验 · 设置 · 保险柜（可选）</p>",
             "需要启用 JavaScript 才能使用 Web 工作区。",
         )
     }
@@ -136,7 +136,7 @@ impl WebAppAssets {
     /// 与 `/workspace` 的工作区、保险柜、首次体验视图分离；由同一 `app.js` 按视图构建。
     pub fn render_account_page(&self, site_name: &str, username: &str, is_admin: bool) -> String {
         let space_href = format!("/space/{}", percent_encode(username.trim().as_bytes()));
-        let mut quick_nav = "<nav class=\"view-nav\" id=\"account-quick-nav\" aria-label=\"账户导航\"><a href=\"/workspace\">进入工作区</a><a href=\"/studio\">创作台</a>".to_string();
+        let mut quick_nav = "<nav class=\"view-nav\" id=\"account-quick-nav\" aria-label=\"账户导航\"><a href=\"/workspace\">进入工作区</a><a href=\"/workspace#agent-workbench\">Agent 工作台</a><a href=\"/studio\">创作台</a>".to_string();
         if !username.trim().is_empty() {
             quick_nav.push_str(&format!(
                 "<a href=\"{}\">我的个人空间</a>",
@@ -188,7 +188,7 @@ impl WebAppAssets {
     pub fn render_studio_page(&self, site_name: &str, username: &str, is_admin: bool) -> String {
         let space_href = format!("/space/{}", percent_encode(username.trim().as_bytes()));
         let mut quick_nav = String::from(
-            "<nav class=\"studio-nav\" id=\"studio-quick-nav\" aria-label=\"创作台导航\"><a href=\"/workspace\">进入工作区</a><a href=\"/account\">账户设置</a>",
+            "<nav class=\"studio-nav\" id=\"studio-quick-nav\" aria-label=\"创作台导航\"><a href=\"/workspace\">进入工作区</a><a href=\"/workspace#agent-workbench\">Agent 工作台</a><a href=\"/account\">账户设置</a>",
         );
         if !username.trim().is_empty() {
             quick_nav.push_str(&format!(
@@ -369,6 +369,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::api_tokens::console_routes())
         .merge(super::webhooks::console_routes())
         .merge(super::agent::routes())
+        .merge(super::agent::member_routes())
         .merge(super::agent_bridge::console_routes())
         .merge(super::updates::console_routes())
         .merge(super::notices::console_routes())

@@ -2597,7 +2597,7 @@ fn sap_10_error_status_mapping_and_compatibility_constants() {
     assert_eq!(hivepost_server::platform::backup::SERVER_BACKUP_VERSION, 5);
     assert_eq!(
         hivepost_server::platform::migrations::PLATFORM_SCHEMA_VERSION,
-        14
+        15
     );
 }
 

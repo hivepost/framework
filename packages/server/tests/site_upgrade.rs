@@ -611,7 +611,7 @@ async fn overwrite_upgrade_runs_site_migrations_and_preserves_user_data() {
         .await
         .expect("query schema version")
         .get(0);
-    assert_eq!(version, 14);
+    assert_eq!(version, 15);
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -664,12 +664,12 @@ async fn upgrade_applies_pending_database_migrations_automatically() {
     )
     .unwrap();
 
-    // 启动：连接旧库时自动应用待执行迁移（v9 → v14），站点状态同步升级。
+    // 启动：连接旧库时自动应用待执行迁移（v9 → v15），站点状态同步升级。
     let log = tmp.path().join("upgrade-db.log");
     let (guard, _) = spawn_site(&site, port, Some(&log));
     let log_text = wait_log_contains(&log, "完成迁移", Duration::from_secs(15));
     assert!(
-        log_text.contains("schema v14") && log_text.contains("本次应用 5 项迁移"),
+        log_text.contains("schema v15") && log_text.contains("本次应用 6 项迁移"),
         "数据库迁移日志不符合预期：{log_text}"
     );
     assert!(
@@ -688,8 +688,8 @@ async fn upgrade_applies_pending_database_migrations_automatically() {
         .expect("query schema state");
     let max_version: i32 = row.get(0);
     let applied_count: i32 = row.get(1);
-    assert_eq!(max_version, 14, "启动应自动迁移到最新平台 schema");
-    assert_eq!(applied_count, 14);
+    assert_eq!(max_version, 15, "启动应自动迁移到最新平台 schema");
+    assert_eq!(applied_count, 15);
     let email_column = client
         .query_one(
             "SELECT count(*)::int FROM information_schema.columns WHERE table_schema = 'hivepost_platform' AND table_name = 'accounts' AND column_name = 'email'",

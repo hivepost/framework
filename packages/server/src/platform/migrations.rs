@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 14;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 15;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -1010,6 +1010,20 @@ CREATE INDEX accounts_avatar_media_idx
     ON hivepost_platform.accounts (avatar_media_id);
 "#;
 
+/// 迁移 15：成员 Agent 对话归属（R3 成员侧 Agent 工作台）。
+/// 对话消息/运行正文仍保存在本机 `data/ops/agent.json`（复用现有 Agent 运行时）；
+/// 平台表只记录对话 id 与归属账号 `account_id`，成员 API 的每次读写都以该表 SQL 归属校验为准，
+/// 账号删除时级联清理；系统定时任务对话（无归属账号）不落表。
+const MIGRATION_0015_SQL: &str = r#"
+CREATE TABLE hivepost_platform.agent_conversations (
+    id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
+    account_id TEXT NOT NULL REFERENCES hivepost_platform.accounts(id) ON DELETE CASCADE,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now()
+);
+CREATE INDEX agent_conversations_account_idx
+    ON hivepost_platform.agent_conversations (account_id, created_at DESC);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1080,6 +1094,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 14,
         name: "platform_public_profiles",
         sql: MIGRATION_0014_SQL,
+    },
+    Migration {
+        version: 15,
+        name: "platform_agent_conversations",
+        sql: MIGRATION_0015_SQL,
     },
 ];
 

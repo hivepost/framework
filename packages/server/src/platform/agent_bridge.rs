@@ -656,6 +656,123 @@ fn bridge_view_json(store: &AgentBridgeStore) -> Value {
     })
 }
 
+/// 成员侧只读桌面桥视图：节点配置与任务元信息由实例管理员维护，成员只读。
+pub(crate) fn member_view_json(state: &PlatformWebState) -> Value {
+    match state.bridge.lock() {
+        Ok(mut store) => {
+            store.reload_if_changed();
+            bridge_view_json(&store)
+        }
+        Err(_) => json!({
+            "contractVersion": CONTRACT_VERSION,
+            "nodes": [],
+            "jobs": [],
+            "endpoints": {
+                "register": "/api/agent-bridge/v1/register",
+                "poll": "/api/agent-bridge/v1/poll",
+                "result": "/api/agent-bridge/v1/jobs/{jobId}/result",
+            },
+            "limits": {
+                "maxNodes": MAX_NODES,
+                "maxCapabilitiesPerNode": MAX_CAPABILITIES_PER_NODE,
+                "maxInputBytes": MAX_INPUT_BYTES,
+                "maxResultBytes": MAX_RESULT_BYTES,
+                "jobTtlMs": DEFAULT_JOB_TTL_MS,
+            },
+        }),
+    }
+}
+
+type BridgeDecisionError = (StatusCode, &'static str, String);
+
+fn decide_job_inner(
+    state: &PlatformWebState,
+    job_id: &str,
+    approve: bool,
+    actor: &str,
+) -> Result<(Value, String), BridgeDecisionError> {
+    let mut store = state.bridge.lock().map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "bridge.unavailable",
+            "Agent 桌面桥状态锁不可用".to_string(),
+        )
+    })?;
+    store.reload_if_changed();
+    if store.expire_jobs() {
+        store.save();
+    }
+    let node_ok = store
+        .state
+        .jobs
+        .iter()
+        .find(|job| job.job_id == job_id)
+        .map(|job| {
+            store.state.nodes.iter().any(|node| {
+                node.node_id == job.node_id
+                    && node
+                        .capabilities
+                        .iter()
+                        .any(|cap| cap.id == job.capability_id)
+            })
+        })
+        .unwrap_or(false);
+    let Some(job) = store.state.jobs.iter_mut().find(|job| job.job_id == job_id) else {
+        return Err((
+            StatusCode::NOT_FOUND,
+            "bridge.not-found",
+            "桌面桥任务不存在".to_string(),
+        ));
+    };
+    if job.status != "pending_confirmation" {
+        return Err((
+            StatusCode::CONFLICT,
+            "bridge.state",
+            format!("桌面桥任务不在待确认状态：{}", job.status),
+        ));
+    }
+    let now = now_ms();
+    if approve {
+        if !node_ok {
+            job.status = "failed".to_string();
+            job.failure = Some("bridge.node-unavailable".to_string());
+            job.failure_message = Some("桌面节点或能力已不可用".to_string());
+            job.completed_at_ms = Some(now);
+            job.input = None;
+            let error = (
+                StatusCode::CONFLICT,
+                "bridge.node-unavailable",
+                "桌面节点或能力已不可用，任务已标记失败".to_string(),
+            );
+            store.save();
+            return Err(error);
+        }
+        job.status = "queued".to_string();
+        job.decided_at_ms = Some(now);
+        job.decided_by = Some(actor.to_string());
+    } else {
+        job.status = "denied".to_string();
+        job.decided_at_ms = Some(now);
+        job.decided_by = Some(actor.to_string());
+        job.failure = Some("user-denied".to_string());
+        job.input = None;
+    }
+    let view = job_view(job);
+    let node_id = job.node_id.clone();
+    store.save();
+    Ok((view, node_id))
+}
+
+/// 成员侧审批/拒绝绑定到本人待审批运行中的桌面桥任务（调用方已校验对话归属与待审批项）。
+pub(crate) fn decide_job_for_member(
+    state: &PlatformWebState,
+    job_id: &str,
+    approve: bool,
+    actor: &str,
+) -> Result<Value, BridgeDecisionError> {
+    decide_job_inner(state, job_id, approve, actor).map(|(view, _)| view)
+}
+
 async fn bridge_view(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
@@ -852,63 +969,9 @@ async fn job_approve(
     {
         return response;
     }
-    let (view, node_id) = {
-        let mut store = match lock_bridge(&state) {
-            Ok(store) => store,
-            Err(response) => return response,
-        };
-        if store.expire_jobs() {
-            store.save();
-        }
-        let node_ok = store
-            .state
-            .jobs
-            .iter()
-            .find(|job| job.job_id == job_id)
-            .map(|job| {
-                store.state.nodes.iter().any(|node| {
-                    node.node_id == job.node_id
-                        && node
-                            .capabilities
-                            .iter()
-                            .any(|cap| cap.id == job.capability_id)
-                })
-            })
-            .unwrap_or(false);
-        let Some(job) = store.state.jobs.iter_mut().find(|job| job.job_id == job_id) else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "bridge.not-found",
-                "桌面桥任务不存在",
-            );
-        };
-        if job.status != "pending_confirmation" {
-            return json_error(
-                StatusCode::CONFLICT,
-                "bridge.state",
-                format!("桌面桥任务不在待确认状态：{}", job.status),
-            );
-        }
-        if !node_ok {
-            job.status = "failed".to_string();
-            job.failure = Some("bridge.node-unavailable".to_string());
-            job.failure_message = Some("桌面节点或能力已不可用".to_string());
-            job.completed_at_ms = Some(now_ms());
-            job.input = None;
-            store.save();
-            return json_error(
-                StatusCode::CONFLICT,
-                "bridge.node-unavailable",
-                "桌面节点或能力已不可用，任务已标记失败",
-            );
-        }
-        job.status = "queued".to_string();
-        job.decided_at_ms = Some(now_ms());
-        job.decided_by = Some(session.username.clone());
-        let view = job_view(job);
-        let node_id = job.node_id.clone();
-        store.save();
-        (view, node_id)
+    let (view, node_id) = match decide_job_inner(&state, &job_id, true, &session.username) {
+        Ok(value) => value,
+        Err((status, code, message)) => return json_error(status, code, &message),
     };
     audit_bridge(
         &state,
@@ -935,37 +998,9 @@ async fn job_deny(
     {
         return response;
     }
-    let (view, node_id) = {
-        let mut store = match lock_bridge(&state) {
-            Ok(store) => store,
-            Err(response) => return response,
-        };
-        if store.expire_jobs() {
-            store.save();
-        }
-        let Some(job) = store.state.jobs.iter_mut().find(|job| job.job_id == job_id) else {
-            return json_error(
-                StatusCode::NOT_FOUND,
-                "bridge.not-found",
-                "桌面桥任务不存在",
-            );
-        };
-        if job.status != "pending_confirmation" {
-            return json_error(
-                StatusCode::CONFLICT,
-                "bridge.state",
-                format!("桌面桥任务不在待确认状态：{}", job.status),
-            );
-        }
-        job.status = "denied".to_string();
-        job.decided_at_ms = Some(now_ms());
-        job.decided_by = Some(session.username.clone());
-        job.failure = Some("user-denied".to_string());
-        job.input = None;
-        let view = job_view(job);
-        let node_id = job.node_id.clone();
-        store.save();
-        (view, node_id)
+    let (view, node_id) = match decide_job_inner(&state, &job_id, false, &session.username) {
+        Ok(value) => value,
+        Err((status, code, message)) => return json_error(status, code, &message),
     };
     audit_bridge(
         &state,

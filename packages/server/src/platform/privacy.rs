@@ -565,6 +565,27 @@ async fn collect_account_data(
                     })
                     .collect();
 
+                let agent_conversation_rows = tx
+                    .query(
+                        "SELECT id,
+                                (EXTRACT(EPOCH FROM created_at) * 1000)::bigint AS created_at_ms
+                         FROM hivepost_platform.agent_conversations
+                         WHERE account_id = $1
+                         ORDER BY created_at ASC, id ASC",
+                        &[&subject_id],
+                    )
+                    .await?;
+                let agent_conversations: Vec<Value> = agent_conversation_rows
+                    .into_iter()
+                    .map(|row| {
+                        json!({
+                            "conversationId": row.get::<_, String>("id"),
+                            "createdAtMs": row.get::<_, Option<i64>>("created_at_ms"),
+                        })
+                    })
+                    .collect();
+                let agent_conversation_count = agent_conversations.len();
+
                 let account = json!({
                     "format": "hivepost-account-export",
                     "schema": 1,
@@ -587,6 +608,8 @@ async fn collect_account_data(
                     "devices": devices,
                     "sessions": sessions,
                     "activeSessionCount": active_sessions,
+                    "agentConversations": agent_conversations,
+                    "agentConversationCount": agent_conversation_count,
                 });
 
                 let membership_rows = tx
@@ -745,6 +768,7 @@ async fn collect_account_data(
                         "memberships": membership_count,
                         "entries": entry_count,
                         "mediaAssets": media_count,
+                        "agentConversations": agent_conversation_count,
                     }),
                     username,
                 }))
