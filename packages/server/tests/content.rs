@@ -6,7 +6,7 @@
 mod support;
 
 use serde_json::{json, Value};
-use std::io::{Read, Write};
+use std::io::{Cursor, Read, Write};
 use std::net::{TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
@@ -167,6 +167,63 @@ fn header_line(head: &str, name: &str) -> String {
         .and_then(|line| line.split_once(':'))
         .map(|(_, value)| value.trim().to_string())
         .unwrap_or_default()
+}
+
+fn http_raw(
+    port: u16,
+    method: &str,
+    path: &str,
+    body: Option<&[u8]>,
+    content_type: Option<&str>,
+    headers: &[(&str, &str)],
+) -> (u16, String, Vec<u8>) {
+    let mut stream = TcpStream::connect(("127.0.0.1", port)).expect("connect http");
+    let payload = body.unwrap_or(&[]);
+    let mut request = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\nContent-Length: {}\r\n",
+        payload.len()
+    );
+    if let Some(value) = content_type {
+        request.push_str(&format!("Content-Type: {value}\r\n"));
+    }
+    for (key, value) in headers {
+        request.push_str(&format!("{key}: {value}\r\n"));
+    }
+    request.push_str("\r\n");
+    stream.write_all(request.as_bytes()).unwrap();
+    stream.write_all(payload).unwrap();
+    stream.flush().unwrap();
+    let mut response = Vec::new();
+    stream.read_to_end(&mut response).unwrap();
+    let split = response
+        .windows(4)
+        .position(|window| window == b"\r\n\r\n")
+        .unwrap_or(response.len());
+    let head = String::from_utf8_lossy(&response[..split]).to_string();
+    let body_start = (split + 4).min(response.len());
+    let body = response[body_start..].to_vec();
+    let status = head
+        .lines()
+        .next()
+        .and_then(|line| line.split_whitespace().nth(1))
+        .and_then(|code| code.parse::<u16>().ok())
+        .unwrap_or(0);
+    (status, head, body)
+}
+
+fn make_png(width: u32, height: u32) -> Vec<u8> {
+    let image = image::RgbImage::from_fn(width, height, |x, y| {
+        image::Rgb([
+            ((x * 3) % 251) as u8,
+            ((y * 5) % 241) as u8,
+            ((x + y) % 239) as u8,
+        ])
+    });
+    let mut out = Vec::new();
+    image
+        .write_to(&mut Cursor::new(&mut out), image::ImageFormat::Png)
+        .unwrap();
+    out
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -1300,4 +1357,468 @@ async fn public_home_space_and_workspace_route_split() {
         assert!(!body.contains("<script>"), "{body}");
         assert!(!body.contains("style="), "{body}");
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_profile_handle_history_and_sitemap() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("跳过 public_profile_handle_history_and_sitemap：未配置 PostgreSQL 测试环境");
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "公开资料站",
+        "adminUsername": "profile_owner",
+        "adminEmail": "profile_owner@example.com",
+        "adminPassword": "Maple-Vault-Pass-Profile-2026",
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+    let (admin_cookie, admin_csrf, admin_login) =
+        login_or_fail(port, "profile_owner", "Maple-Vault-Pass-Profile-2026");
+    assert_eq!(admin_login["redirectTo"], "/console");
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+    let admin_only = [("Cookie", admin_cookie.as_str())];
+
+    for (username, password) in [
+        ("profile_member", "Cedar-Vault-Pass-Profile-2026"),
+        ("profile_other", "Birch-Vault-Pass-Profile-2026"),
+        ("profile_disabled", "Spruce-Vault-Pass-Profile-2026"),
+    ] {
+        let create = json!({
+            "username": username,
+            "password": password,
+            "instanceAdmin": false,
+            "workspaceRole": "workspace_viewer",
+        });
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/platform/admin/accounts",
+            Some(&create.to_string()),
+            &admin_headers,
+        );
+        assert_eq!(status, 200, "创建成员 {username} 失败：{body}");
+    }
+    let (member_cookie, member_csrf, member_login) =
+        login_or_fail(port, "profile_member", "Cedar-Vault-Pass-Profile-2026");
+    assert_eq!(member_login["redirectTo"], "/space/profile_member");
+    assert_eq!(
+        member_login["user"]["publicHandle"], "profile_member",
+        "{member_login}"
+    );
+    let member_headers = [
+        ("Cookie", member_cookie.as_str()),
+        ("X-Hivepost-CSRF", member_csrf.as_str()),
+    ];
+    let member_only = [("Cookie", member_cookie.as_str())];
+    let (other_cookie, other_csrf, other_login) =
+        login_or_fail(port, "profile_other", "Birch-Vault-Pass-Profile-2026");
+    assert_eq!(other_login["redirectTo"], "/space/profile_other");
+    let other_headers = [
+        ("Cookie", other_cookie.as_str()),
+        ("X-Hivepost-CSRF", other_csrf.as_str()),
+    ];
+
+    // 成员发布一篇内容，后续验证作者链接改指向公开 handle。
+    let entry_payload = json!({
+        "typeKey": "post",
+        "title": "成员公开文章",
+        "slug": "profile-post",
+        "excerpt": "作者文章摘要",
+        "body": "作者文章正文",
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/studio/content/entries",
+        Some(&entry_payload.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "成员发布内容失败：{body}");
+
+    // 公开资料接口：未登录 401、缺 CSRF 403、默认 handle 等于登录用户名。
+    let (status, _, body) = http(port, "GET", "/api/account/profile", None, &[]);
+    assert_eq!(status, 401, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.required");
+    let initial_update = json!({
+        "handle": "profile_member",
+        "displayName": "",
+        "bio": "",
+        "avatarMediaId": null,
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/account/profile",
+        Some(&initial_update.to_string()),
+        &member_only,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    let (status, _, body) = http(port, "GET", "/api/account/profile", None, &member_only);
+    assert_eq!(status, 200, "{body}");
+    let initial_profile = json_body(&body)["profile"].clone();
+    assert_eq!(initial_profile["handle"], "profile_member");
+    assert_eq!(initial_profile["publicPath"], "/space/profile_member");
+    assert_eq!(initial_profile["username"], "profile_member");
+    assert_eq!(initial_profile["bio"], "");
+    assert!(initial_profile["avatarUrl"].is_null(), "{initial_profile}");
+
+    // 上传头像（复用创作台图片上传，仅本人范围）并保存公开资料：大小写归一化为小写。
+    let png = make_png(120, 80);
+    let (status, _, bytes) = http_raw(
+        port,
+        "POST",
+        "/api/studio/content/media/upload?filename=avatar.png",
+        Some(&png),
+        Some("application/octet-stream"),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "{}", String::from_utf8_lossy(&bytes));
+    let asset = json_body(&String::from_utf8_lossy(&bytes))["asset"].clone();
+    let avatar_id = asset["id"].as_str().unwrap().to_string();
+    let avatar_sha = asset["sha256"].as_str().unwrap().to_string();
+    let profile_payload = json!({
+        "handle": "MyHandle",
+        "displayName": "我的昵称",
+        "bio": "简介第一行\n<script>x</script>",
+        "avatarMediaId": avatar_id,
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/account/profile",
+        Some(&profile_payload.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "保存公开资料失败：{body}");
+    let profile = json_body(&body)["profile"].clone();
+    assert_eq!(profile["handle"], "myhandle");
+    assert_eq!(profile["publicPath"], "/space/myhandle");
+    assert_eq!(profile["displayName"], "我的昵称");
+    assert_eq!(profile["bio"], "简介第一行\n<script>x</script>");
+    assert_eq!(profile["avatarMediaId"], avatar_id.as_str());
+    assert_eq!(
+        profile["avatarUrl"],
+        format!("/media/{avatar_sha}").as_str()
+    );
+
+    // 登录后会话与落地页跟随公开 handle。
+    let (status, _, body) = http(port, "GET", "/api/auth/me", None, &member_only);
+    assert_eq!(status, 200, "{body}");
+    let me = json_body(&body);
+    assert_eq!(me["user"]["publicHandle"], "myhandle");
+    assert_eq!(me["redirectTo"], "/space/myhandle");
+    let (_, _, relogin) = login_or_fail(port, "profile_member", "Cedar-Vault-Pass-Profile-2026");
+    assert_eq!(relogin["redirectTo"], "/space/myhandle");
+    let (status, head, _) = http(port, "GET", "/console", None, &member_only);
+    assert_eq!(status, 302, "{head}");
+    assert_eq!(header_line(&head, "location"), "/space/myhandle");
+
+    // 公开主页：当前 handle 可缓存、规范链接、资料转义、头像与已发布内容；不泄露登录用户名/邮箱。
+    let (status, head, body) = http(port, "GET", "/space/myhandle", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_public_security(&head, &body, "公开 handle 主页");
+    assert_content_cacheable(&head, &body, "公开 handle 主页");
+    assert!(body.contains("@myhandle"), "{body}");
+    assert!(body.contains("我的昵称（@myhandle）的公开主页"), "{body}");
+    assert!(body.contains("简介第一行"), "{body}");
+    assert!(body.contains("&lt;script&gt;x&lt;/script&gt;"), "{body}");
+    assert!(!body.contains("<script>x</script>"), "{body}");
+    assert!(
+        body.contains(&format!(
+            "src=\"/media/{avatar_sha}\" alt=\"我的昵称\" width=\"96\" height=\"64\""
+        )),
+        "{body}"
+    );
+    assert!(body.contains("成员公开文章"), "{body}");
+    assert!(body.contains("href=\"/c/post/profile-post\""), "{body}");
+    assert!(
+        body.contains(&format!(
+            "rel=\"canonical\" href=\"http://127.0.0.1:{port}/space/myhandle\""
+        )),
+        "{body}"
+    );
+    assert!(!body.contains("profile_member@example.com"), "{body}");
+    assert!(!body.contains("profile_member"), "{body}");
+    assert!(!body.contains("进入工作区"), "{body}");
+    // 当前 handle 大小写不敏感（直接 200，规范链接仍用小写 handle）。
+    let (status, _, body) = http(port, "GET", "/space/MYHANDLE", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("/space/myhandle"), "{body}");
+    // 旧用户名链接 302 到新 handle，no-store。
+    let (status, head, body) = http(port, "GET", "/space/profile_member", None, &[]);
+    assert_eq!(status, 302, "{body}");
+    assert_eq!(header_line(&head, "location"), "/space/myhandle");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{head}"
+    );
+    // 内容详情页作者链接与标签改为公开 handle。
+    let (status, _, body) = http(port, "GET", "/c/post/profile-post", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("href=\"/space/myhandle\""), "{body}");
+    assert!(body.contains("作者：myhandle"), "{body}");
+    assert!(!body.contains("/space/profile_member"), "{body}");
+
+    // 校验失败：保留字 / 格式 / 超长 / 未知字段 / 非法头像 / 他人占用（当前与历史 handle）。
+    for (handle, expected_status, expected_code) in [
+        ("admin", 400, "profile.handle-reserved"),
+        ("studio", 400, "profile.handle-reserved"),
+        ("ab", 400, "profile.handle"),
+        ("bad!", 400, "profile.handle"),
+        ("-leading", 400, "profile.handle"),
+    ] {
+        let payload = json!({
+            "handle": handle,
+            "displayName": "",
+            "bio": "",
+            "avatarMediaId": null,
+        });
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/account/profile",
+            Some(&payload.to_string()),
+            &member_headers,
+        );
+        assert_eq!(status, expected_status, "{handle}：{body}");
+        assert_eq!(json_body(&body)["code"], expected_code, "{handle}：{body}");
+    }
+    let long_handle = "a".repeat(33);
+    let long_bio = "简".repeat(501);
+    let long_name = "名".repeat(81);
+    for (payload, expected_code) in [
+        (
+            json!({ "handle": long_handle, "displayName": "", "bio": "", "avatarMediaId": null }),
+            "profile.handle",
+        ),
+        (
+            json!({ "handle": "myhandle", "displayName": long_name, "bio": "", "avatarMediaId": null }),
+            "profile.display-name",
+        ),
+        (
+            json!({ "handle": "myhandle", "displayName": "昵称", "bio": long_bio, "avatarMediaId": null }),
+            "profile.bio",
+        ),
+        (
+            json!({ "handle": "myhandle", "displayName": "昵称", "bio": "", "avatarMediaId": "med_missing" }),
+            "profile.avatar",
+        ),
+        (
+            json!({ "displayName": "", "bio": "", "avatarMediaId": null }),
+            "profile.request",
+        ),
+        (
+            json!({ "handle": "myhandle", "displayName": "", "bio": "", "avatarMediaId": null, "extra": 1 }),
+            "profile.request",
+        ),
+    ] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/account/profile",
+            Some(&payload.to_string()),
+            &member_headers,
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(json_body(&body)["code"], expected_code, "{body}");
+    }
+    for taken_handle in ["myhandle", "profile_member", "myhandle"] {
+        let payload = json!({
+            "handle": taken_handle,
+            "displayName": "",
+            "bio": "",
+            "avatarMediaId": null,
+        });
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/account/profile",
+            Some(&payload.to_string()),
+            &other_headers,
+        );
+        assert_eq!(status, 409, "{taken_handle}：{body}");
+        assert_eq!(json_body(&body)["code"], "profile.handle-taken");
+    }
+
+    // 再次改名：旧 handle 链均 302 到最新地址；清空简介/头像后公开页恢复默认资料。
+    let second_payload = json!({
+        "handle": "second_handle",
+        "displayName": "",
+        "bio": "",
+        "avatarMediaId": null,
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/account/profile",
+        Some(&second_payload.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let second = json_body(&body)["profile"].clone();
+    assert_eq!(second["handle"], "second_handle");
+    assert_eq!(second["bio"], "");
+    assert!(second["avatarUrl"].is_null(), "{second}");
+    for old in ["/space/myhandle", "/space/profile_member"] {
+        let (status, head, _) = http(port, "GET", old, None, &[]);
+        assert_eq!(status, 302, "{old} 应 302");
+        assert_eq!(header_line(&head, "location"), "/space/second_handle");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("cache-control: no-store"),
+            "{head}"
+        );
+    }
+    let (status, _, body) = http(port, "GET", "/space/second_handle", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("@second_handle"), "{body}");
+    assert!(body.contains("second_handle 的公开主页"), "{body}");
+    assert!(!body.contains("src=\"/media/"), "{body}");
+    assert!(!body.contains("简介第一行"), "{body}");
+    assert!(!body.contains("我的昵称"), "{body}");
+    assert!(!body.contains("profile_member"), "{body}");
+
+    // 历史 handle 仍占用命名空间：不能作为新账号用户名注册。
+    let reuse = json!({
+        "username": "myhandle",
+        "password": "Willow-Vault-Pass-Profile-2026",
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&reuse.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.username-taken");
+
+    // 停用账号：当前 handle 与历史 handle 均 404（不 302、不泄露公开资料）。
+    let (disabled_cookie, disabled_csrf, _) =
+        login_or_fail(port, "profile_disabled", "Spruce-Vault-Pass-Profile-2026");
+    let disabled_headers = [
+        ("Cookie", disabled_cookie.as_str()),
+        ("X-Hivepost-CSRF", disabled_csrf.as_str()),
+    ];
+    let disabled_update = json!({
+        "handle": "disabled_handle",
+        "displayName": "停用用户",
+        "bio": "不应公开",
+        "avatarMediaId": null,
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/account/profile",
+        Some(&disabled_update.to_string()),
+        &disabled_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts/profile_disabled/disabled",
+        Some(&json!({ "disabled": true }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    for path in ["/space/disabled_handle", "/space/profile_disabled"] {
+        let (status, head, body) = http(port, "GET", path, None, &[]);
+        assert_eq!(status, 404, "{path}：{body}");
+        assert!(
+            head.to_ascii_lowercase()
+                .contains("cache-control: no-store"),
+            "{head}"
+        );
+        assert!(body.contains("页面不存在"), "{body}");
+        assert!(!body.contains("停用用户"), "{body}");
+        assert!(!body.contains("不应公开"), "{body}");
+    }
+
+    // 站点地图：包含首页与启用账号当前公开 handle，不含旧 handle/停用账号。
+    let (status, _, body) = http(port, "GET", "/sitemap.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains(&format!("<loc>http://127.0.0.1:{port}/</loc>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<loc>http://127.0.0.1:{port}/space/second_handle</loc>"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<loc>http://127.0.0.1:{port}/space/profile_other</loc>"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<loc>http://127.0.0.1:{port}/c/post/profile-post</loc>"
+        )),
+        "{body}"
+    );
+    for absent in [
+        "/space/myhandle",
+        "/space/profile_member",
+        "/space/disabled_handle",
+        "/space/profile_disabled",
+    ] {
+        assert!(!body.contains(absent), "站点地图不应包含 {absent}：{body}");
+    }
+
+    // 审计含 account.profile.update 且不包含简介正文。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?limit=200",
+        None,
+        &admin_only,
+    );
+    assert_eq!(status, 200, "{body}");
+    let events = json_body(&body)["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    assert!(
+        events
+            .iter()
+            .any(|event| event["action"] == "account.profile.update"),
+        "缺少公开资料审计：{body}"
+    );
+    assert!(!body.contains("简介第一行"), "审计不得包含简介正文：{body}");
+    assert!(!body.contains("<script>"), "审计不得包含简介标记：{body}");
+}
+
+fn login_or_fail(port: u16, username: &str, password: &str) -> (String, String, Value) {
+    let payload = json!({ "username": username, "password": password }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&payload), &[]);
+    assert_eq!(status, 200, "登录失败（{username}）：{body}");
+    let cookie = cookie_from_head(&head);
+    let parsed = json_body(&body);
+    let csrf = parsed["csrfToken"].as_str().unwrap().to_string();
+    (cookie, csrf, parsed)
 }

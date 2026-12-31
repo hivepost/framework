@@ -4630,6 +4630,7 @@ fn auto_system_session() -> PlatformSession {
         session_id: "system-auto-update".to_string(),
         account_id: String::new(),
         username: "system".to_string(),
+        public_handle: "system".to_string(),
         display_name: "自动安全更新".to_string(),
         status: "active".to_string(),
         workspace_id: None,

@@ -175,6 +175,45 @@ button.danger {
   margin-top: 12px;
 }
 
+.profile-avatar-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 12px;
+}
+
+.profile-avatar-preview {
+  width: 72px;
+  height: 72px;
+  border-radius: 999px;
+  object-fit: cover;
+  border: 1px solid var(--border);
+  background: var(--panel);
+  flex: 0 0 auto;
+}
+
+.profile-avatar-preview[hidden] {
+  display: none;
+}
+
+.profile-avatar-controls {
+  flex: 1 1 220px;
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.profile-avatar-controls .actions {
+  margin-top: 0;
+}
+
+#profile-public-link {
+  display: inline-block;
+  margin-top: 4px;
+  font-size: 13px;
+  color: var(--fg);
+}
+
 .list {
   display: flex;
   flex-direction: column;

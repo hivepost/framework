@@ -398,7 +398,7 @@ fn write_synthetic_pre_upgrade_backup(dir: &Path) {
             "file": "platform.enc",
             "bytes": platform.len(),
             "sha256": sha256_hex_bytes(&platform),
-            "schemaVersion": 13
+            "schemaVersion": 14
         },
         "appData": {
             "file": "app-data.enc",

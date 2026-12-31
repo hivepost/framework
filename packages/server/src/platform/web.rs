@@ -148,7 +148,7 @@ impl WebAppAssets {
         }
         quick_nav.push_str("</nav>");
         let hint = format!(
-            "<p class=\"hint\" id=\"app-view-hint\">账号与安全 · 修改口令 · TOTP 两步验证 · 隐私与数据导出</p>{}",
+            "<p class=\"hint\" id=\"app-view-hint\">公开资料 · 账号与安全 · 修改口令 · TOTP 两步验证 · 隐私与数据导出</p>{}",
             quick_nav
         );
         self.render_app_page(
@@ -354,6 +354,7 @@ pub fn router(state: PlatformWebState) -> Router {
         )
         .merge(super::workspace::routes())
         .merge(super::privacy::routes())
+        .merge(super::profile::routes())
         .merge(super::console::routes())
         .merge(super::content::console_routes())
         .merge(super::content::studio_routes())
@@ -560,7 +561,7 @@ async fn protected_guard(
     if path == "/console" && !session.instance_admin {
         return Response::builder()
             .status(StatusCode::FOUND)
-            .header(header::LOCATION, member_space_path(&session.username))
+            .header(header::LOCATION, member_space_path(&session.public_handle))
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -687,7 +688,7 @@ fn redirect_for_session(session: &PlatformSession) -> String {
     } else if session.instance_admin {
         "/console".to_string()
     } else {
-        member_space_path(&session.username)
+        member_space_path(&session.public_handle)
     }
 }
 
@@ -930,7 +931,7 @@ async fn account_page(
     let site_name = super::console::effective_site_name(&state.data_dir);
     html_response_owned(state.web_app.render_account_page(
         &site_name,
-        &session.username,
+        &session.public_handle,
         session.instance_admin,
     ))
 }
@@ -942,7 +943,7 @@ async fn studio_page(
     let site_name = super::console::effective_site_name(&state.data_dir);
     html_response_owned(state.web_app.render_studio_page(
         &site_name,
-        &session.username,
+        &session.public_handle,
         session.instance_admin,
     ))
 }
@@ -1999,6 +2000,7 @@ fn user_json(session: &PlatformSession, workspaces: &[super::auth::WorkspaceView
     json!({
         "id": session.account_id,
         "username": session.username,
+        "publicHandle": session.public_handle,
         "displayName": session.display_name,
         "role": role,
         "roleLabel": role_label,
@@ -2254,6 +2256,11 @@ mod tests {
         assert!(APP_JS.contains("nav-workspace-link"));
         assert!(APP_JS.contains("nav-studio-link"));
         assert!(APP_JS.contains("/account?onboarding=password"));
+        assert!(APP_JS.contains("/api/account/profile"));
+        assert!(APP_JS.contains("profile-form"));
+        assert!(APP_JS.contains("profile-avatar-upload"));
+        assert!(APP_JS.contains("renderPublicProfileSection"));
+        assert!(APP_JS.contains("publicHandle"));
 
         // 创作台页面壳与资源分离：登录后成员/管理员共用，含严格 CSP 外置资源。
         let studio = assets.render_studio_page("我的站点", "member", false);
@@ -2683,6 +2690,9 @@ mod tests {
             "'选择封面图': 'Choose featured image'",
             "'媒体库暂无图片，可在上方上传。': 'No images in the library yet. Upload one above.'",
             "'按文件名或 alt 搜索图片…': 'Search images by filename or alt…'",
+            "'公开资料': 'Public profile'",
+            "'保存公开资料': 'Save public profile'",
+            "'查看公开主页': 'View public page'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

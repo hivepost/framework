@@ -35,6 +35,7 @@ pub mod notify;
 pub mod password_policy;
 pub mod plugin_blocks;
 pub mod privacy;
+pub mod profile;
 pub mod public_site;
 pub mod quota;
 pub mod recovery_rate;

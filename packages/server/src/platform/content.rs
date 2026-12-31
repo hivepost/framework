@@ -2743,7 +2743,7 @@ pub struct PublicContentDetail {
     pub published_date: String,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
-    pub author_username: Option<String>,
+    pub author_handle: Option<String>,
     pub og_image_sha: Option<String>,
 }
 
@@ -2761,8 +2761,21 @@ pub struct PublicFeedEntry {
 #[derive(Debug, Clone)]
 pub struct PublicSpace {
     pub account_id: String,
-    pub username: String,
+    pub handle: String,
+    pub display_name: String,
+    pub bio: String,
+    pub avatar_sha256: Option<String>,
+    pub avatar_width: Option<u32>,
+    pub avatar_height: Option<u32>,
     pub entries: Vec<PublicFeedEntry>,
+}
+
+/// 公开个人空间解析结果：当前 handle 命中 / 旧 handle 302 到新地址 / 未知或停用 404。
+#[derive(Debug, Clone)]
+pub enum PublicSpaceLookup {
+    Found(PublicSpace),
+    Redirect(String),
+    NotFound,
 }
 
 #[derive(Debug, Clone)]
@@ -3006,35 +3019,65 @@ pub async fn public_home_entries(
         .map_err(|_| "读取公开内容失败".to_string())
 }
 
-/// 公开个人空间：按用户名（大小写不敏感）查启用账号及其已发布内容。
+/// 公开个人空间：按公开 handle（大小写不敏感）查启用账号及其已发布内容；
+/// 未命中时查历史 handle（`previous_handles`），命中且账号启用则返回 302 目标；
+/// 账号停用或不存在一律 NotFound（不区分，避免泄露停用账号）。
 pub async fn public_space(
     state: &PlatformWebState,
-    username: &str,
-) -> Result<Option<PublicSpace>, String> {
-    let username = username.trim().to_string();
-    if username.is_empty()
-        || username.chars().count() > 128
-        || username.chars().any(char::is_control)
+    raw_handle: &str,
+) -> Result<PublicSpaceLookup, String> {
+    let normalized = raw_handle.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.chars().count() > 128
+        || normalized
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#'))
     {
-        return Ok(None);
+        return Ok(PublicSpaceLookup::NotFound);
     }
     let result = state
         .db
         .run(move |client| {
-            let username = username.clone();
+            let normalized = normalized.clone();
             Box::pin(async move {
                 let account = client
                     .query_opt(
-                        "SELECT id, username FROM hivepost_platform.accounts
-                         WHERE lower(username) = lower($1) AND status = 'active'",
-                        &[&username],
+                        "SELECT a.id, COALESCE(a.public_handle, a.username) AS public_handle,
+                                a.display_name, a.public_bio,
+                                m.sha256 AS avatar_sha256,
+                                m.width AS avatar_width,
+                                m.height AS avatar_height
+                         FROM hivepost_platform.accounts a
+                         LEFT JOIN hivepost_platform.media_assets m
+                           ON m.id = a.avatar_media_id AND m.mime LIKE 'image/%'
+                         WHERE lower(COALESCE(a.public_handle, a.username)) = $1
+                           AND a.status = 'active'",
+                        &[&normalized],
                     )
                     .await?;
                 let Some(account) = account else {
-                    return Ok(None);
+                    let alias = client
+                        .query_opt(
+                            "SELECT COALESCE(public_handle, username) AS public_handle
+                             FROM hivepost_platform.accounts
+                             WHERE status = 'active' AND $1 = ANY(previous_handles)
+                             ORDER BY updated_at DESC LIMIT 1",
+                            &[&normalized],
+                        )
+                        .await?;
+                    return Ok(match alias {
+                        Some(row) => {
+                            let current: String = row.get("public_handle");
+                            if current == normalized {
+                                PublicSpaceLookup::NotFound
+                            } else {
+                                PublicSpaceLookup::Redirect(current)
+                            }
+                        }
+                        None => PublicSpaceLookup::NotFound,
+                    });
                 };
                 let account_id: String = account.get("id");
-                let canonical_username: String = account.get("username");
                 let rows = client
                     .query(
                         "SELECT e.type_key, t.label AS type_label, e.slug, e.title, e.excerpt,
@@ -3051,9 +3094,27 @@ pub async fn public_space(
                         &[&account_id],
                     )
                     .await?;
-                Ok(Some(PublicSpace {
+                Ok(PublicSpaceLookup::Found(PublicSpace {
                     account_id,
-                    username: canonical_username,
+                    handle: account.get("public_handle"),
+                    display_name: account
+                        .try_get::<_, String>("display_name")
+                        .unwrap_or_default(),
+                    bio: account.try_get::<_, String>("public_bio").unwrap_or_default(),
+                    avatar_sha256: account
+                        .try_get::<_, Option<String>>("avatar_sha256")
+                        .ok()
+                        .flatten(),
+                    avatar_width: account
+                        .try_get::<_, Option<i32>>("avatar_width")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| u32::try_from(value).ok()),
+                    avatar_height: account
+                        .try_get::<_, Option<i32>>("avatar_height")
+                        .ok()
+                        .flatten()
+                        .and_then(|value| u32::try_from(value).ok()),
                     entries: feed_entries_from_rows(&rows),
                 }))
             })
@@ -3082,7 +3143,7 @@ pub async fn public_detail(
                     .query_opt(
                         "SELECT e.id, e.type_key, t.label AS type_label, t.fields::text AS type_fields,
                                 e.slug, e.title, e.excerpt, e.body::text AS body_text, e.fields::text AS fields_text,
-                                e.featured_media_id, a.username AS author_username,
+                                e.featured_media_id, COALESCE(a.public_handle, a.username) AS author_handle,
                                 to_char(e.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS published_date,
                                 COALESCE(jsonb_agg(DISTINCT jsonb_build_object('taxonomy', tm.taxonomy, 'name', tm.name)) FILTER (WHERE tm.id IS NOT NULL), '[]'::jsonb)::text AS terms_text
                          FROM hivepost_platform.content_entries e
@@ -3091,7 +3152,7 @@ pub async fn public_detail(
                          LEFT JOIN hivepost_platform.content_entry_terms et ON et.entry_id = e.id
                          LEFT JOIN hivepost_platform.content_terms tm ON tm.id = et.term_id
                          WHERE e.type_key = $1 AND lower(e.slug) = lower($2) AND e.status = 'published'
-                         GROUP BY e.id, t.key, t.label, t.fields, a.username",
+                         GROUP BY e.id, t.key, t.label, t.fields, a.username, a.public_handle",
                         &[&type_key, &slug],
                     )
                     .await?;
@@ -3193,7 +3254,7 @@ pub async fn public_detail(
                     published_date: row.get("published_date"),
                     categories,
                     tags,
-                    author_username: row.try_get::<_, Option<String>>("author_username").ok().flatten(),
+                    author_handle: row.try_get::<_, Option<String>>("author_handle").ok().flatten(),
                     og_image_sha,
                 })))
             })
@@ -3207,13 +3268,13 @@ pub async fn public_detail(
     }
 }
 
-/// 公开站点地图条目（`(path, lastmod)`，仅已发布内容）。
+/// 公开站点地图条目（`(path, lastmod)`）：首页 `/`、启用账号的 `/space/{handle}` 与已发布内容。
 pub async fn public_sitemap(state: &PlatformWebState) -> Result<Vec<(String, String)>, String> {
-    let rows = state
+    let (entry_rows, space_rows, today) = state
         .db
         .run(|client| {
             Box::pin(async move {
-                client
+                let entry_rows = client
                     .query(
                         "SELECT e.type_key, e.slug,
                                 to_char(COALESCE(e.updated_at, e.published_at) AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS lastmod
@@ -3223,24 +3284,50 @@ pub async fn public_sitemap(state: &PlatformWebState) -> Result<Vec<(String, Str
                          LIMIT 5000",
                         &[],
                     )
-                    .await
+                    .await?;
+                let space_rows = client
+                    .query(
+                        "SELECT COALESCE(public_handle, username) AS public_handle,
+                                to_char(updated_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS lastmod
+                         FROM hivepost_platform.accounts
+                         WHERE status = 'active'
+                         ORDER BY updated_at DESC, public_handle ASC
+                         LIMIT 5000",
+                        &[],
+                    )
+                    .await?;
+                let today: String = client
+                    .query_one(
+                        "SELECT to_char(now() AT TIME ZONE 'UTC', 'YYYY-MM-DD')",
+                        &[],
+                    )
+                    .await?
+                    .get(0);
+                Ok((entry_rows, space_rows, today))
             })
         })
         .await
         .map_err(|_| "读取站点地图失败".to_string())?;
-    Ok(rows
-        .into_iter()
-        .map(|row| {
-            (
-                format!(
-                    "/c/{}/{}",
-                    row.get::<_, String>("type_key"),
-                    row.get::<_, String>("slug")
-                ),
-                row.get::<_, String>("lastmod"),
-            )
-        })
-        .collect())
+    let mut entries: Vec<(String, String)> =
+        Vec::with_capacity(entry_rows.len() + space_rows.len() + 1);
+    entries.push(("/".to_string(), today));
+    for row in space_rows {
+        entries.push((
+            format!("/space/{}", row.get::<_, String>("public_handle")),
+            row.get::<_, String>("lastmod"),
+        ));
+    }
+    for row in entry_rows {
+        entries.push((
+            format!(
+                "/c/{}/{}",
+                row.get::<_, String>("type_key"),
+                row.get::<_, String>("slug")
+            ),
+            row.get::<_, String>("lastmod"),
+        ));
+    }
+    Ok(entries)
 }
 
 #[cfg(test)]

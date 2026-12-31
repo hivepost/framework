@@ -122,6 +122,8 @@ pub struct PlatformSession {
     pub session_id: String,
     pub account_id: String,
     pub username: String,
+    /// 公开个人空间 handle（缺省回退登录用户名；自定义后与登录用户名分离）。
+    pub public_handle: String,
     pub display_name: String,
     pub status: String,
     pub workspace_id: Option<String>,
@@ -530,7 +532,8 @@ impl PlatformAuth {
                                            WHERE g.account_id = a.id AND g.role_id = 'instance_admin'),
                                     a.password_policy_version,
                                     EXISTS(SELECT 1 FROM hivepost_platform.account_totp t
-                                           WHERE t.account_id = a.id AND t.confirmed_at IS NOT NULL)
+                                           WHERE t.account_id = a.id AND t.confirmed_at IS NOT NULL),
+                                    COALESCE(a.public_handle, a.username)
                              FROM hivepost_platform.sessions s
                              JOIN hivepost_platform.accounts a ON a.id = s.account_id
                              WHERE s.token_hash = $1 AND s.revoked_at IS NULL AND s.expires_at > now()
@@ -557,6 +560,7 @@ impl PlatformAuth {
         let instance_admin: bool = row.get(8);
         let password_policy_version: i32 = row.get(9);
         let totp_enabled: bool = row.get(10);
+        let public_handle: String = row.get(11);
         let expires_at_ms = row.get::<_, i64>(4).max(0) as u64;
         let (workspace_role, workspace_slug, workspace_name) = match workspace_id.clone() {
             Some(selected_workspace_id) => {
@@ -598,6 +602,7 @@ impl PlatformAuth {
             session_id,
             account_id,
             username,
+            public_handle,
             display_name,
             status,
             workspace_id,
@@ -887,11 +892,33 @@ impl PlatformAuth {
                 let request_id = request_id_owned.clone();
                 Box::pin(async move {
                     let tx = begin_scoped_tx(client, &DbScope::Instance).await?;
+                    // 登录用户名与默认公开 handle 共用命名空间（含历史 handle）；先串行化占位检查。
+                    let handle_lock = format!("hivepost:handle:{username}");
+                    tx.query_one(
+                        "SELECT pg_advisory_xact_lock(hashtext($1)::bigint)",
+                        &[&handle_lock],
+                    )
+                    .await?;
+                    let taken = tx
+                        .query_opt(
+                            "SELECT 1 FROM hivepost_platform.accounts
+                             WHERE lower(COALESCE(public_handle, username)) = lower($1)
+                                OR lower($1) = ANY(previous_handles)
+                             LIMIT 1",
+                            &[&username],
+                        )
+                        .await?;
+                    if taken.is_some() {
+                        return Ok(Err(AuthError::conflict(
+                            "auth.username-taken",
+                            "用户名或默认公开 handle 已存在",
+                        )));
+                    }
                     let account_id = format!("acc_{}", random_hex(16));
                     let insert = tx
                         .execute(
-                            "INSERT INTO hivepost_platform.accounts (id, username, display_name, status, password_hash, password_updated_at, password_policy_version, email)
-                             VALUES ($1, $2, $2, 'active', $3, now(), $4, $5)",
+                            "INSERT INTO hivepost_platform.accounts (id, username, display_name, status, password_hash, password_updated_at, password_policy_version, email, public_handle)
+                             VALUES ($1, $2, $2, 'active', $3, now(), $4, $5, $2)",
                             &[
                                 &account_id,
                                 &username,
@@ -911,6 +938,14 @@ impl PlatformAuth {
                                 return Ok(Err(AuthError::conflict(
                                     "auth.email-taken",
                                     "邮箱已被其他账号使用",
+                                )));
+                            }
+                            if constraint == "accounts_public_handle_ci_unique"
+                                || constraint == "accounts_username_ci_unique"
+                            {
+                                return Ok(Err(AuthError::conflict(
+                                    "auth.username-taken",
+                                    "用户名或默认公开 handle 已存在",
                                 )));
                             }
                             return Ok(Err(AuthError::conflict(
@@ -2094,7 +2129,8 @@ impl PlatformAuth {
                                     a.username, a.display_name, a.status,
                                     a.password_policy_version,
                                     EXISTS(SELECT 1 FROM hivepost_platform.instance_role_grants g
-                                           WHERE g.account_id = a.id AND g.role_id = 'instance_admin')
+                                           WHERE g.account_id = a.id AND g.role_id = 'instance_admin'),
+                                    COALESCE(a.public_handle, a.username)
                              FROM hivepost_platform.login_challenges c
                              JOIN hivepost_platform.accounts a ON a.id = c.account_id
                              WHERE c.challenge_hash = $1
@@ -2115,6 +2151,7 @@ impl PlatformAuth {
                     let status: String = row.get(6);
                     let password_policy_version: i32 = row.get(7);
                     let instance_admin: bool = row.get(8);
+                    let public_handle: String = row.get(9);
                     if consumed || expired || attempts >= TOTP_CHALLENGE_MAX_ATTEMPTS {
                         tx.rollback().await?;
                         return Ok(Outcome::Challenge);
@@ -2269,6 +2306,7 @@ impl PlatformAuth {
                         session_id: String::new(),
                         account_id: account_id.clone(),
                         username,
+                        public_handle,
                         display_name,
                         status,
                         workspace_id: selected.map(|workspace| workspace.id.clone()),
@@ -2995,8 +3033,8 @@ async fn setup_transaction(
     let account_id = format!("acc_{}", random_hex(16));
     let email_value = email.unwrap_or_default();
     tx.execute(
-        "INSERT INTO hivepost_platform.accounts (id, username, display_name, status, password_hash, password_updated_at, password_policy_version, email)
-         VALUES ($1, $2, $2, 'active', $3, now(), $4, $5)",
+        "INSERT INTO hivepost_platform.accounts (id, username, display_name, status, password_hash, password_updated_at, password_policy_version, email, public_handle)
+         VALUES ($1, $2, $2, 'active', $3, now(), $4, $5, $2)",
         &[
             &account_id,
             &username,
@@ -3113,6 +3151,7 @@ async fn setup_transaction(
         session_id: String::new(),
         account_id: account_id.clone(),
         username: username.clone(),
+        public_handle: username.clone(),
         display_name: username,
         status: "active".to_string(),
         workspace_id: workspace_id.clone(),
@@ -3148,7 +3187,9 @@ async fn login_transaction(
     let tx = begin_scoped_tx(client, &DbScope::Instance).await?;
     let account = tx
         .query_opt(
-            "SELECT username, display_name, status, password_policy_version FROM hivepost_platform.accounts WHERE id = $1",
+            "SELECT username, display_name, status, password_policy_version,
+                    COALESCE(public_handle, username)
+             FROM hivepost_platform.accounts WHERE id = $1",
             &[&account_id],
         )
         .await?;
@@ -3159,6 +3200,7 @@ async fn login_transaction(
     let display_name: String = account.get(1);
     let status: String = account.get(2);
     let password_policy_version: i32 = account.get(3);
+    let public_handle: String = account.get(4);
     if status != "active" {
         return Ok(Err(AuthError::invalid_credentials()));
     }
@@ -3217,6 +3259,7 @@ async fn login_transaction(
         session_id: String::new(),
         account_id,
         username,
+        public_handle,
         display_name,
         status,
         workspace_id: selected.map(|w| w.id.clone()),

@@ -284,15 +284,24 @@ async fn public_home(State(state): State<PlatformWebState>, headers: HeaderMap) 
 
 async fn public_space(
     State(state): State<PlatformWebState>,
-    AxumPath(username): AxumPath<String>,
+    AxumPath(handle): AxumPath<String>,
     headers: HeaderMap,
 ) -> Response {
     if let Some(response) = content_maintenance_or_none(&state) {
         return response;
     }
-    let space = match super::content::public_space(&state, &username).await {
-        Ok(Some(space)) => space,
-        Ok(None) => {
+    let space = match super::content::public_space(&state, &handle).await {
+        Ok(super::content::PublicSpaceLookup::Found(space)) => space,
+        Ok(super::content::PublicSpaceLookup::Redirect(current)) => {
+            let location = format!("/space/{}", path_segment_encode(&current));
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, location)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        Ok(super::content::PublicSpaceLookup::NotFound) => {
             return error_page_response(
                 &state,
                 StatusCode::NOT_FOUND,
@@ -317,6 +326,45 @@ async fn public_space(
         .as_ref()
         .is_some_and(|session| session.account_id == space.account_id);
     let mut blocks: Vec<Value> = Vec::new();
+    if let Some(sha) = space
+        .avatar_sha256
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        let display = space.display_name.trim();
+        let alt = truncate_chars(
+            if display.is_empty() {
+                space.handle.as_str()
+            } else {
+                display
+            },
+            200,
+        );
+        let mut avatar = Map::new();
+        avatar.insert("type".into(), Value::String("image".into()));
+        avatar.insert("src".into(), Value::String(format!("/media/{sha}")));
+        avatar.insert("alt".into(), Value::String(alt));
+        if let (Some(width), Some(height)) = (space.avatar_width, space.avatar_height) {
+            if width > 0 && height > 0 {
+                let (scaled_width, scaled_height) = if width > 96 {
+                    (
+                        96u32,
+                        ((u64::from(height) * 96) / u64::from(width)).max(1) as u32,
+                    )
+                } else {
+                    (width, height)
+                };
+                avatar.insert("width".into(), Value::from(scaled_width));
+                avatar.insert("height".into(), Value::from(scaled_height));
+            }
+        }
+        blocks.push(Value::Object(avatar));
+    }
+    let bio = space.bio.trim();
+    if !bio.is_empty() {
+        blocks.push(json!({ "type": "paragraph", "text": truncate_chars(bio, 500) }));
+    }
     if space.entries.is_empty() {
         blocks.push(json!({ "type": "note", "text": "暂无已发布内容。" }));
     } else {
@@ -332,16 +380,25 @@ async fn public_space(
             ]
         }));
     }
-    let canonical_path = format!("/space/{}", path_segment_encode(&space.username));
+    let canonical_path = format!("/space/{}", path_segment_encode(&space.handle));
     let canonical = request_origin(&state, &headers)
         .map(|origin| format!("{origin}{canonical_path}"))
         .unwrap_or(canonical_path);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
+    let display = space.display_name.trim();
+    let description = truncate_chars(
+        &if !display.is_empty() && display != space.handle {
+            format!("{}（@{}）的公开主页", display, space.handle)
+        } else {
+            format!("{} 的公开主页", space.handle)
+        },
+        300,
+    );
     let document = json!({
-        "title": truncate_chars(&format!("@{}", space.username), 120),
-        "description": format!("{} 的公开主页", space.username),
+        "title": truncate_chars(&format!("@{}", space.handle), 120),
+        "description": description,
         "blocks": blocks,
     });
     render_content_document_response(
@@ -565,7 +622,7 @@ async fn content_detail(
     let back_label = truncate_chars(&format!("← 返回{}", detail.type_label), 60);
     let mut nav_items: Vec<Value> = Vec::new();
     if let Some(author) = detail
-        .author_username
+        .author_handle
         .as_deref()
         .map(str::trim)
         .filter(|value| !value.is_empty())

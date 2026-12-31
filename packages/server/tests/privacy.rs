@@ -430,6 +430,10 @@ async fn privacy_export_is_self_service_and_redacts_secrets() {
 
     let account = zip_json(&entries, "account.json");
     assert_eq!(account["username"], ADMIN_USERNAME);
+    assert_eq!(account["publicHandle"], ADMIN_USERNAME);
+    assert_eq!(account["previousHandles"], json!([]));
+    assert_eq!(account["publicBio"], "");
+    assert!(account["avatarMediaId"].is_null());
     assert_eq!(account["email"], ADMIN_EMAIL);
     assert_eq!(account["status"], "active");
     assert_eq!(account["instanceAdmin"], true);

@@ -409,6 +409,8 @@ async fn collect_account_data(
                 let row = tx
                     .query_opt(
                         "SELECT a.id, a.username, a.display_name, a.email, a.status,
+                                COALESCE(a.public_handle, a.username) AS public_handle,
+                                a.previous_handles, a.public_bio, a.avatar_media_id,
                                 (EXTRACT(EPOCH FROM a.created_at) * 1000)::bigint AS created_at_ms,
                                 (EXTRACT(EPOCH FROM a.updated_at) * 1000)::bigint AS updated_at_ms,
                                 (EXTRACT(EPOCH FROM a.password_updated_at) * 1000)::bigint AS password_updated_at_ms,
@@ -427,6 +429,10 @@ async fn collect_account_data(
                 let display_name: String = row.get("display_name");
                 let email: String = row.get("email");
                 let status: String = row.get("status");
+                let public_handle: String = row.get("public_handle");
+                let previous_handles: Vec<String> = row.get("previous_handles");
+                let public_bio: String = row.get("public_bio");
+                let avatar_media_id: Option<String> = row.get("avatar_media_id");
                 let created_at_ms: i64 = row.get("created_at_ms");
                 let updated_at_ms: i64 = row.get("updated_at_ms");
                 let password_updated_at_ms: Option<i64> = row.get("password_updated_at_ms");
@@ -564,7 +570,11 @@ async fn collect_account_data(
                     "schema": 1,
                     "id": id,
                     "username": username,
+                    "publicHandle": public_handle,
+                    "previousHandles": previous_handles,
                     "displayName": display_name,
+                    "publicBio": public_bio,
+                    "avatarMediaId": avatar_media_id,
                     "email": email,
                     "status": status,
                     "instanceAdmin": instance_admin,

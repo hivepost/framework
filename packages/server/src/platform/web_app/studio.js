@@ -36,6 +36,7 @@
     session: {
       accountId: "",
       username: "",
+      publicHandle: "",
       instanceAdmin: false,
       csrfToken: "",
     },
@@ -129,9 +130,8 @@
   }
 
   function memberSpacePath() {
-    return state.session.username
-      ? "/space/" + encodeURIComponent(state.session.username)
-      : "/workspace";
+    var handle = state.session.publicHandle || state.session.username;
+    return handle ? "/space/" + encodeURIComponent(handle) : "/workspace";
   }
 
   function humanize(error) {
@@ -302,6 +302,7 @@
       }
       state.session.accountId = (me.user && me.user.id) || "";
       state.session.username = (me.user && me.user.username) || "";
+      state.session.publicHandle = (me.user && (me.user.publicHandle || me.user.username)) || "";
       state.session.instanceAdmin = Boolean(me.user && me.user.instanceAdmin);
       state.session.csrfToken = me.csrfToken || "";
       if (me.passwordChangeRequired) {

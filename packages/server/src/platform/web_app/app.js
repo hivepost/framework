@@ -41,13 +41,19 @@
     VIEW_ATTR === "account" || location.pathname === "/account" ? "account" : "workspace";
   var IS_ACCOUNT_VIEW = APP_VIEW === "account";
   function memberSpacePath() {
-    var name = session && session.username ? String(session.username) : "";
+    var name =
+      session && session.publicHandle
+        ? String(session.publicHandle)
+        : session && session.username
+          ? String(session.username)
+          : "";
     return name ? "/space/" + encodeURIComponent(name) : "/workspace";
   }
 
   var session = {
     accountId: null,
     username: "",
+    publicHandle: "",
     csrfToken: null,
     installProfile: "team",
     defaultWorkspaceId: null,
@@ -85,6 +91,9 @@
     restricted: null,
     totpEnrollment: null,
     totpSetupOpen: false,
+    accountProfile: null,
+    accountProfileError: "",
+    profileAvatarDraft: null,
   };
   var wasm = null;
   var idleTimer = null;
@@ -5677,6 +5686,251 @@
     }
   }
 
+  async function loadAccountProfile() {
+    local.accountProfile = null;
+    local.accountProfileError = "";
+    local.profileAvatarDraft = null;
+    try {
+      var data = await apiJson("GET", "/api/account/profile");
+      local.accountProfile = (data && data.profile) || null;
+    } catch (error) {
+      local.accountProfileError = humanize(error);
+    }
+  }
+
+  function renderPublicProfileSection() {
+    elements.securityPanel.appendChild(h("h3", { id: "profile-title", text: "公开资料" }));
+    if (local.restricted === "password") {
+      elements.securityPanel.appendChild(
+        h("p", {
+          id: "profile-restricted-hint",
+          className: "hint",
+          text: "按新口令策略修改口令后可编辑公开资料。",
+        })
+      );
+      return;
+    }
+    if (local.accountProfileError) {
+      elements.securityPanel.appendChild(
+        h("p", {
+          id: "profile-error",
+          className: "error",
+          role: "alert",
+          text: "读取公开资料失败：" + local.accountProfileError,
+        })
+      );
+      return;
+    }
+    if (!local.accountProfile) {
+      elements.securityPanel.appendChild(
+        h("p", { id: "profile-loading", className: "hint", text: "正在读取公开资料…" })
+      );
+      return;
+    }
+    var profile = local.accountProfile;
+    var handleInput = h("input", {
+      id: "profile-handle",
+      type: "text",
+      maxlength: "32",
+      autocomplete: "off",
+      value: profile.handle || "",
+    });
+    var publicLink = h("a", {
+      id: "profile-public-link",
+      href: profile.publicPath || "/space/" + encodeURIComponent(profile.handle || ""),
+      target: "_blank",
+      rel: "noopener",
+      text: "查看公开主页",
+    });
+    handleInput.addEventListener("input", function () {
+      var next = handleInput.value.trim().toLowerCase();
+      publicLink.href = "/space/" + encodeURIComponent(next);
+    });
+    var displayInput = h("input", {
+      id: "profile-display-name",
+      type: "text",
+      maxlength: "80",
+      value: profile.displayName || "",
+      placeholder: "留空时公开页显示 @handle",
+    });
+    var bioArea = h("textarea", {
+      id: "profile-bio",
+      rows: "3",
+      maxlength: "500",
+      placeholder: "最多 500 字符，显示在公开主页简介区域",
+    });
+    bioArea.value = profile.bio || "";
+
+    var avatarState = {
+      id: profile.avatarMediaId || "",
+      url: profile.avatarUrl || "",
+    };
+    if (local.profileAvatarDraft) {
+      avatarState.id = local.profileAvatarDraft.id || "";
+      avatarState.url = local.profileAvatarDraft.url || "";
+    }
+    var avatarPreview = h("img", {
+      id: "profile-avatar-preview",
+      className: "profile-avatar-preview",
+      alt: "头像预览",
+    });
+    var removeAvatarBtn = h("button", {
+      type: "button",
+      id: "profile-avatar-remove",
+      text: "移除头像",
+    });
+    function syncAvatarPreview() {
+      if (avatarState.url) {
+        avatarPreview.src = avatarState.url;
+        avatarPreview.hidden = false;
+      } else {
+        avatarPreview.removeAttribute("src");
+        avatarPreview.hidden = true;
+      }
+      removeAvatarBtn.hidden = !avatarState.url;
+    }
+    var avatarFile = h("input", {
+      id: "profile-avatar-file",
+      type: "file",
+      accept: "image/png,image/jpeg,image/webp,image/gif",
+      "aria-label": "选择头像图片",
+    });
+    var uploadAvatarBtn = h("button", {
+      type: "button",
+      id: "profile-avatar-upload",
+      text: "上传头像",
+    });
+    uploadAvatarBtn.addEventListener("click", async function () {
+      setError("");
+      var file = avatarFile.files && avatarFile.files[0];
+      if (!file) {
+        setError("请选择要上传的头像图片");
+        return;
+      }
+      uploadAvatarBtn.disabled = true;
+      setStatus("正在上传头像…");
+      try {
+        var bytes = new Uint8Array(await file.arrayBuffer());
+        var params = new URLSearchParams();
+        params.set("filename", file.name || "avatar.png");
+        var result = await apiJson(
+          "POST",
+          "/api/studio/content/media/upload?" + params.toString(),
+          undefined,
+          { rawBody: bytes, contentType: "application/octet-stream" }
+        );
+        var asset = result && result.asset;
+        if (!asset || !asset.sha256) {
+          throw new AppError("profile.avatar", "上传结果缺少媒体信息");
+        }
+        avatarState.id = asset.id || "";
+        avatarState.url = asset.url || "/media/" + asset.sha256;
+        local.profileAvatarDraft = { id: avatarState.id, url: avatarState.url };
+        syncAvatarPreview();
+        setStatus("头像已上传，点击「保存公开资料」后生效。", "ok");
+      } catch (error) {
+        setError(humanize(error));
+        setStatus("");
+      } finally {
+        uploadAvatarBtn.disabled = false;
+      }
+    });
+    removeAvatarBtn.addEventListener("click", function () {
+      avatarState.id = "";
+      avatarState.url = "";
+      local.profileAvatarDraft = { id: "", url: "" };
+      syncAvatarPreview();
+    });
+    syncAvatarPreview();
+
+    var profileForm = h(
+      "form",
+      {
+        id: "profile-form",
+        className: "inline-form",
+        onsubmit: async function (event) {
+          event.preventDefault();
+          setError("");
+          var handle = handleInput.value.trim().toLowerCase();
+          if (!handle) {
+            setError("请填写公开 handle");
+            return;
+          }
+          var avatarId = local.profileAvatarDraft
+            ? local.profileAvatarDraft.id
+            : profile.avatarMediaId || "";
+          try {
+            setStatus("正在保存公开资料…");
+            var result = await apiJson("POST", "/api/account/profile", {
+              handle: handle,
+              displayName: displayInput.value.trim(),
+              bio: bioArea.value,
+              avatarMediaId: avatarId || null,
+            });
+            var updated = result && result.profile;
+            if (updated) {
+              local.accountProfile = updated;
+              session.publicHandle = updated.handle || session.publicHandle;
+              local.profileAvatarDraft = null;
+            }
+            setStatus("公开资料已保存。", "ok");
+            renderViewNav();
+            renderSecurityPanel();
+          } catch (error) {
+            setError(humanize(error));
+            setStatus("");
+          }
+        },
+      },
+      h(
+        "div",
+        { className: "field" },
+        h("label", { for: "profile-handle", text: "公开 handle" }),
+        handleInput,
+        h("p", {
+          className: "hint",
+          id: "profile-handle-hint",
+          text: "3–32 位小写字母、数字、- 或 _；用于 /space/{handle}，修改后旧链接自动 302 到新地址。",
+        }),
+        publicLink
+      ),
+      h(
+        "div",
+        { className: "field" },
+        h("label", { for: "profile-display-name", text: "显示名称" }),
+        displayInput
+      ),
+      h(
+        "div",
+        { className: "field" },
+        h("label", { for: "profile-bio", text: "简介" }),
+        bioArea
+      ),
+      h(
+        "div",
+        { className: "field profile-avatar-field" },
+        h("label", { for: "profile-avatar-file", text: "头像（PNG / JPEG / WebP / GIF，最大 8 MiB）" }),
+        h(
+          "div",
+          { className: "profile-avatar-row" },
+          avatarPreview,
+          h(
+            "div",
+            { className: "profile-avatar-controls" },
+            avatarFile,
+            h("div", { className: "actions" }, uploadAvatarBtn, removeAvatarBtn)
+          )
+        )
+      ),
+      h(
+        "div",
+        { className: "actions" },
+        h("button", { type: "submit", id: "profile-save", text: "保存公开资料" })
+      )
+    );
+    elements.securityPanel.appendChild(profileForm);
+  }
+
   function renderSecurityPanel() {
     if (!elements.securityPanel) return;
     clearNode(elements.securityPanel);
@@ -5704,6 +5958,8 @@
         })
       );
     }
+
+    renderPublicProfileSection();
 
     // 修改口令
     elements.securityPanel.appendChild(h("h3", { text: "修改口令" }));
@@ -6090,6 +6346,7 @@
       }
       session.accountId = me.user && me.user.id;
       session.username = (me.user && me.user.username) || "";
+      session.publicHandle = (me.user && (me.user.publicHandle || me.user.username)) || "";
       session.csrfToken = me.csrfToken || null;
       session.installProfile = me.installProfile || "team";
       session.defaultWorkspaceId = me.defaultWorkspaceId || null;
@@ -6101,6 +6358,9 @@
       if (IS_ACCOUNT_VIEW) {
         // 账户设置视图不加载 WASM/本地保险柜状态、不请求工作区接口；
         // 受限会话（需先改密）可打开本页，但其他接口仍由服务端 403 拦截。
+        if (local.restricted !== "password") {
+          await loadAccountProfile();
+        }
         setStatus("已登录：" + session.username + "。", "info");
         render();
         if (local.restricted === "password") {

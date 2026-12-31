@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 13;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 14;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -989,6 +989,27 @@ CREATE INDEX content_entries_featured_media_idx
     ON hivepost_platform.content_entries (featured_media_id);
 "#;
 
+/// 迁移 14：账号公开资料（R2-4 公开 handle 与资料增强）。
+/// `public_handle` 为空表示沿用登录用户名（`COALESCE(public_handle, username)` 为当前公开 handle）；
+/// `previous_handles` 保存历史 handle（小写、按时间追加）用于旧 `/space/{handle}` 链接 302 到新地址；
+/// `public_bio` 最多 500 字符；`avatar_media_id` 只引用媒体库图片（删除媒体时置空）。
+const MIGRATION_0014_SQL: &str = r#"
+ALTER TABLE hivepost_platform.accounts
+    ADD COLUMN public_handle TEXT,
+    ADD COLUMN previous_handles TEXT[] NOT NULL DEFAULT '{}'::text[],
+    ADD COLUMN public_bio TEXT NOT NULL DEFAULT '' CHECK (char_length(public_bio) <= 500),
+    ADD COLUMN avatar_media_id TEXT REFERENCES hivepost_platform.media_assets(id) ON DELETE SET NULL;
+
+ALTER TABLE hivepost_platform.accounts
+    ADD CONSTRAINT accounts_public_handle_format CHECK (
+        public_handle IS NULL OR public_handle ~ '^[a-z0-9][a-z0-9_-]{2,31}$'
+    );
+CREATE UNIQUE INDEX accounts_public_handle_ci_unique
+    ON hivepost_platform.accounts (lower(COALESCE(public_handle, username)));
+CREATE INDEX accounts_avatar_media_idx
+    ON hivepost_platform.accounts (avatar_media_id);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1054,6 +1075,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 13,
         name: "platform_media_library",
         sql: MIGRATION_0013_SQL,
+    },
+    Migration {
+        version: 14,
+        name: "platform_public_profiles",
+        sql: MIGRATION_0014_SQL,
     },
 ];
 
