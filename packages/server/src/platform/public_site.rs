@@ -31,6 +31,10 @@ const MESSAGE_UNAVAILABLE: &str = "页面暂时无法显示，请稍后再试。
 
 pub fn routes() -> Router<PlatformWebState> {
     Router::new()
+        .route("/", get(public_home))
+        .route("/space", get(public_page_missing))
+        .route("/space/", get(public_page_missing))
+        .route("/space/{username}", get(public_space))
         .route("/p", get(public_page_missing))
         .route("/p/{*path}", get(public_page))
         .route("/c", get(public_page_missing))
@@ -167,6 +171,7 @@ fn render_content_document_response(
     og_type: Option<&'static str>,
     og_image: Option<String>,
     if_none_match: Option<&str>,
+    cacheable: bool,
 ) -> Response {
     let block_registry = super::plugin_blocks::registry_for_state(state);
     match PublicPageDocument::parse_with_registry(document, &block_registry, true) {
@@ -176,7 +181,7 @@ fn render_content_document_response(
                 robots: "index,follow",
                 og_type,
                 og_image,
-                cacheable: true,
+                cacheable,
             };
             render_public_response(state, status, &page, &seo, if_none_match)
         }
@@ -187,6 +192,164 @@ fn render_content_document_response(
             MESSAGE_UNAVAILABLE,
         ),
     }
+}
+
+fn path_segment_encode(raw: &str) -> String {
+    let mut out = String::new();
+    for byte in raw.as_bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(*byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(*byte as char);
+        } else {
+            out.push_str(&format!("%{byte:02X}"));
+        }
+    }
+    out
+}
+
+fn feed_cards(entries: &[super::content::PublicFeedEntry]) -> Vec<Value> {
+    entries
+        .iter()
+        .map(|entry| {
+            let mut meta = format!("{} · {}", entry.type_label, entry.published_date);
+            if let Some(category) = entry.categories.first() {
+                meta.push_str(" · ");
+                meta.push_str(category);
+            }
+            let mut card = Map::new();
+            card.insert(
+                "title".into(),
+                Value::String(truncate_chars(&entry.title, 80)),
+            );
+            card.insert("meta".into(), Value::String(truncate_chars(&meta, 60)));
+            if !entry.excerpt.trim().is_empty() {
+                card.insert(
+                    "text".into(),
+                    Value::String(truncate_chars(&entry.excerpt, 400)),
+                );
+            }
+            card.insert(
+                "href".into(),
+                Value::String(format!("/c/{}/{}", entry.type_key, entry.slug)),
+            );
+            Value::Object(card)
+        })
+        .collect()
+}
+
+async fn public_home(State(state): State<PlatformWebState>, headers: HeaderMap) -> Response {
+    if let Some(response) = content_maintenance_or_none(&state) {
+        return response;
+    }
+    let entries = match super::content::public_home_entries(&state, 12).await {
+        Ok(entries) => entries,
+        Err(_) => {
+            return error_page_response(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                TITLE_UNAVAILABLE,
+                MESSAGE_UNAVAILABLE,
+            )
+        }
+    };
+    let site_name = console::effective_site_name(&state.data_dir);
+    let mut blocks: Vec<Value> = Vec::new();
+    if entries.is_empty() {
+        blocks.push(json!({ "type": "note", "text": "暂无已发布内容。" }));
+    } else {
+        blocks.push(json!({ "type": "cards", "items": feed_cards(&entries) }));
+    }
+    let document = json!({
+        "title": truncate_chars(&site_name, 120),
+        "description": "最新发布内容",
+        "blocks": blocks,
+    });
+    let canonical_path = "/";
+    let canonical = request_origin(&state, &headers)
+        .map(|origin| format!("{origin}{canonical_path}"))
+        .unwrap_or_else(|| canonical_path.to_string());
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    render_content_document_response(
+        &state,
+        StatusCode::OK,
+        &document,
+        Some(canonical),
+        Some("website"),
+        None,
+        if_none_match,
+        true,
+    )
+}
+
+async fn public_space(
+    State(state): State<PlatformWebState>,
+    AxumPath(username): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if let Some(response) = content_maintenance_or_none(&state) {
+        return response;
+    }
+    let space = match super::content::public_space(&state, &username).await {
+        Ok(Some(space)) => space,
+        Ok(None) => {
+            return error_page_response(
+                &state,
+                StatusCode::NOT_FOUND,
+                TITLE_NOT_FOUND,
+                MESSAGE_NOT_FOUND,
+            )
+        }
+        Err(_) => {
+            return error_page_response(
+                &state,
+                StatusCode::INTERNAL_SERVER_ERROR,
+                TITLE_UNAVAILABLE,
+                MESSAGE_UNAVAILABLE,
+            )
+        }
+    };
+    let viewer = match super::web::cookie_session_token(&headers) {
+        Some(token) => state.auth.authenticate(&token).await.ok().flatten(),
+        None => None,
+    };
+    let is_owner = viewer
+        .as_ref()
+        .is_some_and(|session| session.account_id == space.account_id);
+    let mut blocks: Vec<Value> = Vec::new();
+    if space.entries.is_empty() {
+        blocks.push(json!({ "type": "note", "text": "暂无已发布内容。" }));
+    } else {
+        blocks.push(json!({ "type": "cards", "items": feed_cards(&space.entries) }));
+    }
+    if is_owner {
+        blocks.push(json!({
+            "type": "links",
+            "items": [{ "label": "进入工作区", "href": "/workspace" }]
+        }));
+    }
+    let canonical_path = format!("/space/{}", path_segment_encode(&space.username));
+    let canonical = request_origin(&state, &headers)
+        .map(|origin| format!("{origin}{canonical_path}"))
+        .unwrap_or(canonical_path);
+    let if_none_match = headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok());
+    let document = json!({
+        "title": truncate_chars(&format!("@{}", space.username), 120),
+        "description": format!("{} 的公开主页", space.username),
+        "blocks": blocks,
+    });
+    render_content_document_response(
+        &state,
+        StatusCode::OK,
+        &document,
+        Some(canonical),
+        Some("profile"),
+        None,
+        if_none_match,
+        !is_owner,
+    )
 }
 
 async fn content_list(
@@ -309,6 +472,7 @@ async fn content_list(
         Some("website"),
         None,
         if_none_match,
+        true,
     )
 }
 
@@ -395,9 +559,25 @@ async fn content_detail(
         blocks.push(json!({ "type": "definitions", "items": definitions }));
     }
     let back_label = truncate_chars(&format!("← 返回{}", detail.type_label), 60);
+    let mut nav_items: Vec<Value> = Vec::new();
+    if let Some(author) = detail
+        .author_username
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        nav_items.push(json!({
+            "label": truncate_chars(&format!("作者：{author}"), 60),
+            "href": format!("/space/{}", path_segment_encode(author)),
+        }));
+    }
+    nav_items.push(json!({
+        "label": back_label,
+        "href": format!("/c/{}", detail.type_key),
+    }));
     blocks.push(json!({
         "type": "links",
-        "items": [{ "label": back_label, "href": format!("/c/{}", detail.type_key) }]
+        "items": nav_items
     }));
     let description = if detail.excerpt.trim().is_empty() {
         Value::Null
@@ -434,6 +614,7 @@ async fn content_detail(
         Some("article"),
         og_image,
         if_none_match,
+        true,
     )
 }
 

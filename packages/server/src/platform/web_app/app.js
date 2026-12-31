@@ -708,7 +708,7 @@
         }
         requestLock("已退出登录", true);
         session.csrfToken = null;
-        location.replace("/login?next=%2F");
+        location.replace("/login?next=%2Fworkspace");
       },
     });
     elements.langButton = h("button", {
@@ -5657,7 +5657,7 @@
             session.passwordChangeRequired = false;
             if (local.restricted === "password") {
               setStatus("口令已修改，正在刷新…", "ok");
-              location.replace("/");
+              location.replace("/workspace");
               return;
             }
             setStatus("口令已修改；其他设备会话已撤销。", "ok");
@@ -5979,7 +5979,7 @@
         return r.json();
       });
       if (!me || !me.authenticated) {
-        location.replace("/login?next=%2F");
+        location.replace("/login?next=%2Fworkspace");
         return;
       }
       session.accountId = me.user && me.user.id;

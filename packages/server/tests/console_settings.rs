@@ -314,7 +314,13 @@ async fn console_maintenance_backup_status_and_totp_state() {
         &[("Cookie", admin_cookie.as_str())],
     );
     assert_eq!(status, 200);
-    let (status, _, _) = http(port, "GET", "/", None, &[("Cookie", admin_cookie.as_str())]);
+    let (status, _, _) = http(
+        port,
+        "GET",
+        "/workspace",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
     assert_eq!(status, 200);
 
     // 6) 创建普通成员并登录。
@@ -357,7 +363,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, head, body) = http(
         port,
         "GET",
-        "/",
+        "/workspace",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
@@ -393,9 +399,13 @@ async fn console_maintenance_backup_status_and_totp_state() {
     );
     assert_eq!(
         status, 302,
-        "控制台仅实例管理员可进，普通成员被送回工作区：{head}"
+        "控制台仅实例管理员可进，普通成员被送回个人空间：{head}"
     );
-    assert!(head.to_ascii_lowercase().contains("location: /"), "{head}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains(&format!("location: /space/{MEMBER_USERNAME}")),
+        "{head}"
+    );
     // 认证自助接口不被维护模式拦截。
     let (status, _, body) = http(
         port,
@@ -406,8 +416,11 @@ async fn console_maintenance_backup_status_and_totp_state() {
     );
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["authenticated"], true);
-    // 未登录访问页面仍先跳登录页（不是 503）。
-    let (status, head, _) = http(port, "GET", "/", None, &[]);
+    // 未登录访问公开首页在维护模式下返回 503 维护页；受保护工作区页面仍先跳登录页。
+    let (status, _, body) = http(port, "GET", "/", None, &[]);
+    assert_eq!(status, 503, "{body}");
+    assert!(body.contains("站点维护中"), "{body}");
+    let (status, head, _) = http(port, "GET", "/workspace", None, &[]);
     assert_eq!(status, 302, "{head}");
     assert!(
         head.to_ascii_lowercase().contains("location: /login"),
@@ -436,7 +449,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _, _) = http(
         port,
         "GET",
-        "/",
+        "/workspace",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
@@ -551,12 +564,15 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _, body) = http(
         port,
         "GET",
-        "/",
+        "/workspace",
         None,
         &[("Cookie", member_cookie.as_str())],
     );
     assert_eq!(status, 200);
     assert!(body.contains("<title>发布站点 工作区</title>"), "{body}");
+    let (status, _, body) = http(port, "GET", "/", None, &[]);
+    assert_eq!(status, 200);
+    assert!(body.contains("<title>发布站点</title>"), "{body}");
     let (status, _, body) = http(
         port,
         "GET",

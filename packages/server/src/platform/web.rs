@@ -239,7 +239,7 @@ pub struct PeerInfo {
 /// 平台模式 Web/认证/最小后台路由（S0-2）；不挂载旧单用户控制台鉴权路径。
 pub fn router(state: PlatformWebState) -> Router {
     let protected = Router::new()
-        .route("/", get(web_app_page))
+        .route("/workspace", get(web_app_page))
         .route("/console", get(super::console::console_page))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/password", post(auth_password))
@@ -377,7 +377,7 @@ async fn security_guard(
             .extensions_mut()
             .insert(RequestLogContext::default());
     }
-    let is_web_app_page = request.uri().path() == "/";
+    let is_web_app_page = request.uri().path() == "/workspace";
     let is_console_plugin_page = request.uri().path().starts_with("/console/plugin/");
     let is_platform_app_path = request.uri().path().starts_with("/apps/");
     let metrics_guard = super::metrics::RequestMetricsGuard::start(
@@ -446,7 +446,7 @@ async fn protected_guard(
 ) -> Response {
     let method = request.method().clone();
     let path = request.uri().path().to_string();
-    let is_known_page = path == "/"
+    let is_known_page = path == "/workspace"
         || path == "/console"
         || path.starts_with("/console/plugin/")
         || path.starts_with("/apps/");
@@ -463,11 +463,11 @@ async fn protected_guard(
         log_ctx.set_actor(&session.username);
         log_ctx.set_workspace(session.workspace_id.as_deref().unwrap_or("none"));
     }
-    // 控制台页面仅实例管理员可进；普通成员一律回到工作区 `/`。
+    // 控制台页面仅实例管理员可进；普通成员一律回到自己的公开个人空间。
     if path == "/console" && !session.instance_admin {
         return Response::builder()
             .status(StatusCode::FOUND)
-            .header(header::LOCATION, "/")
+            .header(header::LOCATION, member_space_path(&session.username))
             .header(header::CACHE_CONTROL, "no-store")
             .body(Body::empty())
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
@@ -563,7 +563,7 @@ pub(crate) fn maintenance_response(path: &str, site_name: &str, message: Option<
 
 fn restriction_allowed_path(method: &Method, path: &str) -> bool {
     if matches!(*method, Method::GET | Method::HEAD)
-        && (path == "/" || path == "/console" || path.starts_with("/console/plugin/"))
+        && (path == "/workspace" || path == "/console" || path.starts_with("/console/plugin/"))
     {
         return true;
     }
@@ -576,13 +576,21 @@ fn restriction_allowed_path(method: &Method, path: &str) -> bool {
     )
 }
 
+fn member_space_path(username: &str) -> String {
+    let trimmed = username.trim();
+    if trimmed.is_empty() {
+        return "/workspace".to_string();
+    }
+    format!("/space/{}", percent_encode(trimmed.as_bytes()))
+}
+
 fn redirect_for_session(session: &PlatformSession) -> String {
     if session.password_change_required {
-        "/?onboarding=password".to_string()
+        "/workspace?onboarding=password".to_string()
     } else if session.instance_admin {
         "/console".to_string()
     } else {
-        "/".to_string()
+        member_space_path(&session.username)
     }
 }
 
@@ -702,7 +710,7 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
     }
 }
 
-fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
+pub(crate) fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
     for value in headers.get_all(header::COOKIE) {
         let Ok(raw) = value.to_str() else { continue };
         for part in raw.split(';') {
@@ -763,7 +771,7 @@ fn html_response_owned(html: String) -> Response {
 }
 
 fn allowed_login_next_paths() -> Vec<String> {
-    vec!["/".to_string(), "/console".to_string()]
+    vec!["/workspace".to_string(), "/console".to_string()]
 }
 
 fn escape_html(raw: &str) -> String {
@@ -783,7 +791,7 @@ fn escape_html(raw: &str) -> String {
 
 async fn login_page(State(state): State<PlatformWebState>) -> Response {
     let allowed = serde_json::to_string(&allowed_login_next_paths())
-        .unwrap_or_else(|_| "[\"/\",\"/console\"]".to_string());
+        .unwrap_or_else(|_| "[\"/workspace\",\"/console\"]".to_string());
     let site_name = super::console::effective_site_name(&state.data_dir);
     let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
     let notice = if maintenance {
@@ -2002,7 +2010,7 @@ const APP_HTML: &str = r#"<!doctype html>
 <main id="app">
 <h1>__BRAND__ 工作区</h1>
 <p id="status">正在加载…</p>
-<noscript>需要启用 JavaScript 才能使用 Web 工作台。</noscript>
+<noscript>需要启用 JavaScript 才能使用 Web 工作区。</noscript>
 </main>
 <script src="__APP_JS__" defer></script>
 <script src="__I18N_JS__" defer></script>
@@ -2018,11 +2026,13 @@ mod tests {
     fn allowed_login_next_paths_whitelist_workspace_and_console_only() {
         assert_eq!(
             allowed_login_next_paths(),
-            vec!["/".to_string(), "/console".to_string()]
+            vec!["/workspace".to_string(), "/console".to_string()]
         );
         let assets = WebAppAssets::new(None);
-        let html = assets.render_login_page("[\"/\",\"/console\"]", "HivePost", None);
-        assert!(html.contains("data-allowed-next=\"[&quot;/&quot;,&quot;/console&quot;]\""));
+        let html = assets.render_login_page("[\"/workspace\",\"/console\"]", "HivePost", None);
+        assert!(
+            html.contains("data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;]\"")
+        );
         assert!(html.contains("/assets/login."));
         assert!(html.contains("src=\"/assets/login."));
         assert!(html.contains("href=\"/assets/login."));

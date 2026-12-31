@@ -704,7 +704,7 @@
     var ws = state.overview && state.overview.workspace;
     var userName = (account && account.username) || root.getAttribute('data-user') || '';
     var foot = h('div', { class: 'side-foot' },
-      h('a', { class: 'side-link', href: '/' }, svgIcon('external'), h('span', { text: '打开工作区' })),
+      h('a', { class: 'side-link', href: '/workspace' }, svgIcon('external'), h('span', { text: '打开工作区' })),
       h('div', { class: 'account' },
         h('div', { class: 'avatar', text: (userName || '?').charAt(0).toUpperCase() }),
         h('div', { class: 'account-text' },
@@ -745,7 +745,7 @@
         class: 'top-btn', type: 'button', title: currentScheme() === 'dark' ? '切换为浅色' : '切换为深色',
         'aria-label': '切换亮/暗', onclick: toggleScheme
       }, svgIcon(currentScheme() === 'dark' ? 'sun' : 'moon')),
-      h('a', { class: 'top-btn top-link', href: '/' }, svgIcon('external'), h('span', { text: '工作区' }))
+      h('a', { class: 'top-btn top-link', href: '/workspace' }, svgIcon('external'), h('span', { text: '工作区' }))
     );
   }
 
@@ -9101,7 +9101,7 @@
     ((state.sections && state.sections.sections) || []).forEach(function (sec) {
       list.push({ label: '打开插件视图：' + sec.title, hint: '插件', run: function () { navigate('section', sec.pluginId); } });
     });
-    list.push({ label: '打开工作区', hint: '/', run: function () { location.href = '/'; } });
+    list.push({ label: '打开工作区', hint: '/workspace', run: function () { location.href = '/workspace'; } });
     list.push({ label: '退出登录', hint: '账号', run: logout });
     return list;
   }

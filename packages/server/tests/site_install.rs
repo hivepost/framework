@@ -442,13 +442,11 @@ async fn install_wizard_runs_against_real_postgres_and_switches_to_installed_sit
         .unwrap_or("")
         .starts_with("127.0.0.1:"));
 
-    // 3) 同一进程已切到已安装站点：`/` 重定向到登录页，`/login` 可访问，安装 API 不再存在。
-    let (status, head, _) = http(port, "GET", "/", None, &[]);
-    assert_eq!(status, 302, "{head}");
-    assert!(
-        head.to_ascii_lowercase().contains("location: /login"),
-        "{head}"
-    );
+    // 3) 同一进程已切到已安装站点：`/` 返回公开站点首页，`/login` 可访问，安装 API 不再存在。
+    let (status, _, body) = http(port, "GET", "/", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("我的站点"), "{body}");
+    assert!(!body.contains("站点安装向导"), "{body}");
     let (status, _, body) = http(port, "GET", "/login", None, &[]);
     assert_eq!(status, 200);
     assert!(body.contains("登录"), "{body}");

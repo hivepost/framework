@@ -783,13 +783,24 @@ async fn platform_admin_path_roles_csrf_origin_host_and_content_type() {
         login_user(port, "member1", "Cedar-Grove-Pass-2026");
     assert_eq!(status, 200, "{body}");
     let member_cookie = member_cookie.unwrap();
-    let (status, _head, body) = http_request(port, "GET", "/", &[("Cookie", &member_cookie)], None);
+    let (status, _head, body) = http_request(
+        port,
+        "GET",
+        "/workspace",
+        &[("Cookie", &member_cookie)],
+        None,
+    );
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("HivePost 工作区"));
+    let (status, _head, body) = http_request(port, "GET", "/", &[], None);
+    assert_eq!(status, 200, "公开首页无需登录：{body}");
     let (status, head, _body) =
         http_request(port, "GET", admin_path, &[("Cookie", &member_cookie)], None);
-    assert_eq!(status, 302, "普通成员访问 /console 应回到工作区");
-    assert_eq!(header_value(&head, "location").as_deref(), Some("/"));
+    assert_eq!(status, 302, "普通成员访问 /console 应回到个人空间");
+    assert_eq!(
+        header_value(&head, "location").as_deref(),
+        Some("/space/member1")
+    );
     let (status, _head, body) = http_request(
         port,
         "GET",
@@ -924,7 +935,10 @@ async fn platform_last_admin_disable_and_password_reset_revoke_sessions() {
     let (status, head, _body) =
         http_request(port, "GET", "/console", &[("Cookie", &owner_cookie)], None);
     assert_eq!(status, 302, "降权后的会话立即失去控制台入口");
-    assert_eq!(header_value(&head, "location").as_deref(), Some("/"));
+    assert_eq!(
+        header_value(&head, "location").as_deref(),
+        Some("/space/owner")
+    );
 
     // admin2 现在是最后一个实例管理员：不能被降权。
     let admin2_csrf = csrf_from_me(port, &admin2_cookie);
@@ -962,8 +976,13 @@ async fn platform_last_admin_disable_and_password_reset_revoke_sessions() {
         serde_json::from_str::<Value>(&body).unwrap()["authenticated"],
         false
     );
-    let (status, _head, _body) =
-        http_request(port, "GET", "/", &[("Cookie", &member_cookie)], None);
+    let (status, _head, _body) = http_request(
+        port,
+        "GET",
+        "/workspace",
+        &[("Cookie", &member_cookie)],
+        None,
+    );
     assert_eq!(status, 302);
 
     // 口令重置立即撤销旧会话并使旧口令失效。
@@ -1183,7 +1202,7 @@ async fn platform_logs_include_actor_workspace_and_redact_secrets() {
     let (status, _head, body) = http_request(
         port,
         "GET",
-        "/?password=secret-query-password",
+        "/workspace?password=secret-query-password",
         &[("Cookie", &cookie)],
         None,
     );
@@ -1224,8 +1243,8 @@ async fn platform_logs_include_actor_workspace_and_redact_secrets() {
     );
     let home = entries
         .iter()
-        .find(|entry| entry["path"] == "/")
-        .expect("缺少 / 日志");
+        .find(|entry| entry["path"] == "/workspace")
+        .expect("缺少 /workspace 日志");
     assert_eq!(home["actor"], "owner");
     assert_eq!(
         home["workspace"],
@@ -1274,10 +1293,12 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
     let port = server.port;
 
     // 登录页：外置内容寻址脚本/样式 + 严格 CSP（无 unsafe-inline / 无 wasm-unsafe-eval）；
-    // next 仅白名单 [/ , /console] 写入 data-allowed-next 由登录脚本读取。
+    // next 仅白名单 [/workspace , /console] 写入 data-allowed-next 由登录脚本读取。
     let (status, head, login_html) = http_request(port, "GET", "/login", &[], None);
     assert_eq!(status, 200, "{login_html}");
-    assert!(login_html.contains("data-allowed-next=\"[&quot;/&quot;,&quot;/console&quot;]\""));
+    assert!(
+        login_html.contains("data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;]\"")
+    );
     assert!(!login_html.contains("<style"));
     assert!(!login_html.contains("<script>"));
     assert!(!login_html.contains("style="));
@@ -1317,20 +1338,23 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         .starts_with("text/css"));
     assert!(login_css.contains(".box"));
 
-    // 未登录访问工作区 / 重定向到 /login?next=…；旧 /app 已清理（404）。
-    let (status, head, _body) = http_request(port, "GET", "/", &[], None);
+    // 未登录访问工作区 /workspace 重定向到 /login?next=…；公开首页 / 可直接访问；旧 /app 已清理（404）。
+    let (status, head, _body) = http_request(port, "GET", "/workspace", &[], None);
     assert_eq!(status, 302, "{head}");
     assert_eq!(
         header_value(&head, "location").as_deref(),
-        Some("/login?next=%2F")
+        Some("/login?next=%2Fworkspace")
     );
+    let (status, _head, _body) = http_request(port, "GET", "/", &[], None);
+    assert_eq!(status, 200, "公开首页应可直接访问");
     let (status, _head, _body) = http_request(port, "GET", "/app", &[], None);
     assert_eq!(status, 404);
 
     let (cookie, csrf, _created) = setup_owner(port, "owner", "Maple-Vault-Pass-2026");
 
-    // 已登录访问工作区 /：严格 CSP（无 unsafe-inline，含 wasm-unsafe-eval）、no-store、无 CORS。
-    let (status, head, app_html) = http_request(port, "GET", "/", &[("Cookie", &cookie)], None);
+    // 已登录访问工作区 /workspace：严格 CSP（无 unsafe-inline，含 wasm-unsafe-eval）、no-store、无 CORS。
+    let (status, head, app_html) =
+        http_request(port, "GET", "/workspace", &[("Cookie", &cookie)], None);
     assert_eq!(status, 200, "{app_html}");
     let csp = header_value(&head, "content-security-policy").unwrap();
     assert!(
@@ -1433,12 +1457,21 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
         login_user(port, "member1", "Cedar-Grove-Pass-2026");
     assert_eq!(status, 200);
     let member_cookie = member_cookie.unwrap();
-    let (status, _head, body) = http_request(port, "GET", "/", &[("Cookie", &member_cookie)], None);
+    let (status, _head, body) = http_request(
+        port,
+        "GET",
+        "/workspace",
+        &[("Cookie", &member_cookie)],
+        None,
+    );
     assert_eq!(status, 200, "{body}");
     let (status, head, _body) =
         http_request(port, "GET", "/console", &[("Cookie", &member_cookie)], None);
-    assert_eq!(status, 302, "普通成员访问 /console 回到工作区");
-    assert_eq!(header_value(&head, "location").as_deref(), Some("/"));
+    assert_eq!(status, 302, "普通成员访问 /console 回到个人空间");
+    assert_eq!(
+        header_value(&head, "location").as_deref(),
+        Some("/space/member1")
+    );
     let (status, _head, _body) =
         http_request(port, "GET", "/admin", &[("Cookie", &member_cookie)], None);
     assert_eq!(status, 404);

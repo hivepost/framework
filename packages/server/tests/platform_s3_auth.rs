@@ -486,7 +486,7 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
         support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);
     assert_eq!(status, 200, "{legacy_body}");
     assert_eq!(legacy_body["passwordChangeRequired"], true);
-    assert_eq!(legacy_body["redirectTo"], "/?onboarding=password");
+    assert_eq!(legacy_body["redirectTo"], "/workspace?onboarding=password");
     let legacy = Session {
         cookie: format!("hivepost_session={token_legacy}"),
         csrf: legacy_body["csrfToken"].as_str().unwrap().to_string(),

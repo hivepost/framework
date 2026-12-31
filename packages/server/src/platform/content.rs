@@ -2396,7 +2396,26 @@ pub struct PublicContentDetail {
     pub published_date: String,
     pub categories: Vec<String>,
     pub tags: Vec<String>,
+    pub author_username: Option<String>,
     pub og_image_sha: Option<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublicFeedEntry {
+    pub type_key: String,
+    pub type_label: String,
+    pub slug: String,
+    pub title: String,
+    pub excerpt: String,
+    pub published_date: String,
+    pub categories: Vec<String>,
+}
+
+#[derive(Debug, Clone)]
+pub struct PublicSpace {
+    pub account_id: String,
+    pub username: String,
+    pub entries: Vec<PublicFeedEntry>,
 }
 
 #[derive(Debug, Clone)]
@@ -2586,6 +2605,116 @@ pub async fn public_list(
     result.map_err(|_| "读取公开内容失败".to_string())
 }
 
+fn feed_entries_from_rows(rows: &[tokio_postgres::Row]) -> Vec<PublicFeedEntry> {
+    rows.iter()
+        .map(|row| {
+            let terms_text: String = row
+                .try_get("terms_text")
+                .unwrap_or_else(|_| "[]".to_string());
+            let (categories, _) = split_terms(&terms_text);
+            PublicFeedEntry {
+                type_key: row.get("type_key"),
+                type_label: row.get("type_label"),
+                slug: row.get("slug"),
+                title: row.get("title"),
+                excerpt: row.get("excerpt"),
+                published_date: row.get("published_date"),
+                categories,
+            }
+        })
+        .collect()
+}
+
+/// 公开首页最新已发布内容（跨类型）。
+pub async fn public_home_entries(
+    state: &PlatformWebState,
+    limit: i64,
+) -> Result<Vec<PublicFeedEntry>, String> {
+    let limit = limit.clamp(1, 24);
+    let result = state
+        .db
+        .run(move |client| {
+            Box::pin(async move {
+                client
+                    .query(
+                        "SELECT e.type_key, t.label AS type_label, e.slug, e.title, e.excerpt,
+                                to_char(e.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS published_date,
+                                COALESCE(jsonb_agg(DISTINCT jsonb_build_object('taxonomy', tm.taxonomy, 'name', tm.name)) FILTER (WHERE tm.id IS NOT NULL), '[]'::jsonb)::text AS terms_text
+                         FROM hivepost_platform.content_entries e
+                         JOIN hivepost_platform.content_types t ON t.key = e.type_key
+                         LEFT JOIN hivepost_platform.content_entry_terms et ON et.entry_id = e.id
+                         LEFT JOIN hivepost_platform.content_terms tm ON tm.id = et.term_id
+                         WHERE e.status = 'published'
+                         GROUP BY e.id, t.label
+                         ORDER BY e.published_at DESC, e.id DESC
+                         LIMIT $1",
+                        &[&limit],
+                    )
+                    .await
+            })
+        })
+        .await;
+    result
+        .map(|rows| feed_entries_from_rows(&rows))
+        .map_err(|_| "读取公开内容失败".to_string())
+}
+
+/// 公开个人空间：按用户名（大小写不敏感）查启用账号及其已发布内容。
+pub async fn public_space(
+    state: &PlatformWebState,
+    username: &str,
+) -> Result<Option<PublicSpace>, String> {
+    let username = username.trim().to_string();
+    if username.is_empty()
+        || username.chars().count() > 128
+        || username.chars().any(char::is_control)
+    {
+        return Ok(None);
+    }
+    let result = state
+        .db
+        .run(move |client| {
+            let username = username.clone();
+            Box::pin(async move {
+                let account = client
+                    .query_opt(
+                        "SELECT id, username FROM hivepost_platform.accounts
+                         WHERE lower(username) = lower($1) AND status = 'active'",
+                        &[&username],
+                    )
+                    .await?;
+                let Some(account) = account else {
+                    return Ok(None);
+                };
+                let account_id: String = account.get("id");
+                let canonical_username: String = account.get("username");
+                let rows = client
+                    .query(
+                        "SELECT e.type_key, t.label AS type_label, e.slug, e.title, e.excerpt,
+                                to_char(e.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS published_date,
+                                COALESCE(jsonb_agg(DISTINCT jsonb_build_object('taxonomy', tm.taxonomy, 'name', tm.name)) FILTER (WHERE tm.id IS NOT NULL), '[]'::jsonb)::text AS terms_text
+                         FROM hivepost_platform.content_entries e
+                         JOIN hivepost_platform.content_types t ON t.key = e.type_key
+                         LEFT JOIN hivepost_platform.content_entry_terms et ON et.entry_id = e.id
+                         LEFT JOIN hivepost_platform.content_terms tm ON tm.id = et.term_id
+                         WHERE e.status = 'published' AND e.author_id = $1
+                         GROUP BY e.id, t.label
+                         ORDER BY e.published_at DESC, e.id DESC
+                         LIMIT 24",
+                        &[&account_id],
+                    )
+                    .await?;
+                Ok(Some(PublicSpace {
+                    account_id,
+                    username: canonical_username,
+                    entries: feed_entries_from_rows(&rows),
+                }))
+            })
+        })
+        .await;
+    result.map_err(|_| "读取公开内容失败".to_string())
+}
+
 pub async fn public_detail(
     state: &PlatformWebState,
     type_key: &str,
@@ -2606,15 +2735,16 @@ pub async fn public_detail(
                     .query_opt(
                         "SELECT e.id, e.type_key, t.label AS type_label, t.fields::text AS type_fields,
                                 e.slug, e.title, e.excerpt, e.body::text AS body_text, e.fields::text AS fields_text,
-                                e.featured_media_id,
+                                e.featured_media_id, a.username AS author_username,
                                 to_char(e.published_at AT TIME ZONE 'UTC', 'YYYY-MM-DD') AS published_date,
                                 COALESCE(jsonb_agg(DISTINCT jsonb_build_object('taxonomy', tm.taxonomy, 'name', tm.name)) FILTER (WHERE tm.id IS NOT NULL), '[]'::jsonb)::text AS terms_text
                          FROM hivepost_platform.content_entries e
                          JOIN hivepost_platform.content_types t ON t.key = e.type_key
+                         LEFT JOIN hivepost_platform.accounts a ON a.id = e.author_id
                          LEFT JOIN hivepost_platform.content_entry_terms et ON et.entry_id = e.id
                          LEFT JOIN hivepost_platform.content_terms tm ON tm.id = et.term_id
                          WHERE e.type_key = $1 AND lower(e.slug) = lower($2) AND e.status = 'published'
-                         GROUP BY e.id, t.key, t.label, t.fields",
+                         GROUP BY e.id, t.key, t.label, t.fields, a.username",
                         &[&type_key, &slug],
                     )
                     .await?;
@@ -2716,6 +2846,7 @@ pub async fn public_detail(
                     published_date: row.get("published_date"),
                     categories,
                     tags,
+                    author_username: row.try_get::<_, Option<String>>("author_username").ok().flatten(),
                     og_image_sha,
                 })))
             })

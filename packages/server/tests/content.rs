@@ -952,3 +952,244 @@ async fn typed_content_console_and_public_vertical_slice() {
         "删除后不应出现在站点地图：{body}"
     );
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_home_space_and_workspace_route_split() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!(
+                "跳过 public_home_space_and_workspace_route_split：未配置 PostgreSQL 测试环境"
+            );
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "路由测试站",
+        "adminUsername": "route_owner",
+        "adminEmail": "route_owner@example.com",
+        "adminPassword": "Maple-Vault-Pass-Route-2026",
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+
+    let admin_login = json!({
+        "username": "route_owner",
+        "password": "Maple-Vault-Pass-Route-2026",
+    })
+    .to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&admin_login), &[]);
+    assert_eq!(status, 200, "管理员登录失败：{body}");
+    let admin_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    assert_eq!(json_body(&body)["redirectTo"], "/console");
+    let admin_cookie = cookie_from_head(&head);
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+    let admin_only = [("Cookie", admin_cookie.as_str())];
+
+    // 管理员发布一条内容 + 一条草稿。
+    let published_payload = json!({
+        "typeKey": "post",
+        "title": "作者文章 <b>x</b>",
+        "slug": "author-post",
+        "excerpt": "摘要 <script>y</script>",
+        "body": "## 小标题\n\n正文段落",
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&published_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "发布内容失败：{body}");
+    let draft_payload = json!({
+        "typeKey": "post",
+        "title": "草稿标题",
+        "slug": "draft-hidden",
+        "excerpt": "草稿摘要",
+        "body": "草稿正文",
+        "fields": {},
+        "termIds": [],
+        "status": "draft",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&draft_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建草稿失败：{body}");
+
+    // 普通成员账号 + 登录分流到个人空间。
+    let create_member = json!({
+        "username": "route_member",
+        "password": "Cedar-Vault-Pass-Route-2026",
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_member),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建成员失败：{body}");
+    let member_login = json!({
+        "username": "route_member",
+        "password": "Cedar-Vault-Pass-Route-2026",
+    })
+    .to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&member_login), &[]);
+    assert_eq!(status, 200, "成员登录失败：{body}");
+    let member_body = json_body(&body);
+    assert_eq!(
+        member_body["redirectTo"], "/space/route_member",
+        "{member_body}"
+    );
+    let member_csrf = member_body["csrfToken"].as_str().unwrap().to_string();
+    let member_cookie = cookie_from_head(&head);
+    let member_headers = [
+        ("Cookie", member_cookie.as_str()),
+        ("X-Hivepost-CSRF", member_csrf.as_str()),
+    ];
+    let (status, _, body) = http(port, "GET", "/api/auth/me", None, &member_headers);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["redirectTo"], "/space/route_member");
+
+    // 登录页 next 白名单只包含 /workspace 与 /console。
+    let (status, _, login_html) = http(port, "GET", "/login", None, &[]);
+    assert_eq!(status, 200);
+    assert!(
+        login_html.contains("data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;]\""),
+        "{login_html}"
+    );
+
+    // 公开首页 `/`：无需登录、主题渲染、已发布内容卡片、草稿隐藏、可缓存。
+    let (status, head, body) = http(port, "GET", "/", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_public_security(&head, &body, "公开首页");
+    assert_content_cacheable(&head, &body, "公开首页");
+    assert!(body.contains("<title>路由测试站</title>"), "{body}");
+    assert!(body.contains("作者文章 &lt;b&gt;x&lt;/b&gt;"), "{body}");
+    assert!(body.contains("href=\"/c/post/author-post\""), "{body}");
+    assert!(
+        body.contains(&format!(
+            "rel=\"canonical\" href=\"http://127.0.0.1:{port}/\""
+        )),
+        "{body}"
+    );
+    assert!(!body.contains("草稿标题"), "{body}");
+    assert!(!body.contains("draft-hidden"), "{body}");
+    assert!(!body.contains("hivepost_workspace_wasm"), "{body}");
+    assert!(!body.contains("<script"), "{body}");
+    // 管理员访问 `/` 也仍是公开首页，不是旧工作区应用。
+    let (status, _, body) = http(port, "GET", "/", None, &admin_only);
+    assert_eq!(status, 200, "{body}");
+    assert!(!body.contains("hivepost_workspace_wasm"), "{body}");
+
+    // 公开个人空间 `/space/{username}`：公开资料 + 已发布内容；访客不显示管理入口；无邮箱泄露。
+    let (status, head, body) = http(port, "GET", "/space/route_owner", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_public_security(&head, &body, "公开个人空间");
+    assert_content_cacheable(&head, &body, "公开个人空间");
+    assert!(body.contains("@route_owner"), "{body}");
+    assert!(body.contains("作者文章 &lt;b&gt;x&lt;/b&gt;"), "{body}");
+    assert!(body.contains("href=\"/c/post/author-post\""), "{body}");
+    assert!(
+        body.contains(&format!(
+            "rel=\"canonical\" href=\"http://127.0.0.1:{port}/space/route_owner\""
+        )),
+        "{body}"
+    );
+    assert!(!body.contains("route_owner@example.com"), "{body}");
+    assert!(!body.contains("草稿标题"), "{body}");
+    assert!(!body.contains("进入工作区"), "{body}");
+    // 用户名大小写不敏感，规范链接使用账号原用户名。
+    let (status, _, body) = http(port, "GET", "/space/ROUTE_OWNER", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("/space/route_owner"), "{body}");
+    // 本人访问：显示管理入口且不缓存（no-store、无 ETag）。
+    let (status, head, body) = http(port, "GET", "/space/route_owner", None, &admin_only);
+    assert_eq!(status, 200, "{body}");
+    assert_public_security(&head, &body, "本人个人空间");
+    assert!(body.contains("进入工作区"), "{body}");
+    assert!(body.contains("href=\"/workspace\""), "{body}");
+    let low_head = head.to_ascii_lowercase();
+    assert!(low_head.contains("cache-control: no-store"), "{head}");
+    assert!(!low_head.contains("etag:"), "{head}");
+    // 普通成员自己的空间：空态 + 管理入口；访客看空态但无管理入口。
+    let (status, head, body) = http(port, "GET", "/space/route_member", None, &member_headers);
+    assert_eq!(status, 200, "{body}");
+    assert_public_security(&head, &body, "成员本人空间");
+    assert!(body.contains("暂无已发布内容。"), "{body}");
+    assert!(body.contains("进入工作区"), "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{head}"
+    );
+    let (status, head, body) = http(port, "GET", "/space/route_member", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert_content_cacheable(&head, &body, "成员公开空间");
+    assert!(body.contains("暂无已发布内容。"), "{body}");
+    assert!(!body.contains("进入工作区"), "{body}");
+    // 非本人登录访问别人空间：仍是公开缓存页，不显示管理入口。
+    let (status, head, body) = http(port, "GET", "/space/route_owner", None, &member_headers);
+    assert_eq!(status, 200, "{body}");
+    assert_content_cacheable(&head, &body, "他人查看个人空间");
+    assert!(!body.contains("进入工作区"), "{body}");
+    // 未知用户/空路径 404。
+    for path in ["/space/nobody", "/space", "/space/"] {
+        let (status, head, body) = http(port, "GET", path, None, &[]);
+        assert_eq!(status, 404, "{path} 应 404：{body}");
+        assert_public_security(&head, &body, path);
+        assert!(body.contains("页面不存在"), "{path}：{body}");
+    }
+
+    // 内容详情页带作者链接到个人空间。
+    let (status, _, body) = http(port, "GET", "/c/post/author-post", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("href=\"/space/route_owner\""), "{body}");
+    assert!(body.contains("作者：route_owner"), "{body}");
+
+    // `/workspace` 是受保护的工作区应用；未登录跳登录，成员与管理员可进；旧 `/` 不再返回应用。
+    let (status, head, _) = http(port, "GET", "/workspace", None, &[]);
+    assert_eq!(status, 302, "{head}");
+    assert_eq!(header_line(&head, "location"), "/login?next=%2Fworkspace");
+    for (cookie, label) in [(&member_cookie, "成员"), (&admin_cookie, "管理员")] {
+        let headers = [("Cookie", cookie.as_str())];
+        let (status, head, body) = http(port, "GET", "/workspace", None, &headers);
+        assert_eq!(status, 200, "{label} 应可访问工作区：{body}");
+        let csp = header_line(&head, "content-security-policy");
+        assert!(
+            csp.contains("script-src 'self' 'wasm-unsafe-eval'"),
+            "{csp}"
+        );
+        assert!(body.contains("/assets/app."), "{body}");
+        assert!(body.contains("data-wasm-asset="), "{body}");
+        assert!(body.contains("<title>路由测试站 工作区</title>"), "{body}");
+        assert_eq!(header_line(&head, "cache-control"), "no-store");
+    }
+    // 成员访问 `/console` 被送回自己的个人空间。
+    let (status, head, _) = http(port, "GET", "/console", None, &member_headers);
+    assert_eq!(status, 302, "{head}");
+    assert_eq!(header_line(&head, "location"), "/space/route_member");
+    let (status, _, body) = http(port, "GET", "/console", None, &admin_only);
+    assert_eq!(status, 200, "{body}");
+}

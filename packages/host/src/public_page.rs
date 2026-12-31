@@ -480,12 +480,20 @@ pub fn render_public_page(ctx: &PublicRenderContext<'_>) -> String {
         "<meta name=\"twitter:card\" content=\"{twitter_card}\">\n<meta name=\"twitter:title\" content=\"{}\">\n",
         escape_html(&ctx.page.title)
     ));
+    let page_title = if ctx.page.title == ctx.site_name {
+        escape_html(&ctx.page.title)
+    } else {
+        format!(
+            "{} · {}",
+            escape_html(&ctx.page.title),
+            escape_html(ctx.site_name)
+        )
+    };
     format!(
-        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"description\" content=\"{}\">\n{}<title>{} · {}</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body class=\"hp-public\" data-theme=\"{}\">\n<div class=\"hp-shell\">\n{}\n</div>\n</body>\n</html>\n",
+        "<!doctype html>\n<html lang=\"zh-CN\">\n<head>\n<meta charset=\"utf-8\">\n<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n<meta name=\"referrer\" content=\"no-referrer\">\n<meta name=\"description\" content=\"{}\">\n{}<title>{}</title>\n<link rel=\"stylesheet\" href=\"{}\">\n</head>\n<body class=\"hp-public\" data-theme=\"{}\">\n<div class=\"hp-shell\">\n{}\n</div>\n</body>\n</html>\n",
         escape_html(description),
         seo,
-        escape_html(&ctx.page.title),
-        escape_html(ctx.site_name),
+        page_title,
         escape_html(ctx.stylesheet),
         escape_html(ctx.theme_id),
         body,
