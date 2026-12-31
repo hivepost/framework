@@ -2,11 +2,15 @@
 //! 再分发给内置订阅者（当前：`backup.scheduled.failed` → 失败通知邮件）与
 //! 插件清单 `events[]` 声明的只读订阅动作（`Kernel::dispatch_event`，只读投影运行、
 //! 不写内核事实；投递元信息落 `data/ops/event-deliveries.json`，0600、原子写、最多 100 条）。
+//! 插件自定义事件（`plugin.<插件 id>.<事件 id>`）由宿主 API 或插件动作经
+//! `Kernel::plan_plugin_event_publish` 校验后调用同一事件总线发布。
 //!
 //! 事件载荷只允许脱敏摘要（不写口令、连接串或令牌）；任何订阅者失败都不阻断调用方。
 
 use super::notify;
+use hivepost_core::capability::PublishedPluginEvent;
 use hivepost_core::kernel::{HostProfile, Kernel};
+use hivepost_core::manifest::MAX_EVENT_KIND_CHARS;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use std::fs::{self, OpenOptions};
@@ -17,7 +21,6 @@ const EVENTS_LOG_REL: &str = "ops/events.jsonl";
 const MAX_LOG_BYTES: u64 = 256 * 1024;
 const MAX_STORED_RECORDS: usize = 200;
 const MAX_RECENT_LIMIT: usize = 100;
-const MAX_KIND_CHARS: usize = 64;
 const DELIVERIES_REL: &str = "ops/event-deliveries.json";
 const DELIVERIES_SCHEMA: u32 = 1;
 const MAX_DELIVERIES: usize = 100;
@@ -37,7 +40,7 @@ pub fn log_path(data_dir: &Path) -> PathBuf {
 
 fn valid_kind(kind: &str) -> bool {
     !kind.is_empty()
-        && kind.chars().count() <= MAX_KIND_CHARS
+        && kind.chars().count() <= MAX_EVENT_KIND_CHARS
         && kind
             .chars()
             .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
@@ -64,6 +67,56 @@ pub fn publish_event(data_dir: &Path, kind: &str, payload: Value, now_ms: u64) -
     dispatch_subscribers(data_dir, &record, now_ms);
     dispatch_plugin_subscribers(data_dir, &record);
     record
+}
+
+/// 发布已通过内核校验的插件自定义事件（`event.event` 为完整 `plugin.<插件 id>.<事件 id>`）。
+pub fn publish_plugin_event(
+    data_dir: &Path,
+    event: &PublishedPluginEvent,
+    now_ms: u64,
+) -> EventRecord {
+    let payload = if event.payload.is_object() {
+        event.payload.clone()
+    } else {
+        json!({})
+    };
+    publish_event(data_dir, &event.event, payload, now_ms)
+}
+
+/// 发布一批插件动作产生的自定义事件并写实例审计 `system.event.publish`
+/// （只记插件/事件/摘要/字节数与触发路径，不记载荷正文；任何订阅者失败不影响发布结果）。
+pub async fn publish_plugin_events(
+    state: &super::web::PlatformWebState,
+    actor_id: Option<&str>,
+    actor_type: &str,
+    request_id: Option<&str>,
+    via: &str,
+    events: &[PublishedPluginEvent],
+) {
+    for item in events {
+        let now_ms = super::site_backup::now_unix_ms();
+        let record = publish_plugin_event(&state.data_dir, item, now_ms);
+        state
+            .auth
+            .record_instance_audit(
+                actor_id,
+                actor_type,
+                "system.event.publish",
+                "success",
+                request_id,
+                Some("plugin"),
+                Some(&item.plugin_id),
+                json!({
+                    "pluginId": item.plugin_id,
+                    "eventId": item.event_id,
+                    "event": record.kind,
+                    "via": via,
+                    "payloadSha256": item.payload_sha256,
+                    "payloadBytes": item.payload_bytes,
+                }),
+            )
+            .await;
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

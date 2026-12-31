@@ -2388,8 +2388,15 @@
     return [status || '—', 'muted'];
   }
 
+  function eventPayloadPreview(payload) {
+    var text = '';
+    try { text = JSON.stringify(payload); } catch (_) { text = String(payload); }
+    if (!text) text = '{}';
+    return text.length > 160 ? text.slice(0, 157) + '…' : text;
+  }
+
   function viewEvents() {
-    var wrap = h('div', null, pageHead('系统', '事件', '宿主事件总线与插件事件订阅声明：事件发布后由宿主调用已授权的只读动作并记录投递结果。'));
+    var wrap = h('div', null, pageHead('系统', '事件', '宿主事件总线、插件事件订阅与自定义事件发布：事件发布后由宿主调用已授权的只读动作并记录投递结果。'));
     if (state.eventsError) wrap.appendChild(h('div', { class: 'notice error', text: state.eventsError }));
     var data = state.events;
     if (!data) {
@@ -2397,15 +2404,17 @@
       return wrap;
     }
     var hostEvents = data.hostEvents || [];
+    var pluginEvents = data.pluginEvents || [];
     var subscriptions = data.subscriptions || [];
     var deliveries = data.deliveries || [];
+    var recentEvents = data.recentEvents || [];
 
     var hostCard = h('section', { class: 'card' },
       h('div', { class: 'item-title-row' },
         h('h2', { class: 'card-title', text: '宿主事件' }),
         h('span', { class: 'badge muted', text: hostEvents.length + ' 种' })
       ),
-      h('p', { class: 'card-desc', text: '宿主事件总线可被插件订阅的系统事件白名单（清单 events[] 只能订阅这些事件）。' })
+      h('p', { class: 'card-desc', text: '宿主事件总线可被插件订阅的系统事件白名单（清单 events[] 还可订阅插件自定义事件 plugin.<插件 id>.<事件 id>）。' })
     );
     var hostList = h('div', { class: 'item-list' });
     hostEvents.forEach(function (ev) {
@@ -2421,6 +2430,111 @@
     });
     hostCard.appendChild(hostList);
     wrap.appendChild(hostCard);
+
+    var pluginCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '插件自定义事件' }),
+        h('span', { class: 'badge muted', text: pluginEvents.length + ' 项' })
+      ),
+      h('p', { class: 'card-desc', text: '来自已安装插件清单的 publishEvents[]：完整事件名为 plugin.<插件 id>.<事件 id>；仅声明插件可发布，发布前校验启用状态、策略与权限。' })
+    );
+    if (!pluginEvents.length) {
+      pluginCard.appendChild(h('div', { class: 'empty', text: '已安装插件尚未声明任何自定义事件（publishEvents[]）。' }));
+    } else {
+      pluginEvents.forEach(function (ev) {
+        var available = Boolean(ev.available);
+        pluginCard.appendChild(h('div', { class: 'item' },
+          h('div', { class: 'item-icon', text: (ev.title || ev.eventId || '?').charAt(0) }),
+          h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h3', { class: 'item-title', text: ev.title || ev.eventId }),
+              h('span', { class: 'item-meta', text: ev.pluginName + ' v' + ev.pluginVersion + ' · ' + ev.pluginId }),
+              h('span', { class: 'badge mono', text: ev.event }),
+              available
+                ? h('span', { class: 'badge ok', text: '可用' })
+                : h('span', { class: 'badge muted', text: '不可用：' + toolUnavailableLabel(ev.unavailableReason) })
+            ),
+            ev.purpose ? h('p', { class: 'item-desc', text: ev.purpose }) : null,
+            h('p', { class: 'help', text: '事件 id：' + ev.eventId }),
+            (ev.requiresPermissions && ev.requiresPermissions.length)
+              ? h('p', { class: 'help', text: '需要权限 ' + ev.requiresPermissions.join('、') })
+              : null,
+            (ev.missingPermissions && ev.missingPermissions.length)
+              ? h('p', { class: 'item-desc', text: '缺少已授予权限：' + ev.missingPermissions.join('、') })
+              : null
+          )
+        ));
+      });
+    }
+    wrap.appendChild(pluginCard);
+
+    var publishCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '发布插件事件' }),
+        h('span', { class: 'badge muted', text: '宿主代发布' })
+      ),
+      h('p', { class: 'card-desc', text: '由实例管理员发布已声明的插件自定义事件：经内核校验后写入事件总线并按只读订阅投递，同时记录审计 system.event.publish。' })
+    );
+    if (!pluginEvents.length) {
+      publishCard.appendChild(h('div', { class: 'empty', text: '安装并声明 publishEvents[] 的插件后可在此发布测试事件。' }));
+    } else {
+      var firstAvailable = null;
+      for (var pIdx = 0; pIdx < pluginEvents.length; pIdx += 1) {
+        if (pluginEvents[pIdx].available) { firstAvailable = pluginEvents[pIdx]; break; }
+      }
+      var publishSelect = h('select', { class: 'select', id: 'event-publish-target', 'aria-label': '选择插件事件' });
+      pluginEvents.forEach(function (ev) {
+        var opt = h('option', { value: ev.pluginId + '::' + ev.eventId, text: ev.event + ' · ' + (ev.title || ev.eventId) + (ev.available ? '' : '（不可用）') });
+        opt.disabled = !ev.available;
+        publishSelect.appendChild(opt);
+      });
+      if (firstAvailable) publishSelect.value = firstAvailable.pluginId + '::' + firstAvailable.eventId;
+      var payloadInput = h('textarea', { class: 'input textarea mono', id: 'event-publish-payload', rows: '4', placeholder: '事件载荷 JSON 对象（≤8 KiB，勿含口令或令牌）' });
+      payloadInput.value = '{}';
+      var publishBtn = h('button', { class: 'btn btn-primary', type: 'submit', text: '发布事件', disabled: !firstAvailable });
+      var publishForm = h('form', {
+        class: 'tool-form',
+        onsubmit: async function (event) {
+          event.preventDefault();
+          var selected = publishSelect.value;
+          if (!selected) { toast('没有可发布的插件事件', 'error'); return; }
+          var parts = selected.split('::');
+          var target = null;
+          for (var i = 0; i < pluginEvents.length; i += 1) {
+            if (pluginEvents[i].pluginId === parts[0] && pluginEvents[i].eventId === parts[1]) { target = pluginEvents[i]; break; }
+          }
+          if (!target) { toast('请选择插件事件', 'error'); return; }
+          var payload;
+          try { payload = JSON.parse(payloadInput.value.trim() || '{}'); } catch (_) { toast('载荷不是合法 JSON', 'error'); return; }
+          if (!payload || typeof payload !== 'object' || Array.isArray(payload)) { toast('载荷必须是 JSON 对象', 'error'); return; }
+          publishBtn.disabled = true;
+          try {
+            var res = await api('POST', '/api/console/events/publish', { pluginId: target.pluginId, eventId: target.eventId, payload: payload });
+            toast('事件已发布：' + (res && res.event ? res.event.kind : target.event), 'success');
+            await refreshEvents();
+          } catch (err) {
+            toast((err && err.message) || String(err), 'error');
+            publishBtn.disabled = false;
+          }
+        }
+      },
+        h('div', { class: 'field' },
+          h('label', { for: 'event-publish-target', text: '事件' }),
+          publishSelect
+        ),
+        h('div', { class: 'field' },
+          h('label', { for: 'event-publish-payload', text: '载荷 JSON' }),
+          payloadInput
+        ),
+        h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '发布前校验发布插件启用/策略/权限与事件声明；载荷须为 JSON 对象且不超过 8 KiB' }),
+          h('span', { class: 'spacer' }),
+          publishBtn
+        )
+      );
+      publishCard.appendChild(publishForm);
+    }
+    wrap.appendChild(publishCard);
 
     var subCard = h('section', { class: 'card' },
       h('div', { class: 'item-title-row' },
@@ -2441,6 +2555,9 @@
               h('h3', { class: 'item-title', text: sub.title || sub.subscriptionId }),
               h('span', { class: 'item-meta', text: sub.pluginName + ' v' + sub.pluginVersion + ' · ' + sub.subscriptionId }),
               h('span', { class: 'badge mono', text: sub.event }),
+              sub.eventSource === 'plugin'
+                ? h('span', { class: 'badge muted', text: '插件事件' + (sub.publisherPluginId ? ' · ' + sub.publisherPluginId : '') })
+                : null,
               available
                 ? h('span', { class: 'badge ok', text: '可用' })
                 : h('span', { class: 'badge muted', text: '不可用：' + toolUnavailableLabel(sub.unavailableReason) })
@@ -2457,6 +2574,35 @@
       });
     }
     wrap.appendChild(subCard);
+
+    var recentCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '最近事件' }),
+        h('span', { class: 'badge muted', text: recentEvents.length + ' 条' })
+      ),
+      h('p', { class: 'card-desc', text: '事件总线最近 50 条记录（倒序）；包含宿主事件与插件自定义事件。' })
+    );
+    if (!recentEvents.length) {
+      recentCard.appendChild(h('div', { class: 'empty', text: '事件总线暂无记录。' }));
+    } else {
+      var recentBody = h('tbody');
+      recentEvents.forEach(function (item) {
+        recentBody.appendChild(h('tr', null,
+          h('td', { class: 'mono', text: formatTimestamp(item.atMs) }),
+          h('td', { class: 'mono', text: item.kind || '—' }),
+          h('td', { class: 'mono', text: eventPayloadPreview(item.payload) })
+        ));
+      });
+      recentCard.appendChild(h('div', { class: 'table-wrap' },
+        h('table', { class: 'facts' },
+          h('thead', null, h('tr', null,
+            h('th', { text: '时间' }), h('th', { text: '事件' }), h('th', { text: '载荷摘要' })
+          )),
+          recentBody
+        )
+      ));
+    }
+    wrap.appendChild(recentCard);
 
     var deliveryCard = h('section', { class: 'card' },
       h('div', { class: 'item-title-row' },

@@ -266,6 +266,23 @@ fn run_js_with_limits_and_config(
             )?;
             host.set("proposeAction", fn_propose)?;
         }
+        if host_ops.iter().any(|op| op == "publish-event") {
+            let calls = Rc::clone(&calls);
+            let fn_publish = Function::new(
+                ctx.clone(),
+                move |event: String, payload: rquickjs::function::Opt<String>| -> String {
+                    calls.borrow_mut().push(HostOpCall {
+                        op: "publish-event".into(),
+                        target: None,
+                        name: Some(event),
+                        content: Some(payload.0.unwrap_or_else(|| "{}".into())),
+                        payload: None,
+                    });
+                    "queued".into()
+                },
+            )?;
+            host.set("publishEvent", fn_publish)?;
+        }
 
         globals.set("host", host)?;
         ctx.eval::<(), _>(source.into_bytes())?;

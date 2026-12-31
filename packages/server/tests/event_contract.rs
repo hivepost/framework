@@ -561,3 +561,572 @@ async fn plugin_event_subscriptions_dispatch_and_console_catalog_end_to_end() {
         serde_json::from_str(&fs::read_to_string(&deliveries_path).unwrap()).unwrap();
     assert_eq!(stored["deliveries"].as_array().unwrap().len(), 6);
 }
+
+const PUBLISHER_ID: &str = "event-publisher";
+const SUBSCRIBER_ID: &str = "event-subscriber";
+const CUSTOM_EVENT_KIND: &str = "plugin.event-publisher.order-created";
+
+fn write_custom_event_plugins(site: &Path) {
+    let publisher_root = site.join("plugins").join(PUBLISHER_ID);
+    fs::create_dir_all(publisher_root.join("app")).unwrap();
+    let publisher = json!({
+        "schema": 1,
+        "id": PUBLISHER_ID,
+        "name": "自定义事件发布插件",
+        "version": "0.1.0",
+        "runs": "local",
+        "hostVersion": ">=0.3.0",
+        "needs": { "js-runtime": "required", "crypto-sha256": "required" },
+        "data": { "where": "local-vault", "operator": null },
+        "permissions": [
+            { "id": "read-local", "why": "运行本机动作并经宿主注入点发布已声明的自定义事件。" }
+        ],
+        "requires": [],
+        "keeps": [PUBLISHER_ID],
+        "main": "app/index.js",
+        "actions": [
+            {
+                "id": "emit",
+                "title": "发布订单事件",
+                "purpose": "发布已声明的订单创建事件",
+                "permission": "read-local",
+                "input": {
+                    "type": "object",
+                    "properties": {
+                        "eventId": { "type": "string" },
+                        "payload": { "type": "object" }
+                    },
+                    "additionalProperties": false
+                },
+                "output": { "type": "object" },
+                "sideEffect": "local-write",
+                "confirm": true,
+                "binding": { "entry": "app" }
+            }
+        ],
+        "publishEvents": [
+            {
+                "id": "order-created",
+                "title": "订单已创建",
+                "purpose": "发布订单摘要元信息",
+                "permission": "read-local"
+            }
+        ]
+    });
+    fs::write(
+        publisher_root.join("plugin.json"),
+        serde_json::to_string_pretty(&publisher).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        publisher_root.join("app/index.js"),
+        r#"function run(input) {
+  var req = {};
+  try { req = JSON.parse(String(input || '{}')); } catch (e) { req = {}; }
+  var args = (req && req.input) || {};
+  var eventId = String(args.eventId || 'order-created');
+  var payload = args.payload && typeof args.payload === 'object' ? args.payload : {};
+  host.publishEvent(eventId, JSON.stringify(payload));
+  return { published: eventId };
+}
+"#,
+    )
+    .unwrap();
+
+    let subscriber_root = site.join("plugins").join(SUBSCRIBER_ID);
+    fs::create_dir_all(subscriber_root.join("app")).unwrap();
+    let subscriber = json!({
+        "schema": 1,
+        "id": SUBSCRIBER_ID,
+        "name": "自定义事件订阅插件",
+        "version": "0.1.0",
+        "runs": "local",
+        "hostVersion": ">=0.3.0",
+        "needs": { "js-runtime": "required", "crypto-sha256": "required" },
+        "data": { "where": "local-vault", "operator": null },
+        "permissions": [
+            { "id": "read-local", "why": "只读取宿主投递的订单自定义事件信封并生成摘要。" }
+        ],
+        "requires": [],
+        "keeps": [SUBSCRIBER_ID],
+        "main": "app/index.js",
+        "actions": [
+            {
+                "id": "on-order",
+                "title": "订单回执",
+                "purpose": "读取订单事件信封并返回摘要",
+                "permission": "read-local",
+                "input": {
+                    "type": "object",
+                    "required": ["kind", "atMs", "payload"],
+                    "additionalProperties": false,
+                    "properties": {
+                        "kind": { "type": "string", "minLength": 1, "maxLength": 128 },
+                        "atMs": { "type": "integer", "minimum": 0 },
+                        "payload": { "type": "object" }
+                    }
+                },
+                "output": { "type": "object" },
+                "sideEffect": "read",
+                "confirm": false,
+                "binding": { "entry": "app" }
+            }
+        ],
+        "events": [
+            {
+                "id": "order-sub",
+                "event": CUSTOM_EVENT_KIND,
+                "action": "on-order",
+                "title": "订单已创建回执",
+                "purpose": "订单自定义事件发布时生成回执摘要"
+            }
+        ]
+    });
+    fs::write(
+        subscriber_root.join("plugin.json"),
+        serde_json::to_string_pretty(&subscriber).unwrap(),
+    )
+    .unwrap();
+    fs::write(
+        subscriber_root.join("app/index.js"),
+        r#"function run(input) {
+  var req = {};
+  try { req = JSON.parse(String(input || '{}')); } catch (e) { req = {}; }
+  var ev = (req && req.input) || {};
+  var payload = ev.payload && typeof ev.payload === 'object' ? ev.payload : {};
+  var orderId = payload.orderId ? String(payload.orderId) : '';
+  return {
+    handled: String(ev.kind || ''),
+    orderId: orderId,
+    atMs: Number(ev.atMs || 0),
+    digest: host.sha256(String(ev.kind || '') + '|' + orderId)
+  };
+}
+"#,
+    )
+    .unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn plugin_custom_event_publish_and_subscription_closed_loop() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("跳过 plugin_custom_event_publish_and_subscription_closed_loop：未配置 PostgreSQL 测试环境");
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    write_custom_event_plugins(&site);
+    let (_guard, port) = spawn_site(&site);
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "自定义事件测试站",
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": ADMIN_EMAIL,
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+
+    let login_body = json!({ "username": ADMIN_USERNAME, "password": ADMIN_PASSWORD }).to_string();
+    let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&login_body), &[]);
+    assert_eq!(status, 200, "管理员登录失败：{body}");
+    let admin_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
+    let admin_cookie = cookie_from_head(&head);
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+    let get_events = || {
+        let (status, _, body) = http(
+            port,
+            "GET",
+            "/api/console/events",
+            None,
+            &[("Cookie", admin_cookie.as_str())],
+        );
+        assert_eq!(status, 200, "{body}");
+        json_body(&body)
+    };
+
+    // 初始：宿主白名单仍为 14，没有插件自定义事件/订阅/投递。
+    let initial = get_events();
+    assert_eq!(initial["hostEvents"].as_array().unwrap().len(), 14);
+    assert_eq!(initial["pluginEvents"], json!([]));
+    assert_eq!(initial["subscriptions"], json!([]));
+    assert_eq!(initial["recentEvents"], json!([]));
+
+    // 安装并启用两个插件；授权前目录可见但不可用。
+    for plugin_id in [PUBLISHER_ID, SUBSCRIBER_ID] {
+        let install_plugin = json!({ "sourceId": plugin_id }).to_string();
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/platform/admin/plugins/install",
+            Some(&install_plugin),
+            &admin_headers,
+        );
+        assert_eq!(status, 200, "安装插件 {plugin_id} 失败：{body}");
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &format!("/api/platform/admin/plugins/{plugin_id}/enable"),
+            Some("{}"),
+            &admin_headers,
+        );
+        assert_eq!(status, 200, "启用插件 {plugin_id} 失败：{body}");
+    }
+    let before_grant = get_events();
+    let plugin_events = before_grant["pluginEvents"].as_array().unwrap();
+    assert_eq!(plugin_events.len(), 1, "{before_grant}");
+    assert_eq!(plugin_events[0]["pluginId"], PUBLISHER_ID);
+    assert_eq!(plugin_events[0]["eventId"], "order-created");
+    assert_eq!(plugin_events[0]["event"], CUSTOM_EVENT_KIND);
+    assert_eq!(plugin_events[0]["title"], "订单已创建");
+    assert_eq!(plugin_events[0]["available"], false);
+    assert_eq!(plugin_events[0]["unavailableReason"], "missing-permissions");
+    assert_eq!(
+        plugin_events[0]["requiresPermissions"],
+        json!(["read-local"])
+    );
+    let subs = before_grant["subscriptions"].as_array().unwrap();
+    assert_eq!(subs.len(), 1, "{before_grant}");
+    assert_eq!(subs[0]["event"], CUSTOM_EVENT_KIND);
+    assert_eq!(subs[0]["eventSource"], "plugin");
+    assert_eq!(subs[0]["publisherPluginId"], PUBLISHER_ID);
+    assert_eq!(subs[0]["available"], false);
+    assert_eq!(subs[0]["missingPermissions"], json!(["read-local"]));
+
+    // 授权 read-local 后发布目录与订阅均可用。
+    for plugin_id in [PUBLISHER_ID, SUBSCRIBER_ID] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &format!("/api/platform/admin/plugins/{plugin_id}/permissions/read-local/grant"),
+            Some("{}"),
+            &admin_headers,
+        );
+        assert_eq!(status, 200, "授予 {plugin_id} read-local 失败：{body}");
+    }
+    let granted = get_events();
+    assert_eq!(granted["pluginEvents"][0]["available"], true);
+    assert_eq!(granted["subscriptions"][0]["available"], true);
+    assert!(granted["subscriptions"][0]
+        .get("unavailableReason")
+        .is_none());
+
+    // 宿主发布接口：未登录/缺 CSRF/成员鉴权前的基础校验。
+    let publish_body = json!({
+        "pluginId": PUBLISHER_ID,
+        "eventId": "order-created",
+        "payload": { "orderId": "host-1", "total": 7 }
+    })
+    .to_string();
+    let (status, _, _) = http(
+        port,
+        "POST",
+        "/api/console/events/publish",
+        Some(&publish_body),
+        &[],
+    );
+    assert_eq!(status, 401);
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/events/publish",
+        Some(&publish_body),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+
+    // 声明/来源/载荷校验 fail-closed。
+    for (body_json, expected_status, expected_code) in [
+        (
+            json!({ "pluginId": PUBLISHER_ID, "eventId": "order-refunded", "payload": {} }),
+            400,
+            "event.undeclared",
+        ),
+        (
+            json!({ "pluginId": "missing-plugin", "eventId": "order-created", "payload": {} }),
+            404,
+            "event.plugin-not-found",
+        ),
+        (
+            json!({ "pluginId": PUBLISHER_ID, "eventId": "order-created", "payload": [] }),
+            400,
+            "event.payload",
+        ),
+        (
+            json!({ "pluginId": PUBLISHER_ID, "eventId": "order-created", "payload": { "blob": "x".repeat(9000) } }),
+            400,
+            "event.payload",
+        ),
+        (
+            json!({ "pluginId": PUBLISHER_ID, "eventId": "order-created", "payload": {}, "extra": true }),
+            400,
+            "event.shape",
+        ),
+    ] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            "/api/console/events/publish",
+            Some(&body_json.to_string()),
+            &admin_headers,
+        );
+        assert_eq!(status, expected_status, "{body}");
+        assert_eq!(json_body(&body)["code"], expected_code, "{body}");
+    }
+    let events_log_path = site.join("data/ops/events.jsonl");
+    assert!(
+        !events_log_path.exists()
+            || !fs::read_to_string(&events_log_path)
+                .unwrap()
+                .contains(CUSTOM_EVENT_KIND),
+        "校验失败的事件不应写入事件总线"
+    );
+
+    // 宿主代发布成功：写事件总线、只读投递订阅方、写审计且不改写内核事实日志。
+    let facts_path = site.join("data/facts.jsonl");
+    let facts_before = fs::read(&facts_path).unwrap();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/events/publish",
+        Some(&publish_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let published = json_body(&body);
+    assert_eq!(published["ok"], true);
+    assert_eq!(published["event"]["kind"], CUSTOM_EVENT_KIND);
+    assert_eq!(published["event"]["pluginId"], PUBLISHER_ID);
+    assert_eq!(published["event"]["eventId"], "order-created");
+    assert_eq!(published["event"]["title"], "订单已创建");
+    assert_eq!(
+        published["event"]["payloadSha256"].as_str().unwrap().len(),
+        64
+    );
+    assert!(published["event"]["payloadBytes"].as_u64().unwrap() > 0);
+    assert!(
+        !body.contains("host-1"),
+        "发布响应不应回显事件载荷正文：{body}"
+    );
+    assert_eq!(
+        fs::read(&facts_path).unwrap(),
+        facts_before,
+        "宿主代发布与只读投递不得改写内核事实日志"
+    );
+    let events_log = fs::read_to_string(&events_log_path).unwrap();
+    assert!(events_log.contains(CUSTOM_EVENT_KIND), "{events_log}");
+    assert!(events_log.contains("host-1"), "{events_log}");
+
+    let deliveries_path = site.join("data/ops/event-deliveries.json");
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(&deliveries_path).unwrap()).unwrap();
+    let records = stored["deliveries"].as_array().unwrap();
+    assert_eq!(records.len(), 1, "{stored}");
+    assert_eq!(records[0]["eventKind"], CUSTOM_EVENT_KIND);
+    assert_eq!(records[0]["pluginId"], SUBSCRIBER_ID);
+    assert_eq!(records[0]["subscriptionId"], "order-sub");
+    assert_eq!(records[0]["actionId"], "on-order");
+    assert_eq!(records[0]["status"], "ok");
+    assert_eq!(records[0]["outputSha256"].as_str().unwrap().len(), 64);
+    assert!(!fs::read_to_string(&deliveries_path)
+        .unwrap()
+        .contains("host-1"));
+
+    let after_host = get_events();
+    assert_eq!(after_host["deliveries"].as_array().unwrap().len(), 1);
+    assert_eq!(after_host["recentEvents"][0]["kind"], CUSTOM_EVENT_KIND);
+    assert_eq!(
+        after_host["recentEvents"][0]["payload"]["orderId"],
+        "host-1"
+    );
+
+    // 审计记录 system.event.publish（成功与失败）不含载荷正文。
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=system.event.publish",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let audit = json_body(&body);
+    let audit_events = audit["events"].as_array().unwrap();
+    assert!(audit_events.len() >= 2, "{audit}");
+    assert!(audit_events.iter().any(|item| {
+        item["outcome"] == "success"
+            && item["detail"]["via"] == "console"
+            && item["detail"]["event"] == CUSTOM_EVENT_KIND
+            && item["detail"]["pluginId"] == PUBLISHER_ID
+            && item["detail"]["payloadSha256"].is_string()
+    }));
+    assert!(audit_events.iter().any(|item| {
+        item["outcome"] == "failure"
+            && item["detail"]["via"] == "console"
+            && item["detail"]["reason"] == "event.undeclared"
+    }));
+    assert!(
+        !body.contains("host-1"),
+        "审计详情不应包含事件载荷正文：{body}"
+    );
+
+    // 插件动作经宿主注入点发布（控制台能力面：登记 → 批准 → 执行 → 非只读订阅投递）。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/capabilities/request",
+        Some(
+            &json!({
+                "pluginId": PUBLISHER_ID,
+                "actionId": "emit",
+                "input": {
+                    "eventId": "order-created",
+                    "payload": { "orderId": "cap-1", "total": 9 }
+                },
+                "reason": "验证插件自定义事件发布"
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "登记能力调用失败：{body}");
+    let invocation_id = json_body(&body)["invocation"]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/capabilities/invocations/{invocation_id}/approve"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "批准失败：{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/capabilities/invocations/{invocation_id}/execute"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "执行发布动作失败：{body}");
+    let executed = json_body(&body);
+    assert_eq!(executed["output"]["published"], "order-created");
+    let published_events = executed["publishedEvents"].as_array().unwrap();
+    assert_eq!(published_events.len(), 1, "{body}");
+    assert_eq!(published_events[0]["event"], CUSTOM_EVENT_KIND);
+    assert_eq!(published_events[0]["pluginId"], PUBLISHER_ID);
+    assert_eq!(published_events[0]["eventId"], "order-created");
+    assert!(published_events[0].get("payload").is_none());
+
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(&deliveries_path).unwrap()).unwrap();
+    let records = stored["deliveries"].as_array().unwrap();
+    assert_eq!(records.len(), 2, "{stored}");
+    assert_eq!(records[1]["eventKind"], CUSTOM_EVENT_KIND);
+    assert_eq!(records[1]["pluginId"], SUBSCRIBER_ID);
+    assert_eq!(records[1]["status"], "ok");
+    assert_ne!(records[1]["outputSha256"], records[0]["outputSha256"]);
+    let events_log = fs::read_to_string(&events_log_path).unwrap();
+    assert!(events_log.contains("cap-1"), "{events_log}");
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/audit?action=system.event.publish",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let audit = json_body(&body);
+    assert!(audit["events"].as_array().unwrap().iter().any(|item| {
+        item["outcome"] == "success"
+            && item["detail"]["via"] == "capability"
+            && item["detail"]["event"] == CUSTOM_EVENT_KIND
+            && item["detail"]["payloadSha256"].is_string()
+    }));
+
+    // 插件动作尝试发布未声明事件：执行失败且不新增事件/投递。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/capabilities/request",
+        Some(
+            &json!({
+                "pluginId": PUBLISHER_ID,
+                "actionId": "emit",
+                "input": { "eventId": "order-refunded", "payload": {} }
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let bad_invocation = json_body(&body)["invocation"]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/capabilities/invocations/{bad_invocation}/approve"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/console/capabilities/invocations/{bad_invocation}/execute"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "event.undeclared");
+    let stored: Value =
+        serde_json::from_str(&fs::read_to_string(&deliveries_path).unwrap()).unwrap();
+    assert_eq!(stored["deliveries"].as_array().unwrap().len(), 2);
+
+    // 停用发布插件后宿主发布被拒（fail-closed）；重新启用后恢复。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{PUBLISHER_ID}/disable"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/events/publish",
+        Some(&publish_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "plugin.disabled");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/platform/admin/plugins/{PUBLISHER_ID}/enable"),
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/events/publish",
+        Some(&publish_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+}

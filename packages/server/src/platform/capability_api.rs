@@ -468,6 +468,15 @@ async fn capability_execute(
     });
     match outcome {
         Ok(result) => {
+            super::events::publish_plugin_events(
+                &state,
+                Some(&session.account_id),
+                "account",
+                Some(&request_ctx.request_id),
+                "capability",
+                &result.published_events,
+            )
+            .await;
             audit_capability(
                 &state,
                 Some(&session.account_id),
@@ -669,6 +678,15 @@ async fn wait_for_mcp_invocation(
                 };
                 match outcome {
                     Ok(result) => {
+                        super::events::publish_plugin_events(
+                            state,
+                            Some("mcp-client"),
+                            "mcp",
+                            None,
+                            "mcp",
+                            &result.published_events,
+                        )
+                        .await;
                         audit_capability(
                             state,
                             Some("mcp-client"),

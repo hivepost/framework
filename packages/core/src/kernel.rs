@@ -8,7 +8,8 @@ use crate::capability::{
     CapabilityActionView, CapabilityCaller, CapabilityCatalogView, CapabilityEventCatalogView,
     CapabilityEventView, CapabilityExecutionResult, CapabilityInvocationDetail,
     CapabilityInvocationRequest, CapabilityInvocationStatus, CapabilityInvocationView,
-    EventDeliveryOutcome,
+    CapabilityPluginEventView, EventDeliveryOutcome, PublishedPluginEvent,
+    MAX_PLUGIN_EVENT_PAYLOAD_BYTES,
 };
 use crate::error::KernelError;
 use crate::event_log::{EventLog, Fact};
@@ -539,6 +540,12 @@ pub struct AppRunResult {
     pub output: Value,
     #[serde(rename = "hostLogs")]
     pub host_logs: Vec<String>,
+    #[serde(
+        rename = "publishedEvents",
+        default,
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub published_events: Vec<crate::capability::PublishedPluginEvent>,
 }
 
 #[derive(Debug, Clone)]
@@ -792,6 +799,12 @@ impl InstalledPlugin {
                     && self.granted_tier("read-local").is_some()
             }
             "propose-action" => self.manifest.runs != "remote-entry",
+            "publish-event" => {
+                self.manifest.runs == "local"
+                    && self.manifest.declares_publishes()
+                    && self.manifest.declares_permission("read-local")
+                    && self.granted_tier("read-local").is_some()
+            }
             _ => false,
         }
     }
@@ -806,6 +819,7 @@ impl InstalledPlugin {
             ("device-hardware", "device-hardware"),
             ("read-bridge", "read-bridge"),
             ("propose-action", "propose-action"),
+            ("publish-event", "publish-event"),
         ] {
             if self.host_op_allowed(scope) {
                 ops.push(op);
@@ -1385,6 +1399,24 @@ fn evaluation_view(record: &crate::publisher::EvaluationRecord) -> EvaluationVie
         notes: record.notes.clone(),
         outdated,
     }
+}
+
+fn normalize_plugin_event_payload(payload: &Value) -> Result<(Value, String, u64), KernelError> {
+    if !payload.is_object() {
+        return Err(KernelError::coded(
+            "event.payload",
+            "事件载荷必须是 JSON 对象",
+        ));
+    }
+    let bytes = serde_json::to_vec(payload)?;
+    if bytes.len() > MAX_PLUGIN_EVENT_PAYLOAD_BYTES {
+        return Err(KernelError::coded(
+            "event.payload",
+            format!("事件载荷不能超过 {MAX_PLUGIN_EVENT_PAYLOAD_BYTES} 字节"),
+        ));
+    }
+    let sha = crate::digest::content_sha256_hex(&bytes);
+    Ok((payload.clone(), sha, bytes.len() as u64))
 }
 
 fn host_advert_matches(fact: &Fact, host: &HostProfile) -> bool {
@@ -5464,7 +5496,7 @@ impl Kernel {
         action: &str,
         call: &crate::js_runtime::HostOpCall,
         run_actor: Option<(&str, &str)>,
-    ) -> Result<(), KernelError> {
+    ) -> Result<Option<crate::capability::PublishedPluginEvent>, KernelError> {
         let plugin_id = plugin.manifest.id.as_str();
         match call.op.as_str() {
             "write-local-file" => {
@@ -5497,7 +5529,7 @@ impl Kernel {
                         "bytes": content.len(),
                     }),
                 )?;
-                Ok(())
+                Ok(None)
             }
             "write-public-ledger" => {
                 let operator_ok = plugin
@@ -5539,7 +5571,7 @@ impl Kernel {
                         "bytes": entry.len(),
                     }),
                 )?;
-                Ok(())
+                Ok(None)
             }
             "export-external" => {
                 if plugin.manifest.runs == "remote-entry" {
@@ -5571,7 +5603,7 @@ impl Kernel {
                         "bytes": content.len(),
                     }),
                 )?;
-                Ok(())
+                Ok(None)
             }
             "network" => {
                 if !plugin.manifest.needs.contains_key("network") {
@@ -5599,7 +5631,7 @@ impl Kernel {
                         "bytes": payload.len(),
                     }),
                 )?;
-                Ok(())
+                Ok(None)
             }
             "device-hardware" => {
                 let tier = plugin.require_permission("device-hardware", action)?;
@@ -5619,7 +5651,7 @@ impl Kernel {
                         "target": kind,
                     }),
                 )?;
-                Ok(())
+                Ok(None)
             }
             "propose-action" => {
                 let raw = call.content.as_deref().unwrap_or("");
@@ -5648,7 +5680,20 @@ impl Kernel {
                     request,
                     call.payload.as_deref().map(str::as_bytes),
                 )?;
-                Ok(())
+                Ok(None)
+            }
+            "publish-event" => {
+                let plugin_id = plugin.manifest.id.as_str();
+                let event_id = call.name.as_deref().unwrap_or("").trim();
+                let raw = call.content.as_deref().unwrap_or("");
+                let payload: Value = if raw.trim().is_empty() {
+                    json!({})
+                } else {
+                    serde_json::from_str(raw)
+                        .map_err(|_| KernelError::coded("event.payload", "事件载荷不是合法 JSON"))?
+                };
+                let published = self.plan_plugin_event_publish(plugin_id, event_id, &payload)?;
+                Ok(Some(published))
             }
             other => Err(KernelError::Validation(format!("未知宿主注入点：{other}"))),
         }
@@ -6159,6 +6204,7 @@ impl Kernel {
             &source, input, &caps, config, &host_ops, reader,
         );
         let mut host_err: Option<KernelError> = None;
+        let mut published_events: Vec<crate::capability::PublishedPluginEvent> = Vec::new();
         let mut reserved_once: BTreeSet<String> = BTreeSet::new();
         if let Ok(out) = &output_res {
             // 动作提议先整体预检（数量/长度/形状/载荷上限与摘要），不通过时不应用本次运行的任何宿主操作（ADR 0055/0056）。
@@ -6186,11 +6232,18 @@ impl Kernel {
                 host_err = Some(e);
             } else {
                 for call in &out.host_calls {
-                    if let Err(e) =
-                        self.apply_host_call(plugin, "app.run", call, Some((&clean_user, &run_id)))
-                    {
-                        host_err = Some(e);
-                        break;
+                    match self.apply_host_call(
+                        plugin,
+                        "app.run",
+                        call,
+                        Some((&clean_user, &run_id)),
+                    ) {
+                        Ok(Some(published)) => published_events.push(published),
+                        Ok(None) => {}
+                        Err(e) => {
+                            host_err = Some(e);
+                            break;
+                        }
                     }
                 }
                 // ADR 0056：本次运行成功提议、尚未在本次运行内直接使用的 once 档权限，
@@ -6294,6 +6347,7 @@ impl Kernel {
             profile_id: profile_id.map(str::to_string),
             output: parsed,
             host_logs: output.host_logs,
+            published_events,
         })
     }
 
@@ -7120,12 +7174,92 @@ impl Kernel {
 
     // ───────────── 事件订阅契约（扩展契约 v2）─────────────
 
-    /// 只读事件订阅目录：已安装插件清单 `events[]` 的订阅声明 + 可用性 / 权限 / 信任结论。
+    /// 只读事件订阅与插件自定义事件目录：已安装插件清单 `events[]` 的订阅声明 +
+    /// `publishEvents[]` 的可发布事件声明 + 可用性 / 权限 / 信任结论。
     pub fn event_catalog(&self) -> Result<CapabilityEventCatalogView, KernelError> {
         let projected = self.project()?;
         let registry = self.current_registry()?;
+        let mut published_events = Vec::new();
         let mut subscriptions = Vec::new();
         for plugin in projected.plugins.values() {
+            let missing_needs = plugin
+                .manifest
+                .missing_required_needs(&self.host.capabilities);
+            let policy_sha = plugin
+                .artifact_sha256
+                .as_deref()
+                .or(plugin.installed_hash.as_deref());
+            let delisted = matches!(plugin.source_type.as_str(), "official" | "market")
+                && registry
+                    .as_ref()
+                    .map(|registry| {
+                        registry
+                            .active_delist(
+                                &plugin.manifest.id,
+                                &plugin.manifest.version,
+                                policy_sha,
+                            )
+                            .is_some()
+                    })
+                    .unwrap_or(false);
+            let critical_advisory = registry
+                .as_ref()
+                .map(|registry| {
+                    registry
+                        .advisories_for(&plugin.manifest.id, &plugin.manifest.version, policy_sha)
+                        .into_iter()
+                        .any(|item| item.severity == "critical")
+                })
+                .unwrap_or(false);
+            for published in &plugin.manifest.publish_events {
+                let mut required = vec!["read-local".to_string()];
+                if let Some(permission) = &published.permission {
+                    if !required.contains(permission) {
+                        required.push(permission.clone());
+                    }
+                }
+                let missing: Vec<String> = required
+                    .iter()
+                    .filter(|permission| plugin.granted_tier(permission).is_none())
+                    .cloned()
+                    .collect();
+                let denied: Vec<String> = missing
+                    .iter()
+                    .filter(|permission| plugin.denied_permissions.contains(*permission))
+                    .cloned()
+                    .collect();
+                let unavailable_reason = if !missing_needs.is_empty() {
+                    Some("host-capability")
+                } else if delisted {
+                    Some("plugin-delisted")
+                } else if critical_advisory {
+                    Some("advisory-blocked")
+                } else if !plugin.enabled {
+                    Some("plugin-disabled")
+                } else if !missing.is_empty() {
+                    Some("missing-permissions")
+                } else {
+                    None
+                };
+                published_events.push(CapabilityPluginEventView {
+                    plugin_id: plugin.manifest.id.clone(),
+                    plugin_name: plugin.manifest.name.clone(),
+                    plugin_version: plugin.manifest.version.clone(),
+                    event_id: published.id.clone(),
+                    event: crate::manifest::plugin_event_kind(&plugin.manifest.id, &published.id),
+                    title: published.title.clone(),
+                    purpose: published.purpose.clone(),
+                    available: unavailable_reason.is_none(),
+                    unavailable_reason: unavailable_reason.map(str::to_string),
+                    requires_permissions: required,
+                    missing_permissions: missing,
+                    denied_permissions: denied,
+                    source_type: plugin.source_type.clone(),
+                    publisher: plugin.publisher.clone(),
+                    signature_status: plugin.signature_status.clone(),
+                    conclusion: plugin.conclusion.clone(),
+                });
+            }
             for subscription in &plugin.manifest.events {
                 let action = plugin
                     .manifest
@@ -7142,39 +7276,32 @@ impl Kernel {
                                 .map(|binding| binding.entry.as_str())
                                 == Some("app")
                     });
-                let missing_needs = plugin
-                    .manifest
-                    .missing_required_needs(&self.host.capabilities);
-                let policy_sha = plugin
-                    .artifact_sha256
-                    .as_deref()
-                    .or(plugin.installed_hash.as_deref());
-                let delisted = matches!(plugin.source_type.as_str(), "official" | "market")
-                    && registry
-                        .as_ref()
-                        .map(|registry| {
-                            registry
-                                .active_delist(
-                                    &plugin.manifest.id,
-                                    &plugin.manifest.version,
-                                    policy_sha,
+                let parsed_plugin_event =
+                    crate::manifest::parse_plugin_event_kind(&subscription.event);
+                let (event_source, publisher_plugin_id, target_blocked) = match parsed_plugin_event
+                {
+                    Some((publisher_id, event_id)) => match projected.plugins.get(publisher_id) {
+                        Some(publisher)
+                            if publisher.manifest.published_event(event_id).is_some() =>
+                        {
+                            if publisher.enabled {
+                                ("plugin".to_string(), Some(publisher_id.to_string()), None)
+                            } else {
+                                (
+                                    "plugin".to_string(),
+                                    Some(publisher_id.to_string()),
+                                    Some("event-publisher-disabled"),
                                 )
-                                .is_some()
-                        })
-                        .unwrap_or(false);
-                let critical_advisory = registry
-                    .as_ref()
-                    .map(|registry| {
-                        registry
-                            .advisories_for(
-                                &plugin.manifest.id,
-                                &plugin.manifest.version,
-                                policy_sha,
-                            )
-                            .into_iter()
-                            .any(|item| item.severity == "critical")
-                    })
-                    .unwrap_or(false);
+                            }
+                        }
+                        _ => (
+                            "plugin".to_string(),
+                            Some(publisher_id.to_string()),
+                            Some("unknown-event"),
+                        ),
+                    },
+                    None => ("host".to_string(), None, None),
+                };
                 let required = action
                     .map(|action| Self::capability_required_permissions(plugin, action))
                     .unwrap_or_default();
@@ -7200,6 +7327,8 @@ impl Kernel {
                     Some("advisory-blocked")
                 } else if !plugin.enabled {
                     Some("plugin-disabled")
+                } else if target_blocked.is_some() {
+                    target_blocked
                 } else if !missing.is_empty() {
                     Some("missing-permissions")
                 } else {
@@ -7211,6 +7340,8 @@ impl Kernel {
                     plugin_version: plugin.manifest.version.clone(),
                     subscription_id: subscription.id.clone(),
                     event: subscription.event.clone(),
+                    event_source,
+                    publisher_plugin_id,
                     title: subscription.title.clone(),
                     purpose: subscription.purpose.clone(),
                     action_id: subscription.action.clone(),
@@ -7229,6 +7360,7 @@ impl Kernel {
         }
         Ok(CapabilityEventCatalogView {
             standard_version: crate::acceptance::STANDARD_VERSION.to_string(),
+            published_events,
             subscriptions,
         })
     }
@@ -7246,6 +7378,17 @@ impl Kernel {
         at_ms: u64,
     ) -> Result<Vec<EventDeliveryOutcome>, KernelError> {
         let projected = self.project()?;
+        if let Some((publisher_id, event_id)) = crate::manifest::parse_plugin_event_kind(event_kind)
+        {
+            let publisher_ready = projected
+                .plugins
+                .get(publisher_id)
+                .map(|plugin| plugin.enabled && plugin.manifest.published_event(event_id).is_some())
+                .unwrap_or(false);
+            if !publisher_ready {
+                return Ok(Vec::new());
+            }
+        }
         let mut targets: Vec<(String, String, String, crate::manifest::ActionSpec)> = Vec::new();
         for plugin in projected.plugins.values() {
             for subscription in &plugin.manifest.events {
@@ -7368,6 +7511,79 @@ impl Kernel {
             outcomes.push(outcome);
         }
         Ok(outcomes)
+    }
+
+    /// 校验并规划一次插件自定义事件发布（宿主 API 与插件宿主注入点共用）：
+    /// 载荷必须是 JSON 对象且不超过上限；发布插件必须已安装、已启用、宿主能力满足、
+    /// 通过发布策略检查、在 `publishEvents[]` 声明该事件，并授予 read-local（及事件声明的额外权限）。
+    pub fn plan_plugin_event_publish(
+        &self,
+        plugin_id: &str,
+        event_id: &str,
+        payload: &Value,
+    ) -> Result<PublishedPluginEvent, KernelError> {
+        let (payload, payload_sha256, payload_bytes) = normalize_plugin_event_payload(payload)?;
+        let event_id = event_id.trim();
+        if !jobs::is_valid_job_id(event_id) {
+            return Err(KernelError::coded(
+                "event.undeclared",
+                format!("插件事件 id 非法：{event_id}"),
+            ));
+        }
+        let projected = self.project()?;
+        let plugin = projected.plugins.get(plugin_id).ok_or_else(|| {
+            KernelError::coded(
+                "event.plugin-not-found",
+                format!("发布事件的插件未安装：{plugin_id}"),
+            )
+        })?;
+        if !plugin.enabled {
+            return Err(plugin.blocked_error("发布自定义事件"));
+        }
+        let missing_needs = plugin
+            .manifest
+            .missing_required_needs(&self.host.capabilities);
+        if !missing_needs.is_empty() {
+            return Err(KernelError::coded(
+                "plugin.compat",
+                format!("宿主缺少必需能力：{}", missing_needs.join("、")),
+            ));
+        }
+        let registry = self.current_registry()?;
+        let policy_sha = plugin
+            .artifact_sha256
+            .as_deref()
+            .or(plugin.installed_hash.as_deref());
+        check_runtime_policy(
+            registry.as_ref(),
+            &plugin.manifest.id,
+            &plugin.manifest.version,
+            policy_sha,
+            &plugin.source_type,
+            "发布自定义事件",
+        )?;
+        let Some(spec) = plugin.manifest.published_event(event_id) else {
+            return Err(KernelError::coded(
+                "event.undeclared",
+                format!(
+                    "插件 {} 未在 publishEvents 中声明事件：{event_id}",
+                    plugin.manifest.id
+                ),
+            ));
+        };
+        plugin.require_permission("read-local", "发布自定义事件")?;
+        if let Some(permission) = &spec.permission {
+            plugin.require_permission(permission, "发布自定义事件")?;
+        }
+        Ok(PublishedPluginEvent {
+            plugin_id: plugin.manifest.id.clone(),
+            event_id: spec.id.clone(),
+            event: crate::manifest::plugin_event_kind(&plugin.manifest.id, &spec.id),
+            title: spec.title.clone(),
+            payload,
+            payload_sha256,
+            payload_bytes,
+        })
     }
 
     // ───────────── 模型无关能力面（ADR 0073 / P1-C）─────────────
@@ -7946,6 +8162,7 @@ impl Kernel {
             output: Some(output),
             output_sha256: Some(output_sha256),
             output_bytes: Some(output_bytes),
+            published_events: app.published_events,
         })
     }
 

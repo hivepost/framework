@@ -108,6 +108,8 @@ pub fn workspace_access(session: &PlatformSession, write: bool) -> Result<String
 pub fn kernel_error_response(error: KernelError) -> Response {
     let status = if error.code() == Some("auth.rate-limited") {
         StatusCode::TOO_MANY_REQUESTS
+    } else if error.code() == Some("event.plugin-not-found") {
+        StatusCode::NOT_FOUND
     } else if matches!(
         error.code(),
         Some("sync.relay.storage") | Some("sync.outbox.storage") | Some("platform.unavailable")
@@ -880,6 +882,15 @@ async fn plugin_app_run(
     });
     match outcome {
         Ok((result, view)) => {
+            super::events::publish_plugin_events(
+                &state,
+                Some(&session.account_id),
+                "account",
+                Some(&request_ctx.request_id),
+                "workspace",
+                &result.published_events,
+            )
+            .await;
             audit_workspace(
                 &state,
                 &session,

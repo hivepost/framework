@@ -48,6 +48,12 @@ const PUBLIC_PAGE_PATH_MAX_CHARS: usize = 128;
 const PUBLIC_PAGE_TITLE_MAX_CHARS: usize = 60;
 /// 单个插件最多声明的事件订阅数量。
 pub const MAX_EVENTS_PER_PLUGIN: usize = 16;
+/// 单个插件最多声明可发布的自定义事件数量。
+pub const MAX_PUBLISHED_EVENTS_PER_PLUGIN: usize = 16;
+/// 插件自定义事件完整 kind 的统一前缀：`plugin.<pluginId>.<eventId>`。
+pub const PLUGIN_EVENT_PREFIX: &str = "plugin.";
+/// 事件 kind 的最大字符数（覆盖 `plugin.<pluginId>.<eventId>`）。
+pub const MAX_EVENT_KIND_CHARS: usize = 128;
 
 /// 宿主事件总线上可被插件订阅的系统事件（kind, title, purpose）。
 /// 插件清单 `events[]` 只能订阅这张白名单里的事件，避免伪造/监听未声明事件。
@@ -110,6 +116,31 @@ pub const HOST_EVENT_KINDS: &[(&str, &str, &str)] = &[
 
 pub fn host_event_kind_known(kind: &str) -> bool {
     HOST_EVENT_KINDS.iter().any(|(known, _, _)| *known == kind)
+}
+
+/// 由发包插件与本地事件 id 构造完整事件 kind（来源绑定命名空间）。
+pub fn plugin_event_kind(plugin_id: &str, event_id: &str) -> String {
+    format!("{PLUGIN_EVENT_PREFIX}{plugin_id}.{event_id}")
+}
+
+/// 解析插件自定义事件 kind：必须是 `plugin.<插件 id>.<事件 id>`，两段都符合各自 id 规则。
+pub fn parse_plugin_event_kind(kind: &str) -> Option<(&str, &str)> {
+    let rest = kind.strip_prefix(PLUGIN_EVENT_PREFIX)?;
+    let (plugin_id, event_id) = rest.split_once('.')?;
+    if !is_valid_plugin_id(plugin_id) || !jobs::is_valid_job_id(event_id) {
+        return None;
+    }
+    Some((plugin_id, event_id))
+}
+
+pub fn is_plugin_event_kind(kind: &str) -> bool {
+    parse_plugin_event_kind(kind).is_some()
+}
+
+/// 事件白名单：宿主事件静态白名单 ∪ 插件自定义事件 `plugin.<插件 id>.<事件 id>` 命名空间。
+/// 插件声明的事件是否真实存在由内核目录/发布校验按已安装插件清单确认（fail-closed）。
+pub fn event_kind_known(kind: &str) -> bool {
+    host_event_kind_known(kind) || is_plugin_event_kind(kind)
 }
 
 pub fn host_event_meta(kind: &str) -> Option<(&'static str, &'static str)> {
@@ -296,10 +327,35 @@ pub struct Manifest {
     /// 声明后必须同时声明 `needs.public-entry`（按既有映射同时声明 `network` 权限）。
     #[serde(default, rename = "publicPages", skip_serializing_if = "Vec::is_empty")]
     pub public_pages: Vec<PublicPageSpec>,
-    /// 可选：事件订阅声明（扩展契约 v2）：声明订阅哪些宿主事件；宿主事件总线发布匹配事件时，
-    /// 以 `{"kind", "atMs", "payload"}` 调用 `actions[]` 中对应的本机只读动作并记录投递结果。
+    /// 可选：事件订阅声明（扩展契约 v2）：声明订阅哪些事件（宿主白名单事件或插件自定义事件）；
+    /// 宿主事件总线发布匹配事件时，以 `{"kind", "atMs", "payload"}` 调用 `actions[]` 中对应的
+    /// 本机只读动作并记录投递结果。
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub events: Vec<EventSpec>,
+    /// 可选：插件自定义事件发布声明（扩展契约 v2）：声明本插件可发布的事件；
+    /// 完整事件 kind 固定为 `plugin.<插件 id>.<事件 id>`，只能由本插件动作经宿主注入点发布。
+    #[serde(
+        default,
+        rename = "publishEvents",
+        skip_serializing_if = "Vec::is_empty"
+    )]
+    pub publish_events: Vec<PublishEventSpec>,
+}
+
+/// 插件自定义事件发布声明（扩展契约 v2）：事件本地 id + 展示标题/用途 + 可选权限约束。
+/// 字段严格解析（`deny_unknown_fields`），防止藏开关或绕过权限声明。
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+pub struct PublishEventSpec {
+    /// 事件本地 id（1–48 字符，小写字母/数字/连字符，插件内唯一；完整 kind 带插件命名空间）。
+    pub id: String,
+    /// 展示标题（1–60 字符）。
+    pub title: String,
+    /// 用途说明（1–200 字符）。
+    pub purpose: String,
+    /// 可选：发布该事件额外要求的权限范围（必须已在 `permissions` 中声明并授予；始终还要求 read-local）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub permission: Option<String>,
 }
 
 /// 事件订阅声明（扩展契约 v2）：订阅的宿主事件 + 处理动作。
@@ -914,15 +970,21 @@ impl Manifest {
             if !seen_event_ids.insert(event.id.as_str()) {
                 return Err(format!("events.id 重复：{}", event.id));
             }
-            if !host_event_kind_known(&event.event) {
+            if !event_kind_known(&event.event) {
                 let known = HOST_EVENT_KINDS
                     .iter()
                     .map(|(kind, _, _)| *kind)
                     .collect::<Vec<_>>()
                     .join("、");
                 return Err(format!(
-                    "events 订阅项 {} 订阅了未知宿主事件 {}（可用：{known}）",
+                    "events 订阅项 {} 订阅了未知宿主事件 {}（可用宿主事件：{known}；或插件自定义事件 plugin.<插件 id>.<事件 id>）",
                     event.id, event.event
+                ));
+            }
+            if event.event.chars().count() > MAX_EVENT_KIND_CHARS {
+                return Err(format!(
+                    "events 订阅项 {} 的事件名不能超过 {MAX_EVENT_KIND_CHARS} 字符",
+                    event.id
                 ));
             }
             let title = event.title.trim();
@@ -970,6 +1032,74 @@ impl Manifest {
                 return Err(format!(
                     "events 订阅项 {} 的动作 {} 必须绑定 binding.entry = app",
                     event.id, event.action
+                ));
+            }
+        }
+        if self.publish_events.len() > MAX_PUBLISHED_EVENTS_PER_PLUGIN {
+            return Err(format!(
+                "publishEvents 最多声明 {MAX_PUBLISHED_EVENTS_PER_PLUGIN} 项"
+            ));
+        }
+        if !self.publish_events.is_empty() {
+            if self.runs != "local" {
+                return Err(
+                    "远程入口不能声明 publishEvents（插件自定义事件只允许本机插件）".into(),
+                );
+            }
+            if self.main.is_none() {
+                return Err("声明 publishEvents 必须声明 main 应用入口".into());
+            }
+            if !self.needs.contains_key("js-runtime") {
+                return Err("声明 publishEvents 必须声明 needs.js-runtime".into());
+            }
+            if !self.declares_permission("read-local") {
+                return Err(
+                    "声明 publishEvents 必须声明 read-local 权限（运行应用的最低权限）".into(),
+                );
+            }
+        }
+        let mut seen_publish_ids = HashSet::new();
+        for published in &self.publish_events {
+            if !jobs::is_valid_job_id(&published.id) {
+                return Err(format!(
+                    "publishEvents.id 只能是小写字母、数字、连字符，1–48 字符，首尾不能是连字符：{}",
+                    published.id
+                ));
+            }
+            if !seen_publish_ids.insert(published.id.as_str()) {
+                return Err(format!("publishEvents.id 重复：{}", published.id));
+            }
+            let title = published.title.trim();
+            if title.is_empty() || title.chars().count() > 60 || title.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "publishEvents 事件 {} 的 title 不能为空、不能含控制字符且不超过 60 字符",
+                    published.id
+                ));
+            }
+            let purpose = published.purpose.trim();
+            if purpose.is_empty()
+                || purpose.chars().count() > 200
+                || purpose.chars().any(char::is_control)
+            {
+                return Err(format!(
+                    "publishEvents 事件 {} 的 purpose 不能为空、不能含控制字符且不超过 200 字符",
+                    published.id
+                ));
+            }
+            if let Some(permission) = &published.permission {
+                if !self.permissions.iter().any(|item| &item.id == permission) {
+                    return Err(format!(
+                        "publishEvents 事件 {} 声明了未在 permissions 中列出的权限：{permission}",
+                        published.id
+                    ));
+                }
+            }
+            let kind = plugin_event_kind(&self.id, &published.id);
+            if kind.chars().count() > MAX_EVENT_KIND_CHARS {
+                return Err(format!(
+                    "publishEvents 事件 {} 的完整事件名不能超过 {MAX_EVENT_KIND_CHARS} 字符",
+                    published.id
                 ));
             }
         }
@@ -1040,6 +1170,19 @@ impl Manifest {
 
     pub fn declares_events(&self) -> bool {
         !self.events.is_empty()
+    }
+
+    pub fn published_event(&self, id: &str) -> Option<&PublishEventSpec> {
+        self.publish_events.iter().find(|item| item.id == id)
+    }
+
+    pub fn declares_publishes(&self) -> bool {
+        !self.publish_events.is_empty()
+    }
+
+    pub fn published_event_kind(&self, event_id: &str) -> Option<String> {
+        self.published_event(event_id)
+            .map(|item| plugin_event_kind(&self.id, &item.id))
     }
 }
 
@@ -1747,6 +1890,116 @@ mod tests {
         assert!(parsed.is_err());
         let mut value = serde_json::to_value(&base).unwrap();
         value["events"][0]["hidden"] = json!(true);
+        assert!(serde_json::from_value::<Manifest>(value).is_err());
+    }
+
+    #[test]
+    fn publish_events_manifest_rules() {
+        let mut base = event_subscription_manifest();
+        base.publish_events = vec![PublishEventSpec {
+            id: "order-created".into(),
+            title: "订单已创建".into(),
+            purpose: "发布订单摘要元信息".into(),
+            permission: Some("read-local".into()),
+        }];
+        assert!(base.validate().is_ok());
+        assert!(base.declares_publishes());
+        assert_eq!(
+            base.published_event("order-created").unwrap().title,
+            "订单已创建"
+        );
+        assert!(base.published_event("missing").is_none());
+        assert_eq!(
+            base.published_event_kind("order-created").as_deref(),
+            Some("plugin.notes.order-created")
+        );
+        assert_eq!(
+            plugin_event_kind("notes", "order-created"),
+            "plugin.notes.order-created"
+        );
+        assert_eq!(
+            parse_plugin_event_kind("plugin.notes.order-created"),
+            Some(("notes", "order-created"))
+        );
+        assert!(!is_plugin_event_kind("plugin.notes"));
+        assert!(!is_plugin_event_kind("plugin.Bad.order-created"));
+        assert!(event_kind_known("task.succeeded"));
+        assert!(event_kind_known("plugin.notes.order-created"));
+        assert!(!event_kind_known("plugin.notes"));
+
+        // 订阅白名单扩展：可订阅插件自定义事件，但形似而非法的 kind 仍被拒绝。
+        let mut subscribed = base.clone();
+        subscribed.events[0].event = "plugin.publisher-demo.order-created".into();
+        assert!(subscribed.validate().is_ok());
+        let mut malformed = base.clone();
+        malformed.events[0].event = "plugin.bad".into();
+        assert!(malformed.validate().unwrap_err().contains("未知宿主事件"));
+
+        // id 规则与唯一性、数量上限。
+        let long_id = "a".repeat(49);
+        for bad_id in [
+            "",
+            "Order-Created",
+            "order_created",
+            "-order",
+            long_id.as_str(),
+        ] {
+            let mut m = base.clone();
+            m.publish_events[0].id = bad_id.into();
+            assert!(m.validate().is_err(), "非法发布事件 id 应被拒绝：{bad_id}");
+        }
+        let mut dup = base.clone();
+        dup.publish_events.push(PublishEventSpec {
+            id: "order-created".into(),
+            title: "重复".into(),
+            purpose: "重复 id".into(),
+            permission: None,
+        });
+        assert!(dup.validate().unwrap_err().contains("重复"));
+        let mut too_many = base.clone();
+        too_many.publish_events = (0..=MAX_PUBLISHED_EVENTS_PER_PLUGIN)
+            .map(|index| PublishEventSpec {
+                id: format!("ev-{index}"),
+                title: "事件".into(),
+                purpose: "用途".into(),
+                permission: None,
+            })
+            .collect();
+        assert!(too_many.validate().unwrap_err().contains("最多"));
+
+        // 标题/用途/权限校验。
+        let mut bad_title = base.clone();
+        bad_title.publish_events[0].title = "  ".into();
+        assert!(bad_title.validate().unwrap_err().contains("title"));
+        let mut bad_purpose = base.clone();
+        bad_purpose.publish_events[0].purpose = "x".repeat(201);
+        assert!(bad_purpose.validate().unwrap_err().contains("purpose"));
+        let mut undeclared_permission = base.clone();
+        undeclared_permission.publish_events[0].permission = Some("network".into());
+        assert!(undeclared_permission
+            .validate()
+            .unwrap_err()
+            .contains("permissions"));
+
+        // 仅本机应用插件可声明发布事件。
+        let mut no_main = base.clone();
+        no_main.main = None;
+        assert!(no_main.validate().unwrap_err().contains("main"));
+        let mut no_js = base.clone();
+        no_js.needs.remove("js-runtime");
+        assert!(no_js.validate().unwrap_err().contains("js-runtime"));
+        let mut no_read = base.clone();
+        no_read.permissions.retain(|item| item.id != "read-local");
+        let err = no_read.validate().unwrap_err();
+        assert!(err.contains("read-local"), "{err}");
+
+        // 严格字段：未知字段拒绝。
+        let parsed = serde_json::from_str::<PublishEventSpec>(
+            r#"{"id":"order-created","title":"t","purpose":"p","hidden":true}"#,
+        );
+        assert!(parsed.is_err());
+        let mut value = serde_json::to_value(&base).unwrap();
+        value["publishEvents"][0]["hidden"] = json!(true);
         assert!(serde_json::from_value::<Manifest>(value).is_err());
     }
 

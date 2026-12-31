@@ -139,6 +139,10 @@ pub struct CapabilityEventView {
     pub plugin_version: String,
     pub subscription_id: String,
     pub event: String,
+    /// 事件来源：`host`（宿主白名单）或 `plugin`（插件自定义事件）。
+    pub event_source: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher_plugin_id: Option<String>,
     pub title: String,
     pub purpose: String,
     pub action_id: String,
@@ -156,12 +160,55 @@ pub struct CapabilityEventView {
     pub conclusion: String,
 }
 
+/// 插件自定义事件发布目录里的单项：声明字段 + 当前可用性/权限/信任信息。
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct CapabilityPluginEventView {
+    pub plugin_id: String,
+    pub plugin_name: String,
+    pub plugin_version: String,
+    pub event_id: String,
+    pub event: String,
+    pub title: String,
+    pub purpose: String,
+    pub available: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub unavailable_reason: Option<String>,
+    pub requires_permissions: Vec<String>,
+    pub missing_permissions: Vec<String>,
+    pub denied_permissions: Vec<String>,
+    pub source_type: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub publisher: Option<String>,
+    pub signature_status: String,
+    pub conclusion: String,
+}
+
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct CapabilityEventCatalogView {
     pub standard_version: String,
+    pub published_events: Vec<CapabilityPluginEventView>,
     pub subscriptions: Vec<CapabilityEventView>,
 }
+
+/// 一次由插件动作经宿主注入点发起、已通过内核校验的插件自定义事件发布。
+/// 载荷正文只留在进程内供宿主事件总线发布，序列化输出只暴露摘要与字节数。
+#[derive(Debug, Clone, Serialize, PartialEq)]
+#[serde(rename_all = "camelCase")]
+pub struct PublishedPluginEvent {
+    pub plugin_id: String,
+    pub event_id: String,
+    pub event: String,
+    pub title: String,
+    #[serde(skip)]
+    pub payload: Value,
+    pub payload_sha256: String,
+    pub payload_bytes: u64,
+}
+
+/// 插件自定义事件载荷上限（UTF-8 JSON 字节），与清单声明一起约束发布面。
+pub const MAX_PLUGIN_EVENT_PAYLOAD_BYTES: usize = 8 * 1024;
 
 /// 一次事件投递的结果（只记元信息与输出摘要，不保存输出正文）。
 #[derive(Debug, Clone, Serialize)]
@@ -214,6 +261,8 @@ pub struct CapabilityExecutionResult {
     pub output_sha256: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub output_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub published_events: Vec<PublishedPluginEvent>,
 }
 
 pub fn parse_caller_source(raw: Option<&str>) -> Result<ActionSource, KernelError> {

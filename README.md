@@ -591,16 +591,41 @@ non-instance-admins.
   `{ "id": "...", "event": "<kind>", "action": "<action-id>", "title": "...", "purpose": "..." }`
   (up to 16 per plugin, unique lowercase-hyphen ids) to subscribe to host event-bus kinds from a
   fixed whitelist (`task.succeeded`, `task.failed`, `backup.scheduled.succeeded`,
-  `backup.scheduled.failed`, `system.upgrade.available/succeeded/failed/rollback`). The referenced
-  action must be declared in `actions[]` and be read-only (`sideEffect: "read"`, `confirm: false`,
+  `backup.scheduled.failed`, `system.upgrade.available/succeeded/failed/rollback`,
+  `extension.update.succeeded/failed`, `agent.run.waiting_approval/completed/failed/cancelled`)
+  or to plugin custom event kinds `plugin.<plugin id>.<event id>`. The referenced action must be
+  declared in `actions[]` and be read-only (`sideEffect: "read"`, `confirm: false`,
   `binding.entry: "app"`). When a matching event is published, the host invokes the action with
   `{"kind", "atMs", "payload"}` only if the plugin is enabled, passes policy checks and has the
   required permissions granted; execution uses a read-only projection (no kernel facts written, no
   side-effect host ops) and records delivery metadata plus output digest/bytes in
   `data/ops/event-deliveries.json` (0600 on Unix, atomic, latest 100; never output bodies).
   Console → System → Events shows the host event whitelist, subscription availability/permission
-  gaps and recent deliveries. Built-in sample plugin `task-receipt` subscribes to `task.succeeded`
+  gaps and recent deliveries. Custom-event subscriptions whose publisher plugin is missing or does
+  not declare the event are marked `unknown-event`; disabling the publisher marks them
+  `event-publisher-disabled`. Built-in sample plugin `task-receipt` subscribes to `task.succeeded`
   and `task.failed`.
+- Plugin custom event publishing (extension contract v2): a local JS plugin manifest may declare
+  `publishEvents[]` entries `{ "id": "...", "title": "...", "purpose": "...", "permission": "..." }`
+  (up to 16 per plugin, unique lowercase-hyphen ids, `title` 1–60 chars, `purpose` 1–200 chars,
+  optional `permission` must be listed in `permissions[]`). The full event kind is always
+  `plugin.<plugin id>.<event id>` (source-bound namespace, max 128 chars), so a plugin cannot
+  publish host events or another plugin's events. Declaring `publishEvents[]` requires
+  `runs: "local"`, `main`, `needs.js-runtime` and the `read-local` permission. During an
+  action run the injected host op `host.publishEvent(eventId, payloadJson)` queues a publish; the
+  kernel validates the declaration, payload (JSON object ≤ 8 KiB), plugin enablement, host
+  capabilities, publisher policy (delist/critical advisory), `read-local` plus the event's
+  declared permission, and returns the validated events on `publishedEvents` (payload body is
+  never serialized). The server event bus publishes them after capability execution (console or
+  MCP) and workspace app runs and audits `system.event.publish` (plugin/event ids, payload
+  SHA-256/bytes, trigger path — never payload body); read-only subscribers are dispatched as
+  above. Instance admins can also publish a declared event on behalf of a plugin via
+  `POST /api/console/events/publish` `{ "pluginId", "eventId", "payload" }` (CSRF required; same
+  kernel validation and audit; failures are audited as `failure`). `GET /api/console/events` now
+  also returns `pluginEvents` (declared custom events with availability/missing permissions and
+  trust info), `recentEvents`, and each subscription's `eventSource` (`host`/`plugin` +
+  `publisherPluginId`); Console → System → Events renders the custom event catalog, a publish
+  form, and recent event-bus records.
 
 ### Mail (SMTP)
 
@@ -860,7 +885,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
 - 通用宿主任务调度不常驻守护进程：外部系统定时器调用 `hivepost-server-ops task-run --site-dir <站点> --password-file <口令文件> --due-only`（或 `--data-dir <目录> --database-url <连接串>`），由宿主按内置任务的间隔与最近运行记录只执行到期任务；`--task <id>` 可显式执行单个任务（同时带 `--due-only` 时仍先判断是否到期）。
 - 内置任务：`backup.scheduled`（沿用控制台「设置 → 备份」的计划与保留份数，调用既有定时备份执行逻辑）、`notifications.compact`（每天把通知日志整理为最近 200 条）、`agent.scheduled`（执行到期的 Agent 定时任务定义，见上文 Agent 小节；有启用的定时任务时每小时检查一次，按各任务间隔判断到期）与 `update.auto`（自动安全更新，默认关闭；由实例管理员显式开启并受维护窗口约束，见上文升级章节 4F-3）。每次运行写入 `data/ops/task-runs.json`（0600）并向宿主事件总线发布 `task.succeeded` / `task.failed` 事件（`data/ops/events.jsonl`，限长压缩）；`backup.scheduled.failed` 事件由订阅者发送失败通知邮件，`backup.scheduled.succeeded` 事件供后续订阅者使用。控制台「系统 → 任务」展示内置任务、到期状态、最近运行、可复制的定时器命令与最近事件；旧 `backup-scheduled` 命令继续可用。
-- 插件事件订阅：插件清单可声明 `events[]` 项 `{ "id": "...", "event": "<kind>", "action": "<动作 id>", "title": "...", "purpose": "..." }`（每插件最多 16 项，id 为小写字母/数字/连字符且唯一），只能订阅宿主事件白名单（`task.succeeded`、`task.failed`、`backup.scheduled.succeeded`、`backup.scheduled.failed`、`system.upgrade.available/succeeded/failed/rollback`）；引用的动作必须在 `actions[]` 中声明且为只读、免确认、app 绑定（`sideEffect: "read"`、`confirm: false`、`binding.entry: "app"`）。匹配事件发布时，仅当插件已启用、通过发布策略检查且所需权限已授予，宿主才以 `{"kind", "atMs", "payload"}` 调用该动作；投递以只读投影执行（不写内核事实、不注入副作用宿主操作），并把元信息与输出摘要/字节数记入 `data/ops/event-deliveries.json`（Unix 0600、原子写、最多 100 条，不保存输出正文）。控制台「系统 → 事件」展示宿主事件白名单、订阅可用性/权限缺口与最近投递；内置示例插件 `task-receipt` 订阅 `task.succeeded` 与 `task.failed`。
+- 插件事件订阅：插件清单可声明 `events[]` 项 `{ "id": "...", "event": "<kind>", "action": "<动作 id>", "title": "...", "purpose": "..." }`（每插件最多 16 项，id 为小写字母/数字/连字符且唯一），可订阅宿主事件白名单（`task.succeeded`、`task.failed`、`backup.scheduled.succeeded`、`backup.scheduled.failed`、`system.upgrade.available/succeeded/failed/rollback`、`extension.update.succeeded/failed`、`agent.run.waiting_approval/completed/failed/cancelled`）或插件自定义事件 `plugin.<插件 id>.<事件 id>`；引用的动作必须在 `actions[]` 中声明且为只读、免确认、app 绑定（`sideEffect: "read"`、`confirm: false`、`binding.entry: "app"`）。匹配事件发布时，仅当插件已启用、通过发布策略检查且所需权限已授予，宿主才以 `{"kind", "atMs", "payload"}` 调用该动作；投递以只读投影执行（不写内核事实、不注入副作用宿主操作），并把元信息与输出摘要/字节数记入 `data/ops/event-deliveries.json`（Unix 0600、原子写、最多 100 条，不保存输出正文）。控制台「系统 → 事件」展示宿主事件白名单、订阅可用性/权限缺口与最近投递。订阅插件自定义事件时，发布插件未安装或未声明该事件标记 `unknown-event`，发布插件停用标记 `event-publisher-disabled`；内置示例插件 `task-receipt` 订阅 `task.succeeded` 与 `task.failed`。
+- 插件自定义事件发布（扩展契约 v2）：本机 JS 插件清单可声明 `publishEvents[]` 项 `{ "id": "...", "title": "...", "purpose": "...", "permission": "..." }`（每插件最多 16 项，id 为小写字母/数字/连字符且唯一，`title` 1–60 字、`purpose` 1–200 字，可选 `permission` 必须在 `permissions[]` 中声明）；完整事件名固定为 `plugin.<插件 id>.<事件 id>`（来源绑定命名空间，≤128 字符），插件无法伪造宿主事件或其他插件事件。声明 `publishEvents[]` 需为 `runs: "local"` 且声明 `main`、`needs.js-runtime` 与 `read-local` 权限。动作运行时宿主注入 `host.publishEvent(eventId, payloadJson)` 收集待发布事件，内核校验声明、载荷（JSON 对象 ≤ 8 KiB）、插件启用/宿主能力/发布策略（下架与 critical 公告）、`read-local` 与事件声明的额外权限，并把通过校验的事件放入运行结果 `publishedEvents`（载荷正文不进入序列化输出）；服务端在能力面（控制台 / MCP）与工作区应用运行成功后经事件总线发布并审计 `system.event.publish`（插件/事件 id、载荷 SHA-256/字节数与触发路径，不记载荷正文），随后按上面的只读订阅投递。实例管理员也可通过 `POST /api/console/events/publish` `{ "pluginId", "eventId", "payload" }`（需 CSRF；同一内核校验与审计，失败记 `failure`）代插件发布已声明事件。`GET /api/console/events` 新增 `pluginEvents`（可发布事件目录与可用性/缺权限/信任信息）、`recentEvents`，订阅项新增 `eventSource`（`host` / `plugin`）与 `publisherPluginId`；控制台「系统 → 事件」展示插件自定义事件目录、发布表单与最近事件总线记录。
 
 ### Agent（模型网关与工具调用闭环）
 

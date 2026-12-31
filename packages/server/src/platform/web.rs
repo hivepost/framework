@@ -2254,6 +2254,12 @@ mod tests {
             "theme-shot",
             "/screenshot",
             "/preview",
+            "pluginEvents",
+            "eventSource === 'plugin'",
+            "event-publish-target",
+            "event-publish-payload",
+            "/api/console/events/publish",
+            "recentEvents",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2295,6 +2301,10 @@ mod tests {
             "'选中的恢复前安全备份默认受保护，确认后还需要再次显式确认。被恢复计划引用的备份会被服务端拒绝删除。':",
             "'预览': 'Preview'",
             "'主题预览图': 'Theme preview image'",
+            "'插件自定义事件': 'Plugin custom events'",
+            "'发布插件事件': 'Publish plugin event'",
+            "'事件已发布：{kind}': 'Event published: {kind}'",
+            "'插件事件': 'Plugin event'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }
