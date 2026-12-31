@@ -1513,6 +1513,79 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
     assert_eq!(status, 404, "{body}");
     assert_eq!(json_body(&body)["code"], "agent.not-found");
 
+    // 8.5) 会话重命名：去除首尾空白、校验标题、持久化并写审计（不记标题正文）。
+    let renamed_title = "季度巡检归档";
+    let rename_path = format!("/api/console/agent/conversations/{conv2}/rename");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &rename_path,
+        Some(&json!({ "title": format!("  {renamed_title}  ") }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let renamed = json_body(&body);
+    assert_eq!(renamed["conversation"]["id"], conv2.as_str());
+    assert_eq!(renamed["conversation"]["title"], renamed_title);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        &format!("/api/console/agent/conversations/{conv2}"),
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["conversation"]["title"], renamed_title);
+    let (status, _, body) = http(
+        port,
+        "GET",
+        "/api/console/agent",
+        None,
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 200, "{body}");
+    let list = json_body(&body);
+    let listed = list["conversations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|item| item["id"] == conv2.as_str())
+        .expect("对话列表应包含被重命名对话");
+    assert_eq!(listed["title"], renamed_title);
+    for bad_title in [
+        String::new(),
+        "   ".to_string(),
+        "长".repeat(41),
+        "坏\u{0007}标题".to_string(),
+    ] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &rename_path,
+            Some(&json!({ "title": bad_title }).to_string()),
+            &admin_headers,
+        );
+        assert_eq!(status, 400, "{body}");
+        assert_eq!(json_body(&body)["code"], "agent.title");
+    }
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/conversations/conv-999999/rename",
+        Some(&json!({ "title": "不存在" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["code"], "agent.not-found");
+    let (status, _, _) = http(
+        port,
+        "POST",
+        &rename_path,
+        Some(&json!({ "title": "无 CSRF" }).to_string()),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "缺少 CSRF 的重命名应被拒绝");
+
     // 9) 平台审计：记录 Agent 元信息动作，不包含消息正文、模型输出与 API Key。
     let (status, _, body) = http(
         port,
@@ -1533,6 +1606,7 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         "agent.gateway.update",
         "agent.gateway.test",
         "agent.conversation.create",
+        "agent.conversation.rename",
         "agent.message.send",
         "agent.tool.request",
         "agent.run.completed",
@@ -1553,6 +1627,7 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         );
     }
     assert!(!body.contains(API_KEY), "审计不得包含 API Key");
+    assert!(!body.contains(renamed_title), "审计不得包含对话标题正文");
     assert!(!body.contains("请检查站点健康"), "审计不得包含用户消息正文");
     assert!(!body.contains("站点健康正常"), "审计不得包含模型回复正文");
     assert!(
@@ -1594,6 +1669,10 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         agent_state.contains(&conv1),
         "Agent 状态应落盘：{agent_state}"
     );
+    assert!(
+        agent_state.contains(renamed_title),
+        "重命名后的标题应落盘：{agent_state}"
+    );
     assert!(!agent_state.contains(API_KEY));
     let settings = fs::read_to_string(site.join("data/console/settings.json")).unwrap();
     assert!(settings.contains("fake-model"));
@@ -1618,6 +1697,7 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         json!({ "username": MEMBER_USERNAME, "password": MEMBER_PASSWORD }).to_string();
     let (status, head, body) = http(port, "POST", "/api/auth/login", Some(&member_login), &[]);
     assert_eq!(status, 200, "{body}");
+    let member_csrf = json_body(&body)["csrfToken"].as_str().unwrap().to_string();
     let member_cookie = cookie_from_head(&head);
     let (status, _, body) = http(
         port,
@@ -1625,6 +1705,18 @@ async fn agent_gateway_and_tool_loop_end_to_end() {
         "/api/console/agent",
         None,
         &[("Cookie", member_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &rename_path,
+        Some(&json!({ "title": "成员改名" }).to_string()),
+        &[
+            ("Cookie", member_cookie.as_str()),
+            ("X-Hivepost-CSRF", member_csrf.as_str()),
+        ],
     );
     assert_eq!(status, 403, "{body}");
     assert_eq!(json_body(&body)["code"], "console.forbidden");

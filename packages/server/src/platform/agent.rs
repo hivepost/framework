@@ -79,6 +79,10 @@ pub fn routes() -> Router<PlatformWebState> {
             get(conversation_get).delete(conversation_delete),
         )
         .route(
+            "/api/console/agent/conversations/{conversation_id}/rename",
+            post(conversation_rename),
+        )
+        .route(
             "/api/console/agent/conversations/{conversation_id}/messages",
             post(conversation_send),
         )
@@ -2473,6 +2477,62 @@ async fn conversation_delete(
     )
     .await;
     Json(json!({ "deleted": true, "conversationId": conversation_id })).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ConversationRenameRequest {
+    title: String,
+}
+
+async fn conversation_rename(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(conversation_id): AxumPath<String>,
+    Json(request): Json<ConversationRenameRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可管理 Agent 对话") {
+        return response;
+    }
+    let raw = request.title.trim();
+    if raw.is_empty() || raw.chars().count() > MAX_TITLE_CHARS || raw.chars().any(char::is_control)
+    {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "agent.title",
+            format!("对话标题需为 1–{MAX_TITLE_CHARS} 个字符且不含控制字符"),
+        );
+    }
+    let title = raw.to_string();
+    let title_chars = title.chars().count();
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        let Some(index) = store.conversation_index(&conversation_id) else {
+            return json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在");
+        };
+        store.state.schema = STATE_SCHEMA;
+        store.state.conversations[index].title = title;
+        store.save();
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.conversation.rename",
+        "success",
+        Some("agent_conversation"),
+        Some(&conversation_id),
+        json!({
+            "conversationId": conversation_id,
+            "titleChars": title_chars,
+        }),
+    )
+    .await;
+    conversation_response(&state, &conversation_id)
 }
 
 #[derive(Deserialize)]

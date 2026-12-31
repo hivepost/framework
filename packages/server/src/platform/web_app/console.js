@@ -145,6 +145,11 @@
     agentBridgeForm: { name: '' },
     agentBridgeToken: '',
     agentDetails: {},
+    agentSearch: '',
+    agentStatusFilter: 'all',
+    agentRenaming: false,
+    agentRenameDraft: '',
+    agentRunFocus: '',
     palette: { open: false, query: '', index: 0 }
   };
   var toastTimer = null;
@@ -434,6 +439,9 @@
     state.agentConv = data.conversation;
     var details = {};
     var runs = (data.conversation && data.conversation.runs) || [];
+    if (state.agentRunFocus && !runs.some(function (run) { return run.runId === state.agentRunFocus; })) {
+      state.agentRunFocus = '';
+    }
     var last = runs.length ? runs[runs.length - 1] : null;
     var pending = (last && last.pending) || [];
     for (var i = 0; i < pending.length; i++) {
@@ -509,6 +517,11 @@
         state.agentBridgeForm = { name: '' };
         state.agentBridgeToken = '';
         state.agentTestResult = null;
+        state.agentSearch = '';
+        state.agentStatusFilter = 'all';
+        state.agentRenaming = false;
+        state.agentRenameDraft = '';
+        state.agentRunFocus = '';
         await loadAgent();
         if (state.agentConvId) {
           try { await loadAgentConversation(state.agentConvId); }
@@ -5263,6 +5276,9 @@
       state.agentConv = res.conversation;
       state.agentError = '';
       state.agentDetails = {};
+      state.agentRunFocus = '';
+      state.agentRenaming = false;
+      state.agentRenameDraft = '';
       await loadAgent();
       await loadAgentConversation(state.agentConvId);
       render();
@@ -5276,6 +5292,9 @@
     state.agentConvId = id;
     state.agentConv = null;
     state.agentDetails = {};
+    state.agentRunFocus = '';
+    state.agentRenaming = false;
+    state.agentRenameDraft = '';
     render();
     try {
       await loadAgentConversation(id);
@@ -5294,12 +5313,69 @@
         state.agentConvId = '';
         state.agentConv = null;
         state.agentDetails = {};
+        state.agentRunFocus = '';
+        state.agentRenaming = false;
+        state.agentRenameDraft = '';
       }
       await loadAgent();
       if (state.agentConvId) await loadAgentConversation(state.agentConvId);
       render();
     } catch (err) {
       toast((err && err.message) || '删除对话失败', 'error');
+    }
+  }
+
+  function filterAgentConversations(list, query, status) {
+    var q = String(query || '').trim().toLowerCase();
+    var filter = status || 'all';
+    return (list || []).filter(function (item) {
+      if (filter !== 'all' && (item.status || 'idle') !== filter) return false;
+      if (!q) return true;
+      var title = String(item.title || '').toLowerCase();
+      var id = String(item.id || '').toLowerCase();
+      return title.indexOf(q) >= 0 || id.indexOf(q) >= 0;
+    });
+  }
+
+  function startAgentRename() {
+    var conv = state.agentConv;
+    if (!conv || state.agentBusy) return;
+    state.agentRenaming = true;
+    state.agentRenameDraft = conv.title || '';
+    render();
+    setTimeout(function () {
+      var input = document.getElementById('agent-rename-input');
+      if (input) {
+        input.focus();
+        if (input.select) input.select();
+      }
+    }, 0);
+  }
+
+  function cancelAgentRename() {
+    state.agentRenaming = false;
+    state.agentRenameDraft = '';
+    render();
+  }
+
+  async function renameAgentConversation() {
+    var conv = state.agentConv;
+    if (!conv || state.agentBusy) return;
+    var title = String(state.agentRenameDraft || '').trim();
+    if (!title) {
+      toast('请输入对话标题', 'error');
+      return;
+    }
+    try {
+      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/rename', { title: title });
+      state.agentConv = res.conversation;
+      state.agentRenaming = false;
+      state.agentRenameDraft = '';
+      await loadAgent();
+      toast('对话已重命名', 'success');
+      render();
+    } catch (err) {
+      toast((err && err.message) || '重命名失败', 'error');
     }
   }
 
@@ -5349,6 +5425,7 @@
     if (!text) { toast('请输入消息内容', 'error'); return; }
     state.agentBusy = true;
     state.agentError = '';
+    state.agentRunFocus = '';
     state.agentStreaming = { conversationId: conv.id, runId: '', text: '', cancelled: false };
     render();
     try {
@@ -5377,6 +5454,7 @@
     var runs = conv.runs || [];
     var last = runs.length ? runs[runs.length - 1] : null;
     if (!last) { state.agentBusy = false; render(); return; }
+    state.agentRunFocus = '';
     state.agentStreaming = { conversationId: conv.id, runId: last.runId, text: '', cancelled: false };
     render();
     try {
@@ -5468,6 +5546,7 @@
     state.agentBusy = true;
     render();
     var convId = state.agentConv.id;
+    state.agentRunFocus = '';
     state.agentStreaming = { conversationId: convId, runId: '', text: '', cancelled: false };
     try {
       await apiNdjson(
@@ -5546,6 +5625,9 @@
       var res = await api('POST', '/api/console/agent/scheduled/' + encodeURIComponent(id) + '/run', {});
       state.agentConv = res.conversation;
       state.agentConvId = res.conversation.id;
+      state.agentRunFocus = '';
+      state.agentRenaming = false;
+      state.agentRenameDraft = '';
       await loadAgent();
       await loadAgentConversation(state.agentConvId);
       toast('定时任务已执行', 'success');
@@ -5727,25 +5809,78 @@
     return card;
   }
 
+  function contextSourceLabel(id) {
+    var map = { content: '已发布内容', media: '媒体元数据', notices: '系统提醒' };
+    return map[id] || id;
+  }
+
+  function formatRunDuration(startMs, endMs) {
+    if (typeof startMs !== 'number' || typeof endMs !== 'number' || endMs < startMs) return '';
+    var ms = endMs - startMs;
+    if (ms < 1000) return ms + ' ms';
+    return (ms / 1000).toFixed(1) + ' s';
+  }
+
+  function resolveAgentFocusedRun(conv, lastRun) {
+    var runs = (conv && conv.runs) || [];
+    if (state.agentRunFocus) {
+      for (var i = 0; i < runs.length; i++) {
+        if (runs[i].runId === state.agentRunFocus) return runs[i];
+      }
+    }
+    return lastRun || null;
+  }
+
   function renderAgentContextMeta(run) {
-    var ctx = run && run.context;
-    if (!ctx) return null;
+    if (!run) return null;
+    var ctx = run.context;
+    if (!ctx) {
+      return h('div', { class: 'agent-context-meta is-empty' },
+        h('div', { class: 'item-title-row' }, h('strong', { text: '上下文引用' })),
+        h('p', { class: 'help', text: '本次运行未装配站点上下文引用。' })
+      );
+    }
     var items = ctx.items || [];
-    var box = h('div', { class: 'agent-context-meta' },
-      h('div', { class: 'item-title-row' },
-        h('strong', { text: '上下文引用' }),
-        h('span', { class: 'badge ' + (ctx.truncated ? 'warn' : 'muted'), text: items.length + ' 条 · ' + (ctx.chars || 0) + ' 字符' + (ctx.truncated ? ' · 已截断' : '') }),
-        h('span', { class: 'item-meta' }, h('span', { text: '来源：' }), h('span', { text: (ctx.sources || []).join('、') || '—' }))
-      )
+    var headerLeft = h('div', { class: 'item-title-row' },
+      h('strong', { text: '上下文引用' }),
+      h('span', { class: 'badge ' + (ctx.truncated ? 'warn' : 'muted'), text: items.length + ' 条 · ' + (ctx.chars || 0) + ' 字符' + (ctx.truncated ? ' · 已截断' : '') }),
+      h('span', { class: 'item-meta' }, h('span', { text: '来源：' }), h('span', { text: (ctx.sources || []).join('、') || '—' }))
     );
+    var box = h('div', { class: 'agent-context-meta' });
     if (items.length) {
-      var chips = h('div', { class: 'agent-tool-calls agent-context-refs' });
-      items.forEach(function (item) {
-        chips.appendChild(h('span', { class: 'agent-tool-tag agent-citation', title: item.title + ' · 片段 ' + item.snippetChars + ' 字符只发给模型', text: item.ref + ' · ' + item.title }));
+      var copyBtn = h('button', { class: 'btn btn-sm ghost', type: 'button', text: '复制引用' });
+      copyBtn.addEventListener('click', function () {
+        var lines = items.map(function (item) {
+          return item.ref + ' · ' + item.title + ' · 片段 ' + item.snippetChars + ' 字符';
+        });
+        copyText(lines.join('\n'), copyBtn);
       });
-      box.appendChild(chips);
+      box.appendChild(h('div', { class: 'agent-context-head' }, headerLeft, copyBtn));
+      var list = h('div', { class: 'agent-context-list' });
+      items.forEach(function (item) {
+        list.appendChild(h('div', { class: 'agent-context-item' },
+          h('div', { class: 'agent-context-item-head' },
+            h('span', { class: 'badge muted', text: contextSourceLabel(item.source) }),
+            h('code', { class: 'mono agent-citation', text: item.ref }),
+            h('span', { class: 'agent-context-title', text: item.title })
+          ),
+          h('div', { class: 'item-meta agent-context-item-meta' },
+            h('span', { text: '片段 ' + item.snippetChars + ' 字符' }),
+            h('span', { class: 'mono', title: item.snippetSha256 || '', text: 'sha256 ' + String(item.snippetSha256 || '').slice(0, 12) + '…' }),
+            h('span', { class: 'mono', title: item.ref, text: item.source })
+          )
+        ));
+      });
+      box.appendChild(list);
     } else {
+      box.appendChild(headerLeft);
       box.appendChild(h('p', { class: 'help', text: '本次运行未检索到匹配的上下文片段。' }));
+    }
+    if (items.length || ctx.sources && ctx.sources.length) {
+      box.appendChild(h('div', { class: 'item-meta agent-context-meta-foot' },
+        h('span', { class: 'mono', title: ctx.digest || '', text: 'digest ' + String(ctx.digest || '').slice(0, 12) + '…' }),
+        h('span', { text: '装配于 ' + formatTimestamp(ctx.assembledAtMs) })
+      ));
     }
     return box;
   }
@@ -5886,7 +6021,40 @@
     return card;
   }
 
-  function renderAgentRunHistory(conv, lastRun) {
+  function renderAgentRunDetail(run, lastRun) {
+    if (!run) return null;
+    var info = agentRunStatusInfo(run.status);
+    var isLatest = Boolean(lastRun && run.runId === lastRun.runId);
+    var metaRow = h('div', { class: 'item-meta agent-run-meta' },
+      h('span', { text: '开始时间' + ' ' + formatTimestamp(run.startedAtMs) }),
+      run.finishedAtMs ? h('span', { text: '完成时间' + ' ' + formatTimestamp(run.finishedAtMs) }) : null,
+      run.finishedAtMs ? h('span', { text: '耗时 ' + formatRunDuration(run.startedAtMs, run.finishedAtMs) }) : null,
+      h('span', { text: '模型调用 ' + (run.turns || 0) + ' 次' })
+    );
+    var usage = run.usage || {};
+    var tokenRow = (usage.totalTokens || usage.promptTokens || usage.completionTokens)
+      ? h('div', { class: 'item-meta agent-run-meta' },
+          h('span', { text: '输入 ' + (usage.promptTokens || 0) + ' · 输出 ' + (usage.completionTokens || 0) + ' · 总计 ' + (usage.totalTokens || 0) + ' Token' })
+        )
+      : null;
+    var detail = h('div', { class: 'agent-run-detail' },
+      h('div', { class: 'item-title-row' },
+        h('strong', { text: '运行详情' }),
+        h('span', { class: 'mono', text: run.runId }),
+        h('span', { class: 'badge ' + info[1], text: info[0] }),
+        isLatest ? h('span', { class: 'badge muted', text: '最近运行' }) : h('span', { class: 'badge accent', text: '历史运行' }),
+        run.retriedFrom ? h('span', { class: 'item-meta', text: '重试自 ' + run.retriedFrom }) : null
+      ),
+      metaRow,
+      tokenRow
+    );
+    if (run.error) {
+      detail.appendChild(h('div', { class: 'notice error', text: '运行失败 · ' + run.error + (run.errorMessage ? '：' + run.errorMessage : '') }));
+    }
+    return detail;
+  }
+
+  function renderAgentRunHistory(conv, lastRun, focusedRun) {
     var runs = (conv.runs || []).slice().reverse();
     if (!runs.length) return null;
     var box = h('div', { class: 'agent-run-history' },
@@ -5899,7 +6067,11 @@
     runs.forEach(function (run) {
       var info = agentRunStatusInfo(run.status);
       var isLatest = Boolean(lastRun && run.runId === lastRun.runId);
+      var isViewing = Boolean(focusedRun && run.runId === focusedRun.runId);
       var actions = [];
+      if (!isViewing) {
+        actions.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '查看详情', onclick: function () { state.agentRunFocus = run.runId; render(); } }));
+      }
       if (isLatest && !state.agentBusy && (run.status === 'waiting_approval' || run.status === 'running')) {
         actions.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '取消运行', onclick: function () { cancelAgentRun(run.runId); } }));
       }
@@ -5909,14 +6081,19 @@
       var meta = [];
       if (run.turns) meta.push(run.turns + ' 次模型调用');
       if (run.usage && run.usage.totalTokens) meta.push('Token ' + run.usage.totalTokens);
+      if (run.finishedAtMs) {
+        var duration = formatRunDuration(run.startedAtMs, run.finishedAtMs);
+        if (duration) meta.push('耗时 ' + duration);
+      }
       if (run.retriedFrom) meta.push('重试自 ' + run.retriedFrom);
       if (run.context) meta.push('上下文 ' + ((run.context.items || []).length) + ' 条引用 · ' + (run.context.chars || 0) + ' 字符' + (run.context.truncated ? ' · 已截断' : ''));
       if (run.error) meta.push(run.error + (run.errorMessage ? '：' + run.errorMessage : ''));
-      list.appendChild(h('div', { class: 'item' },
+      list.appendChild(h('div', { class: 'item agent-run-item' + (isViewing ? ' is-selected' : '') },
         h('div', { class: 'item-body' },
           h('div', { class: 'item-title-row' },
             h('span', { class: 'mono', text: run.runId }),
             h('span', { class: 'badge ' + info[1], text: info[0] }),
+            isViewing ? h('span', { class: 'badge accent', text: '查看中' }) : null,
             h('span', { class: 'item-meta', text: formatTimestamp(run.startedAtMs) })
           ),
           meta.length ? h('p', { class: 'item-desc', text: meta.join(' · ') }) : null
@@ -5998,6 +6175,18 @@
     return card;
   }
 
+  function agentMessageHead(roleText, content) {
+    var head = h('div', { class: 'agent-msg-head' },
+      h('div', { class: 'agent-msg-role', text: roleText })
+    );
+    if (content) {
+      var copyBtn = h('button', { class: 'btn btn-sm ghost agent-msg-copy', type: 'button', title: '复制消息', text: '复制' });
+      copyBtn.addEventListener('click', function () { copyText(content, copyBtn); });
+      head.appendChild(copyBtn);
+    }
+    return head;
+  }
+
   function renderAgentMessages(conv) {
     var box = h('div', { class: 'agent-messages' });
     var messages = (conv && conv.messages) || [];
@@ -6008,12 +6197,12 @@
     messages.forEach(function (msg) {
       if (msg.role === 'user') {
         box.appendChild(h('div', { class: 'agent-msg user' },
-          h('div', { class: 'agent-msg-role', text: '你 · ' + formatTimestamp(msg.atMs) }),
+          agentMessageHead('你 · ' + formatTimestamp(msg.atMs), msg.content || ''),
           h('div', { class: 'agent-msg-text', text: msg.content || '' })
         ));
       } else if (msg.role === 'assistant') {
         var body = h('div', { class: 'agent-msg assistant' },
-          h('div', { class: 'agent-msg-role', text: 'Agent · ' + formatTimestamp(msg.atMs) })
+          agentMessageHead('Agent · ' + formatTimestamp(msg.atMs), msg.content || '')
         );
         if (msg.content) body.appendChild(h('div', { class: 'agent-msg-text', text: msg.content }));
         if (msg.toolCalls && msg.toolCalls.length) {
@@ -6025,10 +6214,11 @@
         }
         box.appendChild(body);
       } else if (msg.role === 'tool') {
-        var text = msg.content || '';
+        var fullText = msg.content || '';
+        var text = fullText;
         if (text.length > 1200) text = text.slice(0, 1200) + '\n…（已截断显示，完整结果保存在本机状态文件）';
         box.appendChild(h('div', { class: 'agent-msg tool' },
-          h('div', { class: 'agent-msg-role', text: '工具结果 · ' + (msg.toolName || 'tool') }),
+          agentMessageHead('工具结果 · ' + (msg.toolName || 'tool'), fullText),
           h('pre', { class: 'agent-tool-result', text: text })
         ));
       }
@@ -6249,27 +6439,64 @@
       ),
       h('p', { class: 'card-desc', text: '最多 ' + ((data.limits && data.limits.maxConversations) || 20) + ' 个对话；消息只保存在本机数据目录，不写审计正文。' })
     );
-    var convList = h('div', { class: 'agent-conv-list' });
-    if (!conversations.length) {
-      convList.appendChild(h('div', { class: 'empty', text: '暂无对话，点击「新建对话」开始。' }));
-    }
-    conversations.forEach(function (item) {
-      var info = agentRunStatusInfo(item.status);
-      var active = item.id === state.agentConvId;
-      convList.appendChild(h('div', { class: 'agent-conv' + (active ? ' is-active' : '') },
-        h('button', {
-          class: 'agent-conv-body', type: 'button',
-          onclick: function () { selectAgentConversation(item.id); }
-        },
-          h('span', { class: 'agent-conv-title', text: item.title || item.id }),
-          h('span', { class: 'agent-conv-meta', text: item.messageCount + ' 条消息 · ' + info[0] })
-        ),
-        h('button', {
-          class: 'icon-btn', type: 'button', title: '删除对话', 'aria-label': '删除对话', text: '×',
-          onclick: function () { deleteAgentConversation(item.id); }
-        })
-      ));
+    var searchInput = h('input', { class: 'input agent-conv-search', id: 'agent-conv-search', type: 'search', placeholder: '搜索对话标题或 ID…', 'aria-label': '搜索对话标题或 ID…', autocomplete: 'off', spellcheck: 'false' });
+    searchInput.value = state.agentSearch || '';
+    var statusSelect = h('select', { class: 'select agent-conv-status', id: 'agent-conv-status', 'aria-label': '按状态筛选' });
+    [
+      ['all', '全部状态'], ['running', '运行中'], ['waiting_approval', '等待工具审批'],
+      ['completed', '已完成'], ['failed', '失败'], ['cancelled', '已取消'], ['idle', '空闲']
+    ].forEach(function (entry) {
+      var opt = h('option', { value: entry[0], text: entry[1] });
+      if (entry[0] === (state.agentStatusFilter || 'all')) opt.selected = true;
+      statusSelect.appendChild(opt);
     });
+    var convSummary = h('p', { class: 'agent-conv-summary' });
+    var convList = h('div', { class: 'agent-conv-list' });
+    function drawAgentConvList() {
+      clear(convList);
+      var filtered = filterAgentConversations(conversations, state.agentSearch, state.agentStatusFilter);
+      convSummary.textContent = '显示 ' + filtered.length + ' / ' + conversations.length + ' 个对话';
+      if (!filtered.length) {
+        var empty = h('div', { class: 'empty agent-conv-empty', text: conversations.length ? '没有匹配的对话，试试其他关键词或清除筛选。' : '暂无对话，点击「新建对话」开始。' });
+        if (conversations.length) {
+          empty.appendChild(h('div', { class: 'agent-conv-empty-actions' },
+            h('button', { class: 'btn btn-sm', type: 'button', text: '清除筛选', onclick: clearAgentConvFilters })
+          ));
+        }
+        convList.appendChild(empty);
+        return;
+      }
+      filtered.forEach(function (item) {
+        var info = agentRunStatusInfo(item.status);
+        var active = item.id === state.agentConvId;
+        convList.appendChild(h('div', { class: 'agent-conv' + (active ? ' is-active' : '') },
+          h('button', {
+            class: 'agent-conv-body', type: 'button',
+            onclick: function () { selectAgentConversation(item.id); }
+          },
+            h('span', { class: 'agent-conv-title', text: item.title || item.id }),
+            h('span', { class: 'agent-conv-meta', text: item.messageCount + ' 条消息 · ' + info[0] })
+          ),
+          h('button', {
+            class: 'icon-btn', type: 'button', title: '删除对话', 'aria-label': '删除对话', text: '×',
+            onclick: function () { deleteAgentConversation(item.id); }
+          })
+        ));
+      });
+    }
+    function clearAgentConvFilters() {
+      state.agentSearch = '';
+      state.agentStatusFilter = 'all';
+      searchInput.value = '';
+      statusSelect.value = 'all';
+      drawAgentConvList();
+      searchInput.focus();
+    }
+    searchInput.addEventListener('input', function () { state.agentSearch = searchInput.value; drawAgentConvList(); });
+    statusSelect.addEventListener('change', function () { state.agentStatusFilter = statusSelect.value || 'all'; drawAgentConvList(); });
+    side.appendChild(h('div', { class: 'agent-conv-toolbar' }, searchInput, statusSelect));
+    side.appendChild(convSummary);
+    drawAgentConvList();
     side.appendChild(convList);
     side.appendChild(h('div', { class: 'card-foot' },
       h('span', { class: 'saved-note', text: '可用工具 ' + tools.length + ' 个' }),
@@ -6292,20 +6519,51 @@
     } else {
       var runs = conv.runs || [];
       var lastRun = runs.length ? runs[runs.length - 1] : null;
+      var focusedRun = resolveAgentFocusedRun(conv, lastRun);
       var info2 = agentRunStatusInfo(lastRun ? lastRun.status : 'idle');
-      main.appendChild(h('div', { class: 'card-head' },
-        h('div', null,
-          h('h2', { class: 'card-title', text: conv.title || conv.id }),
+      var headLeft = null;
+      if (state.agentRenaming) {
+        var renameInput = h('input', {
+          class: 'input agent-rename-input', id: 'agent-rename-input', type: 'text', maxlength: '40',
+          placeholder: '输入对话标题', autocomplete: 'off', 'aria-label': '重命名'
+        });
+        renameInput.value = state.agentRenameDraft || '';
+        renameInput.addEventListener('input', function () { state.agentRenameDraft = renameInput.value; });
+        renameInput.addEventListener('keydown', function (event) {
+          if (event.key === 'Escape') {
+            event.preventDefault();
+            cancelAgentRename();
+          }
+        });
+        headLeft = h('div', null,
+          h('form', {
+            class: 'agent-rename-form',
+            onsubmit: function (event) { event.preventDefault(); renameAgentConversation(); }
+          },
+            renameInput,
+            h('button', { class: 'btn primary btn-sm', type: 'submit', text: '保存', disabled: state.agentBusy }),
+            h('button', { class: 'btn btn-sm ghost', type: 'button', text: '取消', disabled: state.agentBusy, onclick: cancelAgentRename })
+          ),
           h('p', { class: 'card-desc', text: conv.id + ' · ' + formatTimestamp(conv.updatedAtMs) })
-        ),
-        h('span', { class: 'badge ' + info2[1], text: info2[0] })
-      ));
-      if (lastRun && lastRun.status === 'completed') {
-        var usage = lastRun.usage || {};
-        main.appendChild(h('p', { class: 'help', text: '最近运行 ' + lastRun.runId + '：' + lastRun.turns + ' 次模型调用 · Token ' + (usage.totalTokens || 0) }));
+        );
+      } else {
+        headLeft = h('div', null,
+          h('h2', { class: 'card-title', text: conv.title || conv.id }),
+          h('p', { class: 'card-desc', text: conv.id + ' · ' + formatTimestamp(conv.updatedAtMs) + ' · ' + ((conv.messages || []).length) + ' 条消息' })
+        );
       }
-      var contextMeta = renderAgentContextMeta(lastRun);
-      if (contextMeta) main.appendChild(contextMeta);
+      main.appendChild(h('div', { class: 'card-head' },
+        headLeft,
+        h('div', { class: 'agent-main-actions' },
+          h('span', { class: 'badge ' + info2[1], text: info2[0] }),
+          state.agentRenaming ? null : h('button', {
+            class: 'btn btn-sm ghost', type: 'button', text: '重命名',
+            disabled: state.agentBusy || !conv, onclick: startAgentRename
+          })
+        )
+      ));
+      if (focusedRun) main.appendChild(renderAgentRunDetail(focusedRun, lastRun));
+      main.appendChild(renderAgentContextMeta(focusedRun));
       main.appendChild(renderAgentMessages(conv));
       var streaming = (state.agentStreaming && state.agentStreaming.conversationId === conv.id) ? state.agentStreaming : null;
       if (streaming) {
@@ -6324,7 +6582,7 @@
       }
       var runState = renderAgentRunState(conv);
       if (runState) main.appendChild(runState);
-      var runHistory = renderAgentRunHistory(conv, lastRun);
+      var runHistory = renderAgentRunHistory(conv, lastRun, focusedRun);
       if (runHistory) main.appendChild(runHistory);
       if (lastRun && lastRun.status === 'running') {
         main.appendChild(h('div', { class: 'notice', text: '模型响应中…' }));

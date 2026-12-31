@@ -2231,6 +2231,11 @@ mod tests {
             ".agent-citation",
             ".agent-streaming",
             ".agent-msg.is-streaming",
+            ".agent-conv-toolbar",
+            ".agent-msg-copy",
+            ".agent-rename-form",
+            ".agent-run-detail",
+            ".agent-context-list",
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
@@ -2292,6 +2297,15 @@ mod tests {
             "?stream=1",
             "取消生成",
             "正在生成…",
+            "filterAgentConversations",
+            "renameAgentConversation",
+            "/rename",
+            "agent-msg-copy",
+            "agentRunFocus",
+            "renderAgentRunDetail",
+            "agent-rename-input",
+            "agent-conv-search",
+            "agent-conv-status",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2349,6 +2363,18 @@ mod tests {
             "'正在生成…': 'Generating…'",
             "'取消生成': 'Cancel generation'",
             "'流式响应失败': 'Streaming response failed'",
+            "'搜索对话标题或 ID…': 'Search conversation title or ID…'",
+            "'全部状态': 'All statuses'",
+            "'显示 {shown} / {total} 个对话': 'Showing {shown} of {total} conversations'",
+            "'重命名': 'Rename'",
+            "'对话已重命名': 'Conversation renamed'",
+            "'复制引用': 'Copy citations'",
+            "'片段 {n} 字符': 'Snippet {n} chars'",
+            "'运行详情': 'Run details'",
+            "'查看详情': 'View details'",
+            "'查看中': 'Viewing'",
+            "'模型调用 {n} 次': 'Model calls: {n}'",
+            "'输入 {p} · 输出 {c} · 总计 {t} Token': 'Prompt {p} · Completion {c} · Total {t} tokens'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }
