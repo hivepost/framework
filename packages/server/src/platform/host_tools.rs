@@ -135,6 +135,31 @@ fn tool_defs() -> Vec<HostToolDef> {
                 }
             }),
         },
+        HostToolDef {
+            action_id: "context-search",
+            title: "检索站点上下文",
+            purpose: "只读检索已启用的站点上下文来源（已发布内容 / 媒体元数据 / 系统提醒），返回带来源引用的脱敏片段；不修改数据，需先在 Agent 页启用上下文来源。",
+            input: json!({
+                "type": "object",
+                "properties": {
+                    "query": { "type": "string", "minLength": 1, "maxLength": 200 },
+                    "source": { "type": "string", "enum": ["content", "media", "notices"] },
+                    "limit": { "type": "integer", "minimum": 1, "maximum": 8 }
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }),
+            output: json!({
+                "type": "object",
+                "required": ["query", "sources", "items", "truncated"],
+                "properties": {
+                    "query": { "type": "string" },
+                    "sources": { "type": "array" },
+                    "items": { "type": "array" },
+                    "truncated": { "type": "boolean" }
+                }
+            }),
+        },
     ]
 }
 
@@ -669,6 +694,9 @@ async fn run_tool(
             .list_accounts_unchecked()
             .await
             .map_err(auth_error),
+        "context-search" => super::agent_context::tool_search(state, &input)
+            .await
+            .map_err(|error| HostToolError::new(error.code, error.message)),
         other => Err(HostToolError::new(
             "capability.not-found",
             format!("宿主内置工具不存在：{other}"),

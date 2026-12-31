@@ -7,6 +7,7 @@
 //! - 控制台接口均在会话守卫与实例管理员校验之后：网关设置（密钥只写不回显）/测试、对话增删查、
 //!   发送消息驱动一轮运行、在工具审批/执行后继续运行。
 
+use super::agent_context;
 use super::auth::PlatformSession;
 use super::config::DatabaseConfig;
 use super::console;
@@ -66,6 +67,7 @@ pub fn routes() -> Router<PlatformWebState> {
         )
         .route("/api/console/agent/gateway/test", post(gateway_test))
         .route("/api/console/agent/policy", post(policy_update))
+        .route("/api/console/agent/context", post(context_update))
         .route(
             "/api/console/agent/conversations",
             post(conversation_create),
@@ -165,6 +167,9 @@ struct AgentRun {
     usage: RunUsage,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     retried_from: Option<String>,
+    /// 本次运行装配的站点上下文元信息（只含来源/引用/摘要，不含片段正文）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    context: Option<agent_context::RunContextMeta>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -182,6 +187,10 @@ struct AgentConversation {
 
 fn default_tool_policy() -> String {
     TOOL_POLICY_MANUAL.to_string()
+}
+
+fn default_context_max_chars() -> u32 {
+    agent_context::DEFAULT_MAX_CONTEXT_CHARS as u32
 }
 
 fn normalized_policy(raw: &str) -> &'static str {
@@ -202,6 +211,12 @@ struct AgentState {
     /// 工具审批策略：`manual`（默认，全部人工批准）| `auto-read-host`（仅宿主内置只读工具自动批准）。
     #[serde(default = "default_tool_policy")]
     tool_policy: String,
+    /// 站点上下文来源白名单（默认空：不装配上下文）；见 `agent_context::CONTEXT_SOURCES`。
+    #[serde(default)]
+    context_sources: Vec<String>,
+    /// 上下文装配字符上限（默认 4000，范围 500–8000）。
+    #[serde(default = "default_context_max_chars")]
+    context_max_chars: u32,
     #[serde(default)]
     conversations: Vec<AgentConversation>,
     #[serde(default)]
@@ -257,6 +272,9 @@ fn read_state_from_disk(path: &Path) -> AgentState {
         _ => AgentState::default(),
     };
     state.tool_policy = normalized_policy(&state.tool_policy).to_string();
+    state.context_sources = agent_context::normalize_stored_sources(state.context_sources);
+    state.context_max_chars =
+        agent_context::normalize_stored_max_chars(state.context_max_chars) as u32;
     state
 }
 
@@ -291,6 +309,13 @@ impl AgentStore {
 
     fn tool_policy_mode(&self) -> String {
         normalized_policy(&self.state.tool_policy).to_string()
+    }
+
+    fn context_config(&self) -> agent_context::ContextConfig {
+        agent_context::ContextConfig {
+            sources: self.state.context_sources.clone(),
+            max_chars: self.state.context_max_chars as usize,
+        }
     }
 
     fn save(&mut self) {
@@ -354,6 +379,17 @@ fn lock_store(state: &PlatformWebState) -> Result<MutexGuard<'_, AgentStore>, Re
     })?;
     guard.reload_if_changed();
     Ok(guard)
+}
+
+/// 供上下文检索模块读取当前上下文配置（不触发额外初始化）。
+pub(crate) fn context_config_for(
+    state: &PlatformWebState,
+) -> Result<agent_context::ContextConfig, String> {
+    let guard = state
+        .agent
+        .lock()
+        .map_err(|_| "Agent 状态锁不可用".to_string())?;
+    Ok(guard.context_config())
 }
 
 fn require_admin(session: &PlatformSession, message: &str) -> Result<(), Response> {
@@ -586,6 +622,29 @@ fn tool_defs(specs: &[ToolSpec]) -> Vec<Value> {
 }
 
 /* -------------------- 消息与工具结果转换 -------------------- */
+
+fn build_model_messages_with_context(
+    messages: &[AgentMessage],
+    context_block: Option<&str>,
+) -> Vec<Value> {
+    let mut out = Vec::with_capacity(messages.len() + usize::from(context_block.is_some()));
+    if let Some(block) = context_block {
+        out.push(json!({ "role": "system", "content": block }));
+    }
+    out.extend(build_model_messages(messages));
+    out
+}
+
+/// 读取最近一条用户消息作为上下文检索查询（不落审计、不写状态）。
+fn last_user_message(store: &AgentStore, conv_id: &str) -> Option<String> {
+    let conv_idx = store.conversation_index(conv_id)?;
+    store.state.conversations[conv_idx]
+        .messages
+        .iter()
+        .rev()
+        .find(|message| message.role == "user")
+        .map(|message| message.content.clone())
+}
 
 fn build_model_messages(messages: &[AgentMessage]) -> Vec<Value> {
     messages
@@ -1097,6 +1156,74 @@ async fn drive_run(
             return Ok(());
         }
     };
+    // 站点上下文装配（默认未启用来源时完全跳过，不改变既有行为）：
+    // 片段只临时放进本次模型请求的 system 消息，运行记录与控制台只保存引用元信息与摘要。
+    let query = {
+        let store = lock_store(state)?;
+        last_user_message(&store, conv_id).unwrap_or_default()
+    };
+    let context_config = {
+        let store = lock_store(state)?;
+        store.context_config()
+    };
+    let context_block = if context_config.sources.is_empty() {
+        None
+    } else {
+        match agent_context::assemble(state, &context_config, &query).await {
+            Ok(assembled) => {
+                let meta = assembled.meta;
+                {
+                    let mut store = lock_store(state)?;
+                    if let Some(conv_idx) = store.conversation_index(conv_id) {
+                        if let Some(run_idx) = store.run_index(conv_id, run_id) {
+                            store.state.conversations[conv_idx].runs[run_idx].context =
+                                Some(meta.clone());
+                            store.save();
+                        }
+                    }
+                }
+                let refs: Vec<String> = meta
+                    .items
+                    .iter()
+                    .map(|item| item.citation_ref.clone())
+                    .collect();
+                audit_run(
+                    state,
+                    actor,
+                    request_id,
+                    "agent.context.assemble",
+                    "success",
+                    Some("agent_run"),
+                    Some(run_id),
+                    json!({
+                        "conversationId": conv_id,
+                        "runId": run_id,
+                        "sources": meta.sources,
+                        "itemCount": meta.items.len(),
+                        "refs": refs,
+                        "chars": meta.chars,
+                        "truncated": meta.truncated,
+                        "digest": meta.digest,
+                    }),
+                )
+                .await;
+                assembled.block
+            }
+            Err(message) => {
+                fail_run_with_audit(
+                    state,
+                    actor,
+                    request_id,
+                    conv_id,
+                    run_id,
+                    "agent.context-unavailable",
+                    &message,
+                )
+                .await?;
+                return Ok(());
+            }
+        }
+    };
     loop {
         enum Snapshot {
             Done,
@@ -1160,7 +1287,7 @@ async fn drive_run(
             return Ok(());
         };
         let request = ChatRequest {
-            messages: build_model_messages(&messages),
+            messages: build_model_messages_with_context(&messages, context_block.as_deref()),
             tools: tool_defs(&specs),
         };
         let outcome =
@@ -1691,17 +1818,19 @@ async fn agent_view(
         }
     };
     let config = console::saved_model_gateway_config(&state.data_dir);
-    let (conversations, policy_mode, scheduled_tasks) = match lock_store(&state) {
+    let (conversations, policy_mode, scheduled_tasks, context_config) = match lock_store(&state) {
         Ok(store) => (
             conversation_summaries(&store),
             store.tool_policy_mode(),
             scheduled_tasks_view(&store, now_ms()),
+            store.context_config(),
         ),
         Err(response) => return response,
     };
     Json(json!({
         "gateway": model_gateway::settings_view(config.as_ref()),
         "toolPolicy": policy_view(&policy_mode),
+        "context": context_config.view(),
         "tools": tool_catalog_view(&specs),
         "conversations": conversations,
         "scheduledTasks": scheduled_tasks,
@@ -1713,6 +1842,7 @@ async fn agent_view(
             "maxScheduledTasks": MAX_SCHEDULED_TASKS,
             "minScheduledIntervalHours": MIN_SCHEDULED_INTERVAL_HOURS,
             "maxScheduledIntervalHours": MAX_SCHEDULED_INTERVAL_HOURS,
+            "maxContextChars": context_config.max_chars,
         },
     }))
     .into_response()
@@ -1918,6 +2048,70 @@ async fn policy_update(
     )
     .await;
     Json(policy_view(mode)).into_response()
+}
+
+/* -------------------- HTTP 处理：站点上下文配置 -------------------- */
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct ContextUpdateRequest {
+    sources: Vec<String>,
+    #[serde(default)]
+    max_chars: Option<u32>,
+}
+
+async fn context_update(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<ContextUpdateRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可配置 Agent 上下文来源")
+    {
+        return response;
+    }
+    let existing = {
+        let store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        store.context_config()
+    };
+    let max_chars = request
+        .max_chars
+        .map(|value| value as usize)
+        .unwrap_or(existing.max_chars);
+    let config = match agent_context::ContextConfig::from_request(request.sources, Some(max_chars))
+    {
+        Ok(config) => config,
+        Err(message) => return json_error(StatusCode::BAD_REQUEST, "agent.context", message),
+    };
+    {
+        let mut store = match lock_store(&state) {
+            Ok(store) => store,
+            Err(response) => return response,
+        };
+        store.state.schema = STATE_SCHEMA;
+        store.state.context_sources = config.sources.clone();
+        store.state.context_max_chars = config.max_chars as u32;
+        store.save();
+    }
+    audit_agent(
+        &state,
+        &session,
+        &request_ctx,
+        "agent.context.update",
+        "success",
+        Some("agent_context"),
+        Some("config"),
+        json!({
+            "sources": config.sources,
+            "sourceCount": config.sources.len(),
+            "maxChars": config.max_chars,
+        }),
+    )
+    .await;
+    Json(config.view()).into_response()
 }
 
 /* -------------------- HTTP 处理：对话与运行 -------------------- */
@@ -2178,6 +2372,7 @@ async fn conversation_send(
                 error_message: None,
                 usage: RunUsage::default(),
                 retried_from: None,
+                context: None,
             });
             while conv.runs.len() > MAX_RUNS_PER_CONVERSATION {
                 let removable = conv
@@ -2602,6 +2797,7 @@ async fn run_retry(
                 error_message: None,
                 usage: RunUsage::default(),
                 retried_from: Some(run_id.clone()),
+                context: None,
             });
             conv.updated_at_ms = now;
         }
@@ -3028,6 +3224,7 @@ async fn trigger_scheduled_task(
                 error_message: None,
                 usage: RunUsage::default(),
                 retried_from: None,
+                context: None,
             });
             conv.updated_at_ms = now;
             while conv.runs.len() > MAX_RUNS_PER_CONVERSATION {

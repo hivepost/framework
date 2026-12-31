@@ -5,6 +5,7 @@
 pub mod admin_plugins;
 pub mod agent;
 pub mod agent_bridge;
+pub mod agent_context;
 pub mod api_tokens;
 pub mod apps;
 pub mod auth;

@@ -2226,6 +2226,9 @@ mod tests {
             ".media-card.is-selected",
             ".theme-shot-wrap",
             ".theme-shot",
+            ".agent-context-sources",
+            ".agent-context-meta",
+            ".agent-citation",
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
@@ -2275,6 +2278,12 @@ mod tests {
             "X-HivePost-Signature",
             "api/integrations/v1/events",
             "integration-scopes",
+            "renderAgentContextCard",
+            "renderAgentContextMeta",
+            "saveAgentContext",
+            "agentContextFormFrom",
+            "/api/console/agent/context",
+            "host__context-search",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2325,6 +2334,10 @@ mod tests {
             "'发布插件事件': 'Publish plugin event'",
             "'事件已发布：{kind}': 'Event published: {kind}'",
             "'插件事件': 'Plugin event'",
+            "'站点上下文': 'Site context'",
+            "'保存上下文配置': 'Save context settings'",
+            "'上下文引用': 'Context citations'",
+            "'已选 {n} 个来源': 'Selected {n} sources'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

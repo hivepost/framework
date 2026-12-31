@@ -138,6 +138,7 @@
     agentBusy: false,
     agentTestResult: null,
     agentPolicyChoice: 'manual',
+    agentContextForm: null,
     agentSchedForm: null,
     agentBridge: null,
     agentBridgeForm: { name: '' },
@@ -343,6 +344,13 @@
       timeoutMs: String(cfg.timeoutMs || defaults.timeoutMs || 30000)
     };
   }
+  function agentContextFormFrom(context) {
+    var sources = (context && context.sources) || [];
+    return {
+      sources: sources.slice(),
+      maxChars: String((context && context.maxChars) || 4000)
+    };
+  }
   async function loadAgent() {
     var results = await Promise.all([
       api('GET', '/api/console/agent'),
@@ -353,6 +361,7 @@
     state.agentBridge = results[1];
     state.agentPolicyChoice = (data.toolPolicy && data.toolPolicy.mode) || 'manual';
     if (!state.agentGatewayForm) state.agentGatewayForm = agentGatewayFormFrom(data.gateway);
+    if (!state.agentContextForm) state.agentContextForm = agentContextFormFrom(data.context);
     if (!state.agentSchedForm) state.agentSchedForm = { title: '', prompt: '', intervalHours: '24', enabled: true };
     var list = (data && data.conversations) || [];
     if (!state.agentConvId && list.length) state.agentConvId = list[0].id;
@@ -438,6 +447,7 @@
       else if (route === 'agent') {
         state.agentError = '';
         state.agentGatewayForm = null;
+        state.agentContextForm = null;
         state.agentSchedForm = null;
         state.agentBridgeForm = { name: '' };
         state.agentBridgeToken = '';
@@ -5514,6 +5524,105 @@
     }
   }
 
+  async function saveAgentContext() {
+    if (state.agentBusy) return;
+    var form = state.agentContextForm || { sources: [], maxChars: '4000' };
+    var maxChars = parseInt(form.maxChars, 10);
+    if (!isFinite(maxChars)) maxChars = 4000;
+    state.agentBusy = true;
+    render();
+    try {
+      var view = await api('POST', '/api/console/agent/context', {
+        sources: form.sources.slice(),
+        maxChars: maxChars
+      });
+      if (state.agent) state.agent.context = view;
+      state.agentContextForm = agentContextFormFrom(view);
+      toast('上下文配置已保存', 'success');
+    } catch (err) {
+      toast((err && err.message) || '保存上下文配置失败', 'error');
+    }
+    state.agentBusy = false;
+    render();
+  }
+
+  function renderAgentContextCard() {
+    var data = state.agent || {};
+    var context = data.context || { sources: [], catalog: [], limits: {} };
+    var form = state.agentContextForm || agentContextFormFrom(context);
+    var catalog = context.catalog || [];
+    var limits = context.limits || {};
+    var card = h('section', { class: 'card agent-context-card' },
+      h('div', { class: 'card-head' },
+        h('div', null,
+          h('h2', { class: 'card-title', text: '站点上下文' }),
+          h('p', { class: 'card-desc', text: '为 Agent 运行装配可控、只读、脱敏的站点上下文：只检索勾选的来源，结果带来源引用并受字符上限约束；片段只发给模型，不写入对话、运行记录或审计（只保存来源、引用与摘要）。' })
+        ),
+        h('span', { class: 'badge ' + (form.sources.length ? 'ok' : 'muted'), text: form.sources.length ? ('已选 ' + form.sources.length + ' 个来源') : '未启用' })
+      )
+    );
+    var grid = h('div', { class: 'agent-context-sources' });
+    catalog.forEach(function (source) {
+      var inputId = 'agent-context-source-' + source.id;
+      var box = h('input', { type: 'checkbox', id: inputId });
+      box.checked = form.sources.indexOf(source.id) >= 0;
+      box.addEventListener('change', function () {
+        var idx = form.sources.indexOf(source.id);
+        if (box.checked && idx < 0) form.sources.push(source.id);
+        if (!box.checked && idx >= 0) form.sources.splice(idx, 1);
+        render();
+      });
+      grid.appendChild(h('label', { class: 'agent-context-source', for: inputId },
+        box,
+        h('span', { class: 'agent-context-source-body' },
+          h('strong', { text: source.title }),
+          h('span', { class: 'help', text: source.purpose }),
+          h('span', { class: 'help mono', text: source.citationPrefix })
+        )
+      ));
+    });
+    var maxInput = h('input', { class: 'input', id: 'agent-context-max-chars', type: 'number', min: String(limits.minMaxChars || 500), max: String(limits.maxMaxChars || 8000), step: '100' });
+    maxInput.value = form.maxChars || '';
+    maxInput.addEventListener('input', function () { form.maxChars = maxInput.value; });
+    card.appendChild(grid);
+    card.appendChild(h('div', { class: 'field-grid' },
+      h('div', { class: 'field' },
+        h('label', { for: 'agent-context-max-chars', text: '上下文长度上限（字符）' }),
+        maxInput,
+        h('span', { class: 'help', text: '范围 500–8000 字符，默认 4000；每次运行最多引用 8 条，单条片段最多 240 字符；超出按来源顺序截断并标记。' })
+      )
+    ));
+    card.appendChild(h('div', { class: 'card-foot' },
+      h('span', { class: 'saved-note', text: '模型也可调用宿主只读工具 host__context-search 按已启用来源检索（走统一能力面审批与审计）。' }),
+      h('span', { class: 'spacer' }),
+      h('button', { class: 'btn primary btn-sm', type: 'button', id: 'agent-context-save', text: '保存上下文配置', disabled: state.agentBusy, onclick: saveAgentContext })
+    ));
+    return card;
+  }
+
+  function renderAgentContextMeta(run) {
+    var ctx = run && run.context;
+    if (!ctx) return null;
+    var items = ctx.items || [];
+    var box = h('div', { class: 'agent-context-meta' },
+      h('div', { class: 'item-title-row' },
+        h('strong', { text: '上下文引用' }),
+        h('span', { class: 'badge ' + (ctx.truncated ? 'warn' : 'muted'), text: items.length + ' 条 · ' + (ctx.chars || 0) + ' 字符' + (ctx.truncated ? ' · 已截断' : '') }),
+        h('span', { class: 'item-meta' }, h('span', { text: '来源：' }), h('span', { text: (ctx.sources || []).join('、') || '—' }))
+      )
+    );
+    if (items.length) {
+      var chips = h('div', { class: 'agent-tool-calls agent-context-refs' });
+      items.forEach(function (item) {
+        chips.appendChild(h('span', { class: 'agent-tool-tag agent-citation', title: item.title + ' · 片段 ' + item.snippetChars + ' 字符只发给模型', text: item.ref + ' · ' + item.title }));
+      });
+      box.appendChild(chips);
+    } else {
+      box.appendChild(h('p', { class: 'help', text: '本次运行未检索到匹配的上下文片段。' }));
+    }
+    return box;
+  }
+
   function renderAgentPolicyCard() {
     var data = state.agent;
     var policy = (data && data.toolPolicy) || { mode: 'manual', modes: [], autoApprovedTools: [] };
@@ -5674,6 +5783,7 @@
       if (run.turns) meta.push(run.turns + ' 次模型调用');
       if (run.usage && run.usage.totalTokens) meta.push('Token ' + run.usage.totalTokens);
       if (run.retriedFrom) meta.push('重试自 ' + run.retriedFrom);
+      if (run.context) meta.push('上下文 ' + ((run.context.items || []).length) + ' 条引用 · ' + (run.context.chars || 0) + ' 字符' + (run.context.truncated ? ' · 已截断' : ''));
       if (run.error) meta.push(run.error + (run.errorMessage ? '：' + run.errorMessage : ''));
       list.appendChild(h('div', { class: 'item' },
         h('div', { class: 'item-body' },
@@ -5999,6 +6109,7 @@
     if (noticesCard) wrap.appendChild(noticesCard);
     wrap.appendChild(renderAgentGatewayCard());
     wrap.appendChild(renderAgentPolicyCard());
+    wrap.appendChild(renderAgentContextCard());
     wrap.appendChild(renderAgentScheduledCard());
     wrap.appendChild(renderAgentBridgeCard());
 
@@ -6066,6 +6177,8 @@
         var usage = lastRun.usage || {};
         main.appendChild(h('p', { class: 'help', text: '最近运行 ' + lastRun.runId + '：' + lastRun.turns + ' 次模型调用 · Token ' + (usage.totalTokens || 0) }));
       }
+      var contextMeta = renderAgentContextMeta(lastRun);
+      if (contextMeta) main.appendChild(contextMeta);
       main.appendChild(renderAgentMessages(conv));
       var runState = renderAgentRunState(conv);
       if (runState) main.appendChild(runState);
