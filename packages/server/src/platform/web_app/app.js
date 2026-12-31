@@ -750,7 +750,7 @@
         className: "panel",
         hidden: true,
       });
-      appRoot.appendChild(h("h1", { text: BRAND + " 账户设置" }));
+      appRoot.appendChild(h("h1", {}, BRAND + " ", h("span", { text: "账户设置" })));
       appRoot.appendChild(elements.viewNav);
       appRoot.appendChild(elements.statusBar);
       appRoot.appendChild(elements.status);
@@ -963,7 +963,7 @@
     elements.vaultBody.appendChild(elements.recoveryWizardPanel);
     elements.vaultPanel.appendChild(elements.vaultIntro);
     elements.vaultPanel.appendChild(elements.vaultBody);
-    appRoot.appendChild(h("h1", { text: BRAND + " 工作区" }));
+    appRoot.appendChild(h("h1", {}, BRAND + " ", h("span", { text: "工作区" })));
     appRoot.appendChild(elements.viewNav);
     appRoot.appendChild(elements.statusBar);
     appRoot.appendChild(elements.status);

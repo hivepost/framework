@@ -417,6 +417,7 @@
     '备份': 'Backup',
     '账号与安全': 'Account & security',
     '账户设置': 'Account settings',
+    '控制台': 'Console',
     '进入工作区': 'Open workspace',
     '我的个人空间': 'My public space',
     '返回工作区': 'Back to workspace',
@@ -2285,6 +2286,7 @@
   var TITLE_MAP = [
     [' 控制台', ' Console'],
     [' 工作区', ' Workspace'],
+    [' 账户设置', ' Account settings'],
     ['登录 · ', 'Sign in · '],
     ['安装 · ', 'Install · ']
   ];
