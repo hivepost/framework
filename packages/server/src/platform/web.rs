@@ -357,6 +357,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::console::routes())
         .merge(super::content::console_routes())
         .merge(super::content::studio_routes())
+        .merge(super::media::studio_routes())
         .merge(super::media::console_routes())
         .merge(super::workspace_e2ee_http::routes())
         .merge(super::admin_plugins::routes())
@@ -754,9 +755,13 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
     {
         return true;
     }
-    // 媒体上传路由接受原始 binary 字节（服务端按魔数嗅探 MIME；仍需会话 + 实例管理员 + CSRF）。
+    // 媒体上传路由接受原始 binary 字节（服务端按魔数嗅探 MIME；仍需会话 + CSRF；
+    // 控制台接口仅实例管理员，创作台接口归属上传账号且只做图片上传）。
     if *request.method() == Method::POST
-        && request.uri().path() == "/api/console/content/media/upload"
+        && matches!(
+            request.uri().path(),
+            "/api/console/content/media/upload" | "/api/studio/content/media/upload"
+        )
         && content_type.is_some_and(|value| {
             value
                 .split(';')
@@ -2273,11 +2278,19 @@ mod tests {
         for marker in [
             "/api/studio/content",
             "/api/studio/content/entries",
+            "/api/studio/content/preview",
+            "/api/studio/content/media/upload",
             "studio-entry-form",
             "studio-entry-list",
             "studio-new-entry",
             "studio-save-draft",
             "studio-publish",
+            "studio-blocks",
+            "studio-add-block",
+            "studio-preview",
+            "studio-featured",
+            "studio-media-picker",
+            "studio-media-grid",
             "/api/auth/me",
         ] {
             assert!(STUDIO_JS.contains(marker), "studio.js 缺少 {marker}");
@@ -2287,6 +2300,10 @@ mod tests {
             ".studio-row",
             ".studio-editor",
             ".studio-badge",
+            ".studio-block",
+            ".studio-preview-doc",
+            ".studio-media-grid",
+            ".studio-modal",
         ] {
             assert!(STUDIO_CSS.contains(marker), "studio.css 缺少 {marker}");
         }
@@ -2662,6 +2679,10 @@ mod tests {
             "'校验通过，共 {n} 个区块': 'Validated: {n} blocks'",
             "'校验未通过，共 {n} 个问题': 'Validation failed: {n} issues'",
             "'插件自定义块': 'Plugin custom blocks'",
+            "'上传图片': 'Upload image'",
+            "'选择封面图': 'Choose featured image'",
+            "'媒体库暂无图片，可在上方上传。': 'No images in the library yet. Upload one above.'",
+            "'按文件名或 alt 搜索图片…': 'Search images by filename or alt…'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

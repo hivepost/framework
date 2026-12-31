@@ -15,6 +15,23 @@
     archived: "已归档",
   };
 
+  var CORE_BLOCKS = [
+    { type: "paragraph", label: "段落" },
+    { type: "heading", label: "标题" },
+    { type: "list", label: "列表" },
+    { type: "quote", label: "引用" },
+    { type: "code", label: "代码块" },
+    { type: "image", label: "图片" },
+    { type: "note", label: "提示框" },
+  ];
+
+  var EMPTY_PREVIEW = {
+    statusText: "",
+    issues: [],
+    html: "",
+    valid: null,
+  };
+
   var state = {
     session: {
       accountId: "",
@@ -25,6 +42,8 @@
     types: [],
     terms: [],
     entries: [],
+    mediaImages: [],
+    pluginBlocks: [],
     filters: { type: "", status: "", q: "" },
     loading: false,
     saving: false,
@@ -34,6 +53,12 @@
     editingId: null,
     editingStatus: "draft",
     draft: null,
+    preview: {
+      statusText: "",
+      issues: [],
+      html: "",
+      valid: null,
+    },
   };
   var elements = {};
 
@@ -119,14 +144,26 @@
       "content.slug": "slug 只能包含小写字母、数字与单连字符（1–80 字符）",
       "content.title": "标题不能为空或超过长度限制",
       "content.fields": "自定义字段校验未通过，请检查必填与类型",
-      "content.body": "正文格式校验未通过，请检查标记语法",
+      "content.body": "正文区块校验未通过，请检查区块内容",
+      "content.media": "图片不存在或不是图片类型，请重新选择图片",
+      "content.media-type": "仅支持 PNG / JPEG / WebP / GIF 图片",
+      "content.media-size": "图片不能超过 8 MiB",
+      "content.media-quota": "媒体库配额不足，无法继续上传",
+      "content.media-empty": "图片文件内容为空",
+      "content.media-invalid": "图片参数不合法",
       "content.term": "分类/标签选择不合法",
       "content.not-found": "内容不存在或不属于当前账号",
       "content.type": "内容类型不存在或不合法",
       "content.status": "内容状态不合法",
       "content.request": "请求格式不合法",
     };
-    if (code === "content.fields" && error && error.message) return error.message;
+    if (
+      (code === "content.fields" || code === "content.body" || code === "content.media-invalid") &&
+      error &&
+      error.message
+    ) {
+      return error.message;
+    }
     if (map[code]) return map[code];
     if (error && error.message) return error.message;
     return "请求失败，请稍后重试";
@@ -163,6 +200,35 @@
 
   function apiWrite(method, path, body) {
     return request(method, path, body, true);
+  }
+
+  async function uploadStudioMedia(file) {
+    var params = new URLSearchParams();
+    params.set("filename", (file && file.name) || "image");
+    var headers = {
+      Accept: "application/json",
+      "Content-Type": "application/octet-stream",
+    };
+    if (state.session.csrfToken) headers["X-Hivepost-CSRF"] = state.session.csrfToken;
+    var response = await fetch("/api/studio/content/media/upload?" + params.toString(), {
+      method: "POST",
+      credentials: "same-origin",
+      headers: headers,
+      body: file,
+    });
+    var data = null;
+    try {
+      data = await response.json();
+    } catch (_) {
+      data = null;
+    }
+    if (!response.ok) {
+      var error = new Error((data && data.error) || "上传失败（HTTP " + response.status + "）");
+      error.code = (data && data.code) || "";
+      error.status = response.status;
+      throw error;
+    }
+    return data || {};
   }
 
   function typesForSelect() {
@@ -203,6 +269,8 @@
       state.types = data.types || [];
       state.terms = data.terms || [];
       state.entries = (data.entries && data.entries.items) || [];
+      state.mediaImages = data.mediaImages || [];
+      state.pluginBlocks = data.pluginBlocks || [];
       state.error = "";
     } catch (error) {
       if (error.status === 401) {
@@ -558,6 +626,344 @@
     return h("div", { className: "studio-field" }, label, input);
   }
 
+  function cloneBlocks(raw) {
+    if (!Array.isArray(raw)) return [];
+    try {
+      return JSON.parse(JSON.stringify(raw));
+    } catch (_) {
+      return [];
+    }
+  }
+
+  function findMediaBySha(sha) {
+    if (!sha) return null;
+    for (var i = 0; i < state.mediaImages.length; i += 1) {
+      if (state.mediaImages[i].sha256 === sha) return state.mediaImages[i];
+    }
+    return null;
+  }
+
+  function findMediaById(id) {
+    if (!id) return null;
+    for (var i = 0; i < state.mediaImages.length; i += 1) {
+      if (state.mediaImages[i].id === id) return state.mediaImages[i];
+    }
+    return null;
+  }
+
+  function addMediaImage(asset) {
+    if (!asset || !asset.sha256) return;
+    state.mediaImages = state.mediaImages.filter(function (item) {
+      return item.sha256 !== asset.sha256;
+    });
+    state.mediaImages.unshift({
+      id: asset.id || "",
+      sha256: asset.sha256,
+      filename: asset.filename || "",
+      mime: asset.mime || "image/*",
+      width: asset.width || null,
+      height: asset.height || null,
+      alt: asset.alt || "",
+      variants: asset.variants || [],
+      url: asset.url || "/media/" + asset.sha256,
+    });
+  }
+
+  function blockSha(block) {
+    if (!block) return "";
+    if (typeof block.sha256 === "string" && block.sha256) return block.sha256;
+    if (typeof block.src === "string") {
+      var match = /^\/media\/([a-f0-9]{64})$/.exec(block.src);
+      if (match) return match[1];
+    }
+    return "";
+  }
+
+  function normalizeBlockForEdit(raw) {
+    if (!raw || typeof raw !== "object") return null;
+    var copy;
+    try {
+      copy = JSON.parse(JSON.stringify(raw));
+    } catch (_) {
+      return null;
+    }
+    if (typeof copy.type !== "string") copy.type = "";
+    if (copy.type === "image") {
+      var sha = blockSha(copy);
+      delete copy.src;
+      delete copy.srcset;
+      delete copy.sizes;
+      delete copy.width;
+      delete copy.height;
+      copy.sha256 = sha || (typeof copy.sha256 === "string" ? copy.sha256 : "");
+      if (typeof copy.alt !== "string") copy.alt = "";
+    } else if (copy.type === "heading") {
+      copy.level = copy.level === 3 ? 3 : 2;
+      if (typeof copy.text !== "string") copy.text = "";
+    } else if (copy.type === "list") {
+      copy.ordered = Boolean(copy.ordered);
+      copy.items = Array.isArray(copy.items)
+        ? copy.items.map(function (item) {
+            return typeof item === "string" ? item : String(item);
+          })
+        : [];
+    } else if (copy.type === "code") {
+      if (typeof copy.text !== "string") copy.text = "";
+      if (typeof copy.language !== "string") delete copy.language;
+    } else if (copy.type === "paragraph" || copy.type === "quote" || copy.type === "note") {
+      if (typeof copy.text !== "string") copy.text = "";
+    }
+    if (!copy.schemaVersion) copy.schemaVersion = 1;
+    return copy;
+  }
+
+  function createBlock(type) {
+    if (type === "heading") return { type: "heading", schemaVersion: 1, level: 2, text: "" };
+    if (type === "list") return { type: "list", schemaVersion: 1, ordered: false, items: [] };
+    if (type === "quote") return { type: "quote", schemaVersion: 1, text: "" };
+    if (type === "code") return { type: "code", schemaVersion: 1, language: "", text: "" };
+    if (type === "note") return { type: "note", schemaVersion: 1, text: "" };
+    if (type === "image") return { type: "image", schemaVersion: 1, sha256: "", alt: "" };
+    if (type.indexOf("plugin/") === 0) return { type: type, schemaVersion: 1 };
+    return { type: "paragraph", schemaVersion: 1, text: "" };
+  }
+
+  function findPluginBlockDef(type) {
+    for (var i = 0; i < state.pluginBlocks.length; i += 1) {
+      if (state.pluginBlocks[i].key === type) return state.pluginBlocks[i];
+    }
+    return null;
+  }
+
+  function blockLabel(type) {
+    for (var i = 0; i < CORE_BLOCKS.length; i += 1) {
+      if (CORE_BLOCKS[i].type === type) return CORE_BLOCKS[i].label;
+    }
+    var pluginDef = findPluginBlockDef(type);
+    if (pluginDef) return pluginDef.title + "（" + pluginDef.key + "）";
+    return type || "未知区块";
+  }
+
+  function openMediaPicker(options) {
+    options = options || {};
+    var selectedSha = options.selectedSha || "";
+    var selectedId = options.selectedId || "";
+    var search = "";
+    var uploading = false;
+    var errorMessage = "";
+    var backdrop = h("div", {
+      className: "studio-modal-backdrop",
+      id: "studio-media-picker",
+      role: "presentation",
+    });
+    var dialog = h("div", {
+      className: "studio-modal",
+      role: "dialog",
+      "aria-modal": "true",
+      "aria-label": options.title || "选择图片",
+    });
+    backdrop.appendChild(dialog);
+    function close() {
+      document.removeEventListener("keydown", onKey);
+      if (backdrop.parentNode) backdrop.parentNode.removeChild(backdrop);
+    }
+    function onKey(event) {
+      if (event.key === "Escape") {
+        event.preventDefault();
+        close();
+      }
+    }
+    document.addEventListener("keydown", onKey);
+    backdrop.addEventListener("mousedown", function (event) {
+      if (event.target === backdrop) close();
+    });
+
+    var errorLine = h("p", {
+      className: "studio-error studio-modal-error",
+      id: "studio-media-error",
+      role: "alert",
+      text: errorMessage,
+    });
+    function setModalError(message) {
+      errorMessage = message || "";
+      errorLine.textContent = errorMessage;
+    }
+    dialog.appendChild(
+      h(
+        "div",
+        { className: "studio-modal-head" },
+        h("h2", { text: options.title || "选择图片" }),
+        h("button", { type: "button", className: "studio-modal-close", text: "关闭", onclick: close })
+      )
+    );
+
+    var grid = h("div", { className: "studio-media-grid", id: "studio-media-grid" });
+    function renderGrid() {
+      clearNode(grid);
+      var keyword = search.trim().toLowerCase();
+      var items = state.mediaImages.filter(function (asset) {
+        if (!keyword) return true;
+        var haystack = [asset.filename || "", asset.alt || "", asset.sha256 || ""].join(" ").toLowerCase();
+        return haystack.indexOf(keyword) !== -1;
+      });
+      if (!items.length) {
+        grid.appendChild(
+          h("p", {
+            className: "studio-hint studio-media-empty",
+            id: "studio-media-empty",
+            text: state.mediaImages.length ? "没有找到匹配的图片。" : "媒体库暂无图片，可在上方上传。",
+          })
+        );
+        return;
+      }
+      items.forEach(function (asset) {
+        var isSelected =
+          (selectedId && asset.id === selectedId) ||
+          (selectedSha && asset.sha256 === selectedSha);
+        var button = h("button", {
+          type: "button",
+          className: "studio-media-item" + (isSelected ? " is-selected" : ""),
+          dataset: { sha: asset.sha256 || "", mediaId: asset.id || "" },
+          "aria-pressed": isSelected ? "true" : "false",
+        });
+        button.appendChild(
+          h("img", {
+            src: asset.url || "/media/" + asset.sha256,
+            alt: asset.alt || asset.filename || "",
+            loading: "lazy",
+          })
+        );
+        var meta = h("div", { className: "studio-media-item-meta" });
+        meta.appendChild(h("strong", { text: asset.filename || (asset.sha256 || "").slice(0, 12) }));
+        meta.appendChild(
+          h("span", {
+            text:
+              asset.width && asset.height
+                ? asset.width + " × " + asset.height
+                : asset.alt || "",
+          })
+        );
+        button.appendChild(meta);
+        button.addEventListener("click", function () {
+          selectedSha = asset.sha256 || "";
+          selectedId = asset.id || "";
+          if (typeof options.onSelect === "function") {
+            close();
+            options.onSelect(asset);
+            return;
+          }
+          renderGrid();
+        });
+        grid.appendChild(button);
+      });
+    }
+
+    var searchInput = h("input", {
+      type: "search",
+      id: "studio-media-search",
+      placeholder: "按文件名或 alt 搜索图片…",
+      "aria-label": "按文件名或 alt 搜索图片",
+      oninput: function (event) {
+        search = event.target.value;
+        renderGrid();
+      },
+    });
+    var fileInput = h("input", {
+      type: "file",
+      id: "studio-media-file",
+      accept: "image/png,image/jpeg,image/webp,image/gif",
+      "aria-label": "选择图片文件",
+    });
+    var uploadBtn = h("button", {
+      type: "button",
+      id: "studio-media-upload",
+      text: "上传图片",
+      onclick: async function () {
+        if (uploading) return;
+        var file = fileInput.files && fileInput.files[0];
+        if (!file) {
+          setModalError("请选择要上传的图片");
+          return;
+        }
+        uploading = true;
+        uploadBtn.disabled = true;
+        uploadBtn.textContent = "正在上传…";
+        setModalError("");
+        try {
+          var result = await uploadStudioMedia(file);
+          var asset = result.asset || null;
+          if (!asset || !asset.sha256) throw new Error("上传结果缺少媒体信息");
+          addMediaImage(asset);
+          uploading = false;
+          uploadBtn.disabled = false;
+          uploadBtn.textContent = "上传图片";
+          if (typeof options.onSelect === "function") {
+            close();
+            options.onSelect(asset);
+            return;
+          }
+          selectedSha = asset.sha256;
+          selectedId = asset.id || "";
+          renderGrid();
+        } catch (error) {
+          uploading = false;
+          uploadBtn.disabled = false;
+          uploadBtn.textContent = "上传图片";
+          if (error && error.status === 401) {
+            close();
+            location.replace("/login?next=%2Fstudio");
+            return;
+          }
+          setModalError(humanize(error));
+        }
+      },
+    });
+    dialog.appendChild(
+      h(
+        "div",
+        { className: "studio-media-toolbar" },
+        searchInput,
+        h("div", { className: "studio-media-upload-row" }, fileInput, uploadBtn)
+      )
+    );
+    dialog.appendChild(errorLine);
+    dialog.appendChild(grid);
+    var footer = h("div", { className: "studio-modal-foot" });
+    if (options.allowClear) {
+      footer.appendChild(
+        h("button", {
+          type: "button",
+          id: "studio-media-clear",
+          text: options.clearLabel || "不使用封面",
+          onclick: function () {
+            close();
+            if (typeof options.onClear === "function") options.onClear();
+          },
+        })
+      );
+    }
+    footer.appendChild(
+      h("span", {
+        className: "studio-hint",
+        text: "支持 PNG / JPEG / WebP / GIF，单张图片最多 8 MiB。",
+      })
+    );
+    dialog.appendChild(footer);
+
+    document.body.appendChild(backdrop);
+    renderGrid();
+    try {
+      searchInput.focus();
+    } catch (_) {}
+  }
+
+  function closeMediaPickers() {
+    var pickers = document.querySelectorAll(".studio-modal-backdrop");
+    for (var i = 0; i < pickers.length; i += 1) {
+      if (pickers[i].parentNode) pickers[i].parentNode.removeChild(pickers[i]);
+    }
+  }
+
   function renderEditor() {
     if (!state.editorOpen || !state.draft) return null;
     var draft = state.draft;
@@ -681,27 +1087,563 @@
     }
     form.appendChild(termsBox);
 
-    var bodyInput = h("textarea", {
-      id: "studio-body",
-      rows: "14",
-      maxlength: "20000",
-      spellcheck: "false",
-      placeholder: "支持轻量标记：## 标题、### 小标题、> 引用、- 列表、1. 列表、``` 代码块、:::plugin/<插件>/<块> 字段行 :::",
-      oninput: function (event) {
-        draft.body = event.target.value;
+    var blocksBox = h("div", { className: "studio-blocks", id: "studio-blocks" });
+    var previewStatus = h("p", {
+      className: "studio-hint studio-preview-status",
+      id: "studio-preview-status",
+    });
+    var previewIssues = h("div", { className: "studio-preview-issues", id: "studio-preview-issues" });
+    var previewDoc = h("div", { className: "studio-preview-doc", id: "studio-preview-doc" });
+
+    function renderPreview() {
+      var preview = state.preview || EMPTY_PREVIEW;
+      previewStatus.textContent =
+        preview.statusText || "尚未预览。点击「预览 / 校验」由服务端按块注册表校验并渲染。";
+      clearNode(previewIssues);
+      clearNode(previewDoc);
+      (preview.issues || []).forEach(function (issue) {
+        previewIssues.appendChild(
+          h("p", {
+            className: "studio-preview-issue",
+            text: "区块 " + (Number(issue.index) + 1) + "：" + (issue.message || issue.code),
+          })
+        );
+      });
+      if (preview.valid && preview.html) previewDoc.innerHTML = preview.html;
+    }
+
+    function markPreviewDirty() {
+      state.preview = {
+        statusText: "内容已修改，请重新预览 / 校验。",
+        issues: [],
+        html: "",
+        valid: null,
+      };
+      renderPreview();
+    }
+
+    function blockField(labelText, control, helpText) {
+      return h(
+        "div",
+        { className: "studio-field studio-block-field" },
+        h("label", { text: labelText }),
+        control,
+        helpText ? h("span", { className: "studio-hint", text: helpText }) : null
+      );
+    }
+
+    function renderBlockCard(block, index) {
+      var type = (block && block.type) || "";
+      var blockCard = h("article", {
+        className: "studio-block",
+        dataset: { blockIndex: String(index), blockType: type },
+      });
+      function moveBy(delta) {
+        var target = index + delta;
+        if (target < 0 || target >= draft.blocks.length) return;
+        var tmp = draft.blocks[target];
+        draft.blocks[target] = draft.blocks[index];
+        draft.blocks[index] = tmp;
+        markPreviewDirty();
+        renderBlocks();
+      }
+      function removeBlock() {
+        draft.blocks.splice(index, 1);
+        markPreviewDirty();
+        renderBlocks();
+      }
+      blockCard.appendChild(
+        h(
+          "div",
+          { className: "studio-block-head" },
+          h("span", { className: "studio-block-title", text: "区块 " + (index + 1) + " · " + blockLabel(type) }),
+          h(
+            "div",
+            { className: "studio-block-actions" },
+            h("button", {
+              type: "button",
+              className: "studio-block-up",
+              text: "上移",
+              disabled: index === 0,
+              dataset: { blockAction: "up" },
+              onclick: function () {
+                moveBy(-1);
+              },
+            }),
+            h("button", {
+              type: "button",
+              className: "studio-block-down",
+              text: "下移",
+              disabled: index === draft.blocks.length - 1,
+              dataset: { blockAction: "down" },
+              onclick: function () {
+                moveBy(1);
+              },
+            }),
+            h("button", {
+              type: "button",
+              className: "studio-block-delete",
+              text: "删除",
+              dataset: { blockAction: "delete" },
+              onclick: function () {
+                removeBlock();
+              },
+            })
+          )
+        )
+      );
+      var fields = h("div", { className: "studio-block-fields" });
+      if (type === "heading") {
+        var levelSel = h(
+          "select",
+          { "aria-label": "级别" },
+          h("option", { value: "2", text: "二级标题（##）" }),
+          h("option", { value: "3", text: "三级标题（###）" })
+        );
+        levelSel.value = block.level === 3 ? "3" : "2";
+        levelSel.addEventListener("change", function () {
+          block.level = Number(levelSel.value) === 3 ? 3 : 2;
+          markPreviewDirty();
+        });
+        var headingInput = h("input", {
+          type: "text",
+          maxlength: "160",
+          "aria-label": "标题文本",
+        });
+        headingInput.value = block.text || "";
+        headingInput.addEventListener("input", function () {
+          block.text = headingInput.value;
+          markPreviewDirty();
+        });
+        fields.appendChild(
+          h(
+            "div",
+            { className: "studio-block-row" },
+            blockField("级别", levelSel),
+            blockField("标题文本", headingInput)
+          )
+        );
+      } else if (type === "paragraph" || type === "quote" || type === "note") {
+        var limits = type === "paragraph" ? 2000 : type === "quote" ? 1000 : 500;
+        var textLabel = type === "quote" ? "引用内容" : type === "note" ? "提示内容" : "段落内容";
+        var textArea = h("textarea", {
+          rows: "4",
+          maxlength: String(limits),
+          className: "studio-block-textarea",
+          "aria-label": textLabel,
+        });
+        textArea.value = block.text || "";
+        textArea.addEventListener("input", function () {
+          block.text = textArea.value;
+          markPreviewDirty();
+        });
+        fields.appendChild(blockField(textLabel, textArea));
+      } else if (type === "list") {
+        var orderCheck = h("input", { type: "checkbox" });
+        orderCheck.checked = Boolean(block.ordered);
+        orderCheck.addEventListener("change", function () {
+          block.ordered = orderCheck.checked;
+          markPreviewDirty();
+        });
+        var itemsArea = h("textarea", {
+          rows: "4",
+          className: "studio-block-textarea",
+          placeholder: "每行一个列表项（最多 50 项，每项最多 300 字符）",
+          "aria-label": "列表项",
+        });
+        itemsArea.value = Array.isArray(block.items) ? block.items.join("\n") : "";
+        itemsArea.addEventListener("input", function () {
+          block.items = itemsArea.value
+            .split("\n")
+            .map(function (line) {
+              return line.trim();
+            })
+            .filter(function (line) {
+              return line.length > 0;
+            });
+          markPreviewDirty();
+        });
+        fields.appendChild(
+          h("label", { className: "studio-check-row studio-block-check" }, orderCheck, h("span", { text: "有序列表" }))
+        );
+        fields.appendChild(blockField("列表项", itemsArea, "每行一个列表项；空行会被忽略。"));
+      } else if (type === "code") {
+        var langInput = h("input", {
+          type: "text",
+          maxlength: "20",
+          placeholder: "可选，如 rust / js",
+          "aria-label": "语言标记",
+        });
+        langInput.value = block.language || "";
+        langInput.addEventListener("input", function () {
+          var trimmed = langInput.value.trim();
+          if (trimmed) block.language = trimmed;
+          else delete block.language;
+          markPreviewDirty();
+        });
+        var codeArea = h("textarea", {
+          rows: "7",
+          maxlength: "8000",
+          className: "studio-block-textarea studio-block-code",
+          "aria-label": "代码内容",
+        });
+        codeArea.value = block.text || "";
+        codeArea.addEventListener("input", function () {
+          block.text = codeArea.value;
+          markPreviewDirty();
+        });
+        fields.appendChild(blockField("语言标记", langInput));
+        fields.appendChild(blockField("代码内容", codeArea));
+      } else if (type === "image") {
+        var sha = blockSha(block);
+        var media = findMediaBySha(sha);
+        var imageRow = h("div", { className: "studio-image-field" });
+        var imagePreview = h("div", { className: "studio-image-preview" });
+        if (sha) {
+          imagePreview.appendChild(
+            h("img", {
+              src: media ? media.url : "/media/" + sha,
+              alt: block.alt || (media && media.alt) || "",
+              loading: "lazy",
+            })
+          );
+          var meta = h("div", { className: "studio-image-meta" });
+          meta.appendChild(
+            h("strong", { text: media ? media.filename : "当前图片（" + sha.slice(0, 8) + "…）" })
+          );
+          if (media && media.width && media.height) {
+            meta.appendChild(h("span", { className: "studio-hint", text: media.width + " × " + media.height }));
+          }
+          imagePreview.appendChild(meta);
+        } else {
+          imagePreview.appendChild(h("p", { className: "studio-hint", text: "尚未选择图片" }));
+        }
+        imageRow.appendChild(imagePreview);
+        imageRow.appendChild(
+          h(
+            "div",
+            { className: "studio-image-actions" },
+            h("button", {
+              type: "button",
+              className: "studio-media-trigger",
+              id: "studio-image-choose-" + index,
+              text: sha ? "更换图片" : "选择图片",
+              onclick: function () {
+                openMediaPicker({
+                  title: "选择图片",
+                  selectedSha: sha,
+                  onSelect: function (asset) {
+                    block.sha256 = asset.sha256;
+                    delete block.src;
+                    if (!block.alt && asset.alt) block.alt = asset.alt;
+                    markPreviewDirty();
+                    renderBlocks();
+                  },
+                });
+              },
+            }),
+            sha
+              ? h("button", {
+                  type: "button",
+                  text: "移除图片",
+                  onclick: function () {
+                    block.sha256 = "";
+                    markPreviewDirty();
+                    renderBlocks();
+                  },
+                })
+              : null
+          )
+        );
+        fields.appendChild(blockField("图片", imageRow));
+        var altInput = h("input", {
+          type: "text",
+          maxlength: "120",
+          placeholder: "图片 alt（最多 120 字符）",
+          "aria-label": "Alt 文本",
+        });
+        altInput.value = block.alt || "";
+        altInput.addEventListener("input", function () {
+          block.alt = altInput.value;
+          markPreviewDirty();
+        });
+        fields.appendChild(blockField("Alt 文本", altInput));
+      } else if (type.indexOf("plugin/") === 0) {
+        var pluginDef = findPluginBlockDef(type);
+        if (pluginDef) {
+          fields.appendChild(h("p", { className: "studio-hint", text: pluginDef.title + " — " + pluginDef.purpose }));
+          (pluginDef.fields || []).forEach(function (field) {
+            var maxChars = field.maxChars || 2000;
+            var ctrl = field.multiline
+              ? h("textarea", {
+                  rows: "3",
+                  maxlength: String(maxChars),
+                  className: "studio-block-textarea",
+                  "aria-label": field.label || field.name,
+                })
+              : h("input", {
+                  type: "text",
+                  maxlength: String(maxChars),
+                  "aria-label": field.label || field.name,
+                });
+            ctrl.value = block[field.name] == null ? "" : String(block[field.name]);
+            ctrl.addEventListener("input", function () {
+              if (ctrl.value === "") delete block[field.name];
+              else block[field.name] = ctrl.value;
+              markPreviewDirty();
+            });
+            fields.appendChild(
+              blockField(
+                (field.label || field.name) + (field.required ? " *" : ""),
+                ctrl,
+                "字段键：" + field.name + (field.required ? " · 必填" : "")
+              )
+            );
+          });
+        } else {
+          fields.appendChild(
+            h("p", {
+              className: "studio-warning",
+              text:
+                "未知或未启用插件的区块类型：" +
+                type +
+                "。保存前请删除该区块或重新启用对应插件。",
+            })
+          );
+        }
+      } else {
+        fields.appendChild(
+          h("p", {
+            className: "studio-warning",
+            text: "不支持的区块类型：" + (type || "（空）") + "。保存前请删除该区块。",
+          })
+        );
+      }
+      blockCard.appendChild(fields);
+      return blockCard;
+    }
+
+    var addBlockType = h("select", {
+      id: "studio-add-block",
+      "aria-label": "选择要添加的区块类型",
+    });
+    var coreGroup = h("optgroup", { label: "核心区块" });
+    CORE_BLOCKS.forEach(function (item) {
+      coreGroup.appendChild(h("option", { value: item.type, text: item.label }));
+    });
+    addBlockType.appendChild(coreGroup);
+    if (state.pluginBlocks.length) {
+      var pluginGroup = h("optgroup", { label: "插件自定义块" });
+      state.pluginBlocks.forEach(function (def) {
+        pluginGroup.appendChild(h("option", { value: def.key, text: def.title + "（" + def.key + "）" }));
+      });
+      addBlockType.appendChild(pluginGroup);
+    }
+    var addBlockBtn = h("button", {
+      type: "button",
+      id: "studio-add-block-btn",
+      text: "添加区块",
+      onclick: function () {
+        if (draft.blocks.length >= 50) {
+          setError("正文区块最多 50 个");
+          render();
+          return;
+        }
+        draft.blocks.push(createBlock(addBlockType.value));
+        markPreviewDirty();
+        renderBlocks();
       },
     });
-    bodyInput.value = draft.body || "";
+
+    function renderBlocks() {
+      clearNode(blocksBox);
+      if (addBlockBtn) addBlockBtn.disabled = draft.blocks.length >= 50;
+      if (!draft.blocks.length) {
+        blocksBox.appendChild(
+          h("p", {
+            className: "studio-hint studio-blocks-empty",
+            id: "studio-blocks-empty",
+            text: "还没有正文区块，从下方选择类型并添加。",
+          })
+        );
+        return;
+      }
+      draft.blocks.forEach(function (block, index) {
+        blocksBox.appendChild(renderBlockCard(block, index));
+      });
+    }
+
+    var previewBtn = h("button", {
+      type: "button",
+      id: "studio-preview",
+      text: "预览 / 校验",
+      onclick: async function () {
+        if (previewBtn.disabled) return;
+        captureDraft();
+        previewBtn.disabled = true;
+        previewBtn.textContent = "正在校验…";
+        state.preview = {
+          statusText: "正在由服务端校验并渲染预览…",
+          issues: [],
+          html: "",
+          valid: null,
+        };
+        renderPreview();
+        try {
+          var response = await apiWrite("POST", "/api/studio/content/preview", {
+            title: (draft.title || "").trim() || "内容预览",
+            description: (draft.excerpt || "").trim(),
+            blocks: cloneBlocks(draft.blocks),
+          });
+          var issues = response.issues || [];
+          var valid = Boolean(response.valid);
+          state.preview = {
+            statusText: valid
+              ? "校验通过，共 " + ((response.blocks || []).length) + " 个区块"
+              : "校验未通过，共 " + issues.length + " 个问题",
+            issues: issues,
+            html: valid ? response.html || "" : "",
+            valid: valid,
+          };
+        } catch (error) {
+          if (error && error.status === 401) {
+            location.replace("/login?next=%2Fstudio");
+            return;
+          }
+          state.preview = {
+            statusText: "预览失败：" + humanize(error),
+            issues: [],
+            html: "",
+            valid: null,
+          };
+        }
+        previewBtn.disabled = false;
+        previewBtn.textContent = "预览 / 校验";
+        renderPreview();
+      },
+    });
+
+    renderBlocks();
+    renderPreview();
+
+    form.appendChild(
+      h(
+        "div",
+        { className: "studio-field studio-blocks-section" },
+        h("span", { className: "studio-label", text: "正文区块" }),
+        h("p", {
+          className: "studio-hint",
+          text: "正文由结构化区块组成：段落、标题、列表、引用、代码块、图片、提示框与插件自定义块表单；可先预览 / 校验，保存时由服务端严格校验并按块注册表渲染。",
+        }),
+        blocksBox,
+        h("div", { className: "studio-block-add" }, addBlockType, addBlockBtn),
+        h("div", { className: "studio-preview-head" }, previewBtn, previewStatus),
+        previewIssues,
+        previewDoc
+      )
+    );
+
+    var featuredBox = h("div", { className: "studio-featured", id: "studio-featured" });
+    function renderFeatured() {
+      clearNode(featuredBox);
+      var media = findMediaById(draft.featuredMediaId);
+      var fallback =
+        draft.featuredMedia && draft.featuredMedia.id === draft.featuredMediaId ? draft.featuredMedia : null;
+      var preview = h("div", { className: "studio-featured-preview" });
+      if (draft.featuredMediaId) {
+        var sha = (media && media.sha256) || (fallback && fallback.sha256) || draft.featuredMediaSha || "";
+        var src = (media && media.url) || (fallback && fallback.url) || (sha ? "/media/" + sha : "");
+        if (src) {
+          preview.appendChild(
+            h("img", {
+              src: src,
+              alt: (media && media.alt) || (fallback && fallback.alt) || "",
+              loading: "lazy",
+            })
+          );
+        }
+        var meta = h("div", { className: "studio-image-meta" });
+        meta.appendChild(
+          h("strong", {
+            text: (media && media.filename) || (fallback && fallback.filename) || draft.featuredMediaId,
+          })
+        );
+        if (media && media.width && media.height) {
+          meta.appendChild(h("span", { className: "studio-hint", text: media.width + " × " + media.height }));
+        }
+        preview.appendChild(meta);
+      } else {
+        preview.appendChild(
+          h("p", {
+            className: "studio-hint",
+            text: "尚未设置封面。点击「选择封面图」从媒体库挑选一张图片。",
+          })
+        );
+      }
+      featuredBox.appendChild(preview);
+      featuredBox.appendChild(
+        h(
+          "div",
+          { className: "studio-featured-actions" },
+          h("button", {
+            type: "button",
+            id: "studio-featured-choose",
+            className: "studio-media-trigger",
+            text: draft.featuredMediaId ? "更换封面图" : "选择封面图",
+            onclick: function () {
+              var current = findMediaById(draft.featuredMediaId);
+              var currentFallback =
+                draft.featuredMedia && draft.featuredMedia.id === draft.featuredMediaId
+                  ? draft.featuredMedia
+                  : null;
+              openMediaPicker({
+                title: "选择封面图",
+                selectedId: draft.featuredMediaId || "",
+                selectedSha:
+                  (current && current.sha256) ||
+                  (currentFallback && currentFallback.sha256) ||
+                  draft.featuredMediaSha ||
+                  "",
+                allowClear: Boolean(draft.featuredMediaId),
+                clearLabel: "不使用封面",
+                onSelect: function (asset) {
+                  draft.featuredMediaId = asset.id || "";
+                  draft.featuredMedia = asset;
+                  draft.featuredMediaSha = asset.sha256 || "";
+                  renderFeatured();
+                },
+                onClear: function () {
+                  draft.featuredMediaId = "";
+                  draft.featuredMedia = null;
+                  draft.featuredMediaSha = "";
+                  renderFeatured();
+                },
+              });
+            },
+          }),
+          draft.featuredMediaId
+            ? h("button", {
+                type: "button",
+                id: "studio-featured-clear",
+                text: "移除封面",
+                onclick: function () {
+                  draft.featuredMediaId = "";
+                  draft.featuredMedia = null;
+                  draft.featuredMediaSha = "";
+                  renderFeatured();
+                },
+              })
+            : null
+        )
+      );
+    }
+    renderFeatured();
     form.appendChild(
       h(
         "div",
         { className: "studio-field" },
-        h("label", { for: "studio-body", text: "正文" }),
-        bodyInput,
-        h("p", {
-          className: "studio-hint",
-          text: "正文保存时由服务端解析为结构化区块并校验；不需要修改时保持原样即可。",
-        })
+        h("span", { className: "studio-label", text: "封面图（可选，用于详情页顶部与 og:image）" }),
+        featuredBox
       )
     );
 
@@ -780,12 +1722,10 @@
     var title = document.getElementById("studio-title-input");
     var slug = document.getElementById("studio-slug");
     var excerpt = document.getElementById("studio-excerpt");
-    var body = document.getElementById("studio-body");
     var type = document.getElementById("studio-type");
     if (title) draft.title = title.value;
     if (slug) draft.slug = slug.value;
     if (excerpt) draft.excerpt = excerpt.value;
-    if (body) draft.body = body.value;
     if (type) draft.typeKey = type.value;
   }
 
@@ -815,9 +1755,10 @@
       title: (draft.title || "").trim(),
       slug: (draft.slug || "").trim(),
       excerpt: (draft.excerpt || "").trim(),
-      body: draft.body || "",
+      blocks: cloneBlocks(draft.blocks || []),
       fields: fields,
       termIds: (draft.termIds || []).slice(),
+      featuredMediaId: draft.featuredMediaId || null,
       status: status,
     };
   }
@@ -870,6 +1811,14 @@
     }
   }
 
+  function emptyPreview() {
+    return { statusText: "", issues: [], html: "", valid: null };
+  }
+
+  function resetDraftPreview() {
+    state.preview = emptyPreview();
+  }
+
   function openNewEditor() {
     var defaultType = state.types.length ? state.types[0].key : "post";
     state.editorOpen = true;
@@ -880,10 +1829,14 @@
       title: "",
       slug: "",
       excerpt: "",
-      body: "",
+      blocks: [],
       fields: emptyFieldsFor(defaultType),
       termIds: [],
+      featuredMediaId: "",
+      featuredMedia: null,
+      featuredMediaSha: "",
     };
+    resetDraftPreview();
     setError("");
     state.notice = "";
     render();
@@ -898,6 +1851,11 @@
       var data = await apiGet("/api/studio/content/entries/" + encodeURIComponent(entryId));
       var entry = data.entry;
       if (!entry) throw { code: "content.not-found", message: "内容不存在" };
+      var blocks = [];
+      (Array.isArray(entry.blocks) ? entry.blocks : []).forEach(function (block) {
+        var normalized = normalizeBlockForEdit(block);
+        if (normalized) blocks.push(normalized);
+      });
       state.editorOpen = true;
       state.editingId = entry.id;
       state.editingStatus = entry.status || "draft";
@@ -906,10 +1864,14 @@
         title: entry.title || "",
         slug: entry.slug || "",
         excerpt: entry.excerpt || "",
-        body: entry.body || "",
+        blocks: blocks,
         fields: entry.fields || emptyFieldsFor(entry.typeKey),
         termIds: entry.termIds || [],
+        featuredMediaId: entry.featuredMediaId || "",
+        featuredMedia: entry.featuredMedia || null,
+        featuredMediaSha: (entry.featuredMedia && entry.featuredMedia.sha256) || "",
       };
+      resetDraftPreview();
       render();
       var editor = document.getElementById("studio-editor");
       if (editor && editor.scrollIntoView) {
@@ -924,10 +1886,12 @@
   }
 
   function closeEditor() {
+    closeMediaPickers();
     state.editorOpen = false;
     state.editingId = null;
     state.draft = null;
     state.saving = false;
+    resetDraftPreview();
     render();
   }
 

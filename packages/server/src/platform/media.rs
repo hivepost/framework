@@ -11,6 +11,8 @@
 //! - 控制台接口（仅实例管理员 + CSRF，由保护路由守卫强制）：
 //!   `GET /api/console/content/media`、`POST .../media/upload`（原始字节上传）、
 //!   `POST .../media/{id}`、`DELETE .../media/{id}`、`POST .../media/cleanup`；
+//! - 成员创作台只开放图片上传：`POST /api/studio/content/media/upload`（任意登录账号 +
+//!   CSRF，复用同一魔数嗅探/配额/去重/审计链路，归属上传账号）；
 //!   审计 `content.media.upload/update/delete/cleanup`（不记录文件正文）。
 //! - 公开服务：`GET /media/{sha256}`（严格内容寻址、ETag/304、不可变缓存、下载/内联策略）。
 
@@ -456,6 +458,14 @@ pub fn console_routes() -> Router<PlatformWebState> {
         )
 }
 
+/// 成员创作台媒体上传（仅原始字节上传；读取/编辑/删除仍只在控制台）。
+pub fn studio_routes() -> Router<PlatformWebState> {
+    Router::new().route(
+        "/api/studio/content/media/upload",
+        post(studio_media_upload).layer(DefaultBodyLimit::max(MAX_MEDIA_UPLOAD_BYTES + 1)),
+    )
+}
+
 pub fn public_routes() -> Router<PlatformWebState> {
     Router::new().route("/media/{sha256}", get(media_public))
 }
@@ -514,6 +524,27 @@ async fn media_upload(
     Query(query): Query<UploadQuery>,
     body: Bytes,
 ) -> Response {
+    media_upload_inner(state, session, request_ctx, query, body, false).await
+}
+
+async fn studio_media_upload(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Query(query): Query<UploadQuery>,
+    body: Bytes,
+) -> Response {
+    media_upload_inner(state, session, request_ctx, query, body, true).await
+}
+
+async fn media_upload_inner(
+    state: PlatformWebState,
+    session: PlatformSession,
+    request_ctx: RequestContext,
+    query: UploadQuery,
+    body: Bytes,
+    images_only: bool,
+) -> Response {
     if body.len() > MAX_MEDIA_UPLOAD_BYTES {
         return MediaError::new(
             StatusCode::PAYLOAD_TOO_LARGE,
@@ -531,6 +562,14 @@ async fn media_upload(
         Ok(value) => value,
         Err(error) => return error.into_response(),
     };
+    if images_only && !sniffed.mime.starts_with("image/") {
+        return MediaError::new(
+            StatusCode::BAD_REQUEST,
+            "content.media-type",
+            "创作台仅支持上传图片（PNG/JPEG/WebP/GIF）",
+        )
+        .into_response();
+    }
     let variants = match build_variants(&body, sniffed.mime, sniffed.width, sniffed.height) {
         Ok(value) => value,
         Err(error) => return error.into_response(),
