@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2027-01-01 · R3 补强：成员侧 Agent 工具最小权限（工具目录分范围）
+- 做了什么：新增 `ToolScope`（`Admin`/`Member`）与 `tool_catalog_for(state, scope)`——控制台管理员对话继续用完整工具目录，成员对话（`/api/agent/*`）只用成员安全子集：宿主内置只读 `host__context-search`（`MEMBER_HOST_TOOL_IDS` 白名单）+ 已启用插件只读动作（`sideEffect = read`）；实例级宿主工具 `host__system-health`/`host__audit-query`/`host__backup-status`/`host__users-list`、写/需确认插件动作与桌面桥能力不出现在成员 `/api/agent` 与 `/api/agent/tools`、不交给成员对话的模型；`drive_run`/`drive_run_streaming_response` 按对话访问范围（`ConversationAccess::Admin`/`Owned`）取目录并登记工具调用，范围外工具按未知工具即时回填 `capability.not-found`、不登记待审批、`auto-read-host` 下也不自动批准（自动批准只对白名单内宿主工具生效）；成员策略视图 `autoApprovedTools` 只列 `host__context-search`；成员审批纵深防御：待审批调用的工具不在成员子集内（伪造/遗留）一律 `403 agent.tool-forbidden`、不执行，并记失败审计 `agent.tool.approve`/`agent.tool.deny`（`detail.result=forbidden`、`detail.reason=agent.tool-forbidden`）；README 中英、架构基线 §3 同步。
+- 验证：`tests/agent_member.rs` 扩展（成员总览与 `/api/agent/tools` 目录只含 `host__context-search`、不含四个实例级工具与桌面桥，控制台管理员目录保留全部宿主工具；成员策略 `autoApprovedTools` 仅 `host__context-search`；成员可用工具 `host__context-search` 审批/取消/重试/拒绝全链路改用它验证；新增成员请求 `host__users-list`/`host__audit-query`/`host__backup-status`/`host__system-health` 时运行不中断、无待审批、即时回填工具不可用并完成；新增篡改 `data/ops/agent.json` 把待审批工具名改成 `host__users-list` 后批准与拒绝均 `403 agent.tool-forbidden`、还原后可正常批准执行；审计断言范围外工具从无 `agent.tool.request`、两次伪造审批尝试为失败审计且带 `reason=agent.tool-forbidden`）；`HIVEPOST_TEST_PG_BIN=D:/Software/pg17/pgsql/bin cargo test -p hivepost-server --test agent_member -j 1` 通过；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -j 2 -- -D warnings` 通过；全量 `cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，85 个测试目标，493 passed / 0 failed / 1 ignored）全绿；`cargo run -p xtask -- verify-template`（9 个内置插件）、`node --check` web_app/*.js、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：P0 R3 浏览器走查（演示站 `/workspace` Agent 工作台实机路径）与 P1 文档补强 / 子域名后置项。
+
 ## 2027-01-01 · R3 收尾：成员 Agent 取消/重试/拒绝工具集成测试补齐
 - 做了什么：在 `tests/agent_member.rs` 补充成员本人运行生命周期复用验证——等待审批中取消（`agent.cancelled`、补齐工具占位）、重试已取消的最近运行（`retriedFrom`）、拒绝待审批宿主工具后继续运行（`denied:true`、`executed:false`），并把 `agent.run.cancelled`/`agent.run.retry`/`agent.tool.deny` 纳入审计动作断言、将取消/重试/拒绝路径的用户消息与模型回复正文纳入审计脱敏断言。
 - 验证：`HIVEPOST_TEST_PG_BIN=D:/Software/pg17/pgsql/bin cargo test -p hivepost-server --test agent_member -j 1` 通过；`cargo fmt --all -- --check`、`git diff --check` 通过（未改业务代码，沿用 R3 全量门禁结论：493 passed / 0 failed / 1 ignored）。

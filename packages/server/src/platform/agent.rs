@@ -720,6 +720,49 @@ fn tool_catalog(state: &PlatformWebState) -> Result<Vec<ToolSpec>, String> {
     Ok(specs)
 }
 
+/// 工具目录可见范围：控制台（实例管理员）可用全量工具；成员工作台只暴露成员安全子集（最小权限）。
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ToolScope {
+    Admin,
+    Member,
+}
+
+impl ToolScope {
+    fn of(access: &ConversationAccess) -> Self {
+        match access {
+            ConversationAccess::Admin => Self::Admin,
+            ConversationAccess::Owned(_) => Self::Member,
+        }
+    }
+}
+
+/// 成员范围可用的宿主内置只读工具白名单：仅 `context-search`（只检索管理员已启用的上下文来源，
+/// 返回有界脱敏片段）。`system-health` / `audit-query` / `backup-status` / `users-list`
+/// 均属实例级信息，仅控制台实例管理员可用，成员工作台不可见、不可调用、不可批准。
+const MEMBER_HOST_TOOL_IDS: &[&str] = &["context-search"];
+
+/// 成员范围工具规则（最小权限）：
+/// - 宿主内置工具只保留 `MEMBER_HOST_TOOL_IDS`；
+/// - 插件动作只保留只读动作（`sideEffect = read`），写动作与需确认动作仅控制台可用；
+/// - 桌面桥本地能力不经成员工作台暴露（桥任务由实例管理员在控制台批准）。
+fn member_tool_allowed(spec: &ToolSpec) -> bool {
+    if spec.bridge || spec.vault {
+        return false;
+    }
+    if spec.host {
+        return MEMBER_HOST_TOOL_IDS.contains(&spec.action_id.as_str());
+    }
+    spec.side_effect == "read"
+}
+
+fn tool_catalog_for(state: &PlatformWebState, scope: ToolScope) -> Result<Vec<ToolSpec>, String> {
+    let specs = tool_catalog(state)?;
+    Ok(match scope {
+        ToolScope::Admin => specs,
+        ToolScope::Member => specs.into_iter().filter(member_tool_allowed).collect(),
+    })
+}
+
 fn tool_catalog_view(specs: &[ToolSpec]) -> Vec<Value> {
     specs
         .iter()
@@ -1363,18 +1406,20 @@ pub fn has_enabled_scheduled_tasks(data_dir: &Path) -> bool {
 
 /* -------------------- 工具审批策略与事件发布 -------------------- */
 
-fn host_auto_approve_tools() -> Vec<String> {
+fn host_auto_approve_tools(scope: ToolScope) -> Vec<String> {
     host_tools::action_views()
         .iter()
         .filter_map(|view| {
-            view["actionId"]
-                .as_str()
-                .map(|action_id| format!("host__{action_id}"))
+            let action_id = view["actionId"].as_str()?;
+            if scope == ToolScope::Member && !MEMBER_HOST_TOOL_IDS.contains(&action_id) {
+                return None;
+            }
+            Some(format!("host__{action_id}"))
         })
         .collect()
 }
 
-fn policy_view(mode: &str) -> Value {
+fn policy_view_with(mode: &str, scope: ToolScope) -> Value {
     let mode = normalized_policy(mode);
     json!({
         "mode": mode,
@@ -1390,8 +1435,12 @@ fn policy_view(mode: &str) -> Value {
                 "purpose": "宿主内置只读工具自动批准并立即执行，结果回填模型；插件动作与非只读工具仍须人工批准。",
             },
         ],
-        "autoApprovedTools": host_auto_approve_tools(),
+        "autoApprovedTools": host_auto_approve_tools(scope),
     })
+}
+
+fn policy_view(mode: &str) -> Value {
+    policy_view_with(mode, ToolScope::Admin)
 }
 
 fn publish_agent_event(state: &PlatformWebState, kind: &str, payload: Value) {
@@ -1527,6 +1576,7 @@ async fn drive_run_streaming_response(
     request_id: Option<String>,
     conversation_id: String,
     run_id: String,
+    scope: ToolScope,
 ) -> Response {
     let (delta_tx, delta_rx) = tokio::sync::mpsc::channel::<String>(256);
     let task_handle = RunStreamHandle {
@@ -1553,6 +1603,7 @@ async fn drive_run_streaming_response(
             &task_conversation,
             &task_run,
             Some(task_handle.clone()),
+            scope,
         )
         .await;
         let event = match result {
@@ -1619,8 +1670,10 @@ async fn drive_run(
     conv_id: &str,
     run_id: &str,
     stream: Option<RunStreamHandle>,
+    scope: ToolScope,
 ) -> Result<(), Response> {
-    let specs = match tool_catalog(state) {
+    // 工具目录按范围收窄：成员对话只把成员安全子集交给模型，并只据此登记/自动批准调用。
+    let specs = match tool_catalog_for(state, scope) {
         Ok(specs) => specs,
         Err(message) => {
             fail_run_with_audit(
@@ -1968,7 +2021,14 @@ async fn drive_run(
                     for call in normalized {
                         let spec = specs.iter().find(|item| item.name == call.name);
                         let auto_eligible = policy_mode == TOOL_POLICY_AUTO_READ_HOST
-                            && spec.map(|item| item.host).unwrap_or(false);
+                            && spec
+                                .map(|item| {
+                                    item.host
+                                        && (scope == ToolScope::Admin
+                                            || MEMBER_HOST_TOOL_IDS
+                                                .contains(&item.action_id.as_str()))
+                                })
+                                .unwrap_or(false);
                         match register_tool_call(state, spec, &call, &caller, run_id) {
                             ToolRegistration::Pending(pending) => {
                                 tool_request_audits.push(json!({
@@ -3191,6 +3251,7 @@ async fn send_message_inner(
     )
     .await;
     let actor = AgentActor::from_session(session);
+    let scope = ToolScope::of(&access);
     if stream_requested(query) {
         return drive_run_streaming_response(
             state.clone(),
@@ -3198,6 +3259,7 @@ async fn send_message_inner(
             Some(request_ctx.request_id.clone()),
             conversation_id.to_string(),
             run_id,
+            scope,
         )
         .await;
     }
@@ -3208,6 +3270,7 @@ async fn send_message_inner(
         conversation_id,
         &run_id,
         None,
+        scope,
     )
     .await
     {
@@ -3414,6 +3477,7 @@ async fn continue_run_inner(
         .await;
     }
     let actor = AgentActor::from_session(session);
+    let scope = ToolScope::of(access);
     if needs_drive {
         if stream_mode {
             return drive_run_streaming_response(
@@ -3422,6 +3486,7 @@ async fn continue_run_inner(
                 Some(request_ctx.request_id.clone()),
                 conversation_id.to_string(),
                 run_id.to_string(),
+                scope,
             )
             .await;
         }
@@ -3432,6 +3497,7 @@ async fn continue_run_inner(
             conversation_id,
             run_id,
             None,
+            scope,
         )
         .await
         {
@@ -3769,6 +3835,7 @@ async fn retry_run_inner(
     )
     .await;
     let actor = AgentActor::from_session(session);
+    let scope = ToolScope::of(access);
     if stream_requested(query) {
         return drive_run_streaming_response(
             state.clone(),
@@ -3776,6 +3843,7 @@ async fn retry_run_inner(
             Some(request_ctx.request_id.clone()),
             conversation_id.to_string(),
             new_run_id,
+            scope,
         )
         .await;
     }
@@ -3786,6 +3854,7 @@ async fn retry_run_inner(
         conversation_id,
         &new_run_id,
         None,
+        scope,
     )
     .await
     {
@@ -3811,7 +3880,7 @@ async fn member_agent_view(
     State(state): State<PlatformWebState>,
     Extension(session): Extension<PlatformSession>,
 ) -> Response {
-    let specs = match tool_catalog(&state) {
+    let specs = match tool_catalog_for(&state, ToolScope::Member) {
         Ok(specs) => specs,
         Err(message) => {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "agent.catalog", message)
@@ -3835,7 +3904,7 @@ async fn member_agent_view(
         "scope": "member",
         "accountId": session.account_id,
         "gateway": model_gateway::settings_view(config.as_ref()),
-        "toolPolicy": policy_view(&policy_mode),
+        "toolPolicy": policy_view_with(&policy_mode, ToolScope::Member),
         "context": context_config.view(),
         "tools": tool_catalog_view(&specs),
         "conversations": conversations,
@@ -3877,7 +3946,7 @@ async fn member_policy_get(
         Ok(store) => store.tool_policy_mode(),
         Err(response) => return response,
     };
-    Json(policy_view(&mode)).into_response()
+    Json(policy_view_with(&mode, ToolScope::Member)).into_response()
 }
 
 async fn member_context_get(
@@ -3895,7 +3964,7 @@ async fn member_tools_get(
     State(state): State<PlatformWebState>,
     Extension(_session): Extension<PlatformSession>,
 ) -> Response {
-    let specs = match tool_catalog(&state) {
+    let specs = match tool_catalog_for(&state, ToolScope::Member) {
         Ok(specs) => specs,
         Err(message) => {
             return json_error(StatusCode::INTERNAL_SERVER_ERROR, "agent.catalog", message)
@@ -4193,6 +4262,32 @@ async fn member_pending_decision(
     } else {
         "agent.tool.deny"
     };
+    // 纵深防御：成员工作台只能决定成员范围工具（成员安全子集）；
+    // 实例级宿主工具、写动作/需确认插件动作与桌面桥任务一律拒绝，避免经待审批调用越权。
+    let member_allowed = tool_catalog_for(&state, ToolScope::Member)
+        .map(|specs| specs.iter().any(|spec| spec.name == tool_name))
+        .unwrap_or(false);
+    if !member_allowed {
+        let mut detail = base_detail;
+        detail["result"] = json!("forbidden");
+        detail["reason"] = json!("agent.tool-forbidden");
+        audit_agent(
+            &state,
+            &session,
+            &request_ctx,
+            action,
+            "failure",
+            Some("capability"),
+            Some(&invocation_id),
+            detail,
+        )
+        .await;
+        return json_error(
+            StatusCode::FORBIDDEN,
+            "agent.tool-forbidden",
+            "该工具不在成员可用范围内，仅实例管理员可在控制台处理",
+        );
+    }
     match decide_member_pending(
         &state,
         &session,
@@ -4738,9 +4833,17 @@ async fn trigger_scheduled_task(
         store.save();
         (conversation_id, run_id)
     };
-    drive_run(state, actor, request_id, &conversation_id, &run_id, None)
-        .await
-        .map_err(|_| "agent.internal".to_string())?;
+    drive_run(
+        state,
+        actor,
+        request_id,
+        &conversation_id,
+        &run_id,
+        None,
+        ToolScope::Admin,
+    )
+    .await
+    .map_err(|_| "agent.internal".to_string())?;
     Ok((conversation_id, run_id))
 }
 

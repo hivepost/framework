@@ -38,6 +38,7 @@ const SECRET_CANCEL_INPUT: &str = "SECRET-CANCEL-INPUT-R3";
 const SECRET_RETRY_REPLY: &str = "SECRET-RETRY-REPLY-R3";
 const SECRET_DENY_INPUT: &str = "SECRET-DENY-INPUT-R3";
 const SECRET_DENY_REPLY: &str = "SECRET-DENY-REPLY-R3";
+const SECRET_SCOPE_REPLY: &str = "SECRET-SCOPE-REPLY-R3";
 
 /* -------------------- 假 OpenAI 兼容模型服务 -------------------- */
 
@@ -541,10 +542,11 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
     assert_eq!(overview["gateway"]["config"]["apiKeySet"], true);
     assert!(!body.contains(API_KEY), "成员总览不得包含 API Key");
     assert_eq!(overview["toolPolicy"]["mode"], "manual");
-    assert!(overview["toolPolicy"]["autoApprovedTools"]
-        .as_array()
-        .unwrap()
-        .contains(&json!("host__system-health")));
+    // 最小权限：成员策略视图里可自动批准的宿主工具只剩成员安全白名单 context-search。
+    assert_eq!(
+        overview["toolPolicy"]["autoApprovedTools"],
+        json!(["host__context-search"])
+    );
     assert_eq!(overview["readOnly"]["gateway"], true);
     assert_eq!(overview["readOnly"]["toolPolicy"], true);
     assert_eq!(overview["readOnly"]["context"], true);
@@ -562,6 +564,57 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         let (status, _, body) = http(port, "GET", path, None, &member_a_only);
         assert_eq!(status, 200, "{path}：{body}");
         assert!(!body.contains(API_KEY), "{path} 不得包含 API Key");
+    }
+    // 最小权限：成员工具目录（总览与 /api/agent/tools 一致）只暴露成员安全子集——
+    // 宿主仅 host__context-search；实例级工具（system-health/audit-query/backup-status/users-list）
+    // 与桌面桥能力都不出现；控制台管理员的完整目录不受影响。
+    let tool_names = |value: &Value| -> Vec<String> {
+        value["tools"]
+            .as_array()
+            .expect("应返回工具目录")
+            .iter()
+            .filter_map(|tool| tool["name"].as_str().map(str::to_string))
+            .collect()
+    };
+    let member_tools = tool_names(&overview);
+    assert!(
+        member_tools.contains(&"host__context-search".to_string()),
+        "成员工具目录应包含 host__context-search：{member_tools:?}"
+    );
+    for hidden in [
+        "host__system-health",
+        "host__audit-query",
+        "host__backup-status",
+        "host__users-list",
+    ] {
+        assert!(
+            !member_tools.contains(&hidden.to_string()),
+            "成员工具目录不得暴露实例级工具 {hidden}：{member_tools:?}"
+        );
+    }
+    assert!(
+        member_tools
+            .iter()
+            .all(|name| !name.starts_with("desktop__")),
+        "成员工具目录不得暴露桌面桥能力：{member_tools:?}"
+    );
+    let (status, _, body) = http(port, "GET", "/api/agent/tools", None, &member_a_only);
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(tool_names(&json_body(&body)), member_tools);
+    let (status, _, body) = http(port, "GET", "/api/console/agent", None, &admin_headers);
+    assert_eq!(status, 200, "{body}");
+    let admin_tools = tool_names(&json_body(&body));
+    for name in [
+        "host__system-health",
+        "host__audit-query",
+        "host__backup-status",
+        "host__users-list",
+        "host__context-search",
+    ] {
+        assert!(
+            admin_tools.contains(&name.to_string()),
+            "控制台管理员工具目录应保留 {name}：{admin_tools:?}"
+        );
     }
     for (method, path) in [
         ("POST", "/api/agent/gateway"),
@@ -706,17 +759,49 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         "{body}"
     );
 
-    // 5) 工具审批：模型请求宿主只读工具 → 等待审批 → 成员本人在自己对话中批准并执行 → 继续运行。
+    // 4.5) 上下文来源（管理员配置）：发布一篇内容并启用 content 来源，
+    //      供成员可用工具 host__context-search 检索与后续运行上下文装配。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(
+            &json!({
+                "typeKey": "post",
+                "title": "星云观测指南",
+                "slug": "member-agent-context-nebula",
+                "excerpt": format!("星云观测摘要 {SECRET_CONTEXT_SNIPPET}"),
+                "body": "星云观测记录：观测 指南 正文",
+                "fields": {},
+                "termIds": [],
+                "status": "published",
+            })
+            .to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/agent/context",
+        Some(&json!({ "sources": ["content"], "maxChars": 1000 }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+
+    // 5) 工具审批：模型请求成员可用的宿主只读工具（context-search）→ 等待审批 →
+    //    成员本人在自己对话中批准并执行 → 继续运行。
     model.push_reply(assistant_tool_calls(&[(
-        "call_health_1",
-        "host__system-health",
-        json!({}),
+        "call_ctx_1",
+        "host__context-search",
+        json!({ "query": "星云" }),
     )]));
     let (status, _, body) = http(
         port,
         "POST",
         &format!("/api/agent/conversations/{conv_a_id}/messages"),
-        Some(&json!({ "text": format!("检查健康 {SECRET_TOOL_INPUT}") }).to_string()),
+        Some(&json!({ "text": format!("检索站点内容 {SECRET_TOOL_INPUT}") }).to_string()),
         &member_a_headers,
     );
     assert_eq!(status, 200, "{body}");
@@ -802,7 +887,7 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
     let approved = json_body(&body);
     assert_eq!(approved["approved"], true);
     assert_eq!(approved["executed"], true);
-    assert_eq!(approved["tool"], "host__system-health");
+    assert_eq!(approved["tool"], "host__context-search");
 
     model.push_reply(assistant_text(SECRET_TOOL_REPLY));
     let (status, _, body) = http(
@@ -886,34 +971,6 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
 
     // 6) 上下文检索复用：管理员配置上下文来源后，成员运行自动装配带引用元信息的上下文；
     //    片段只进入本次模型请求，不写入对话/运行状态/审计。
-    let (status, _, body) = http(
-        port,
-        "POST",
-        "/api/console/content/entries",
-        Some(
-            &json!({
-                "typeKey": "post",
-                "title": "星云观测指南",
-                "slug": "member-agent-context-nebula",
-                "excerpt": format!("星云观测摘要 {SECRET_CONTEXT_SNIPPET}"),
-                "body": "星云观测记录：观测 指南 正文",
-                "fields": {},
-                "termIds": [],
-                "status": "published",
-            })
-            .to_string(),
-        ),
-        &admin_headers,
-    );
-    assert_eq!(status, 200, "{body}");
-    let (status, _, body) = http(
-        port,
-        "POST",
-        "/api/console/agent/context",
-        Some(&json!({ "sources": ["content"], "maxChars": 1000 }).to_string()),
-        &admin_headers,
-    );
-    assert_eq!(status, 200, "{body}");
     let (status, _, body) = http(port, "GET", "/api/agent/context", None, &member_a_only);
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["sources"], json!(["content"]));
@@ -927,9 +984,13 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         &member_a_headers,
     );
     assert_eq!(status, 200, "{body}");
+    // 上下文装配的片段只进入本次模型请求：运行记录（含上下文元信息）不含片段正文；
+    // 对话消息里可见的片段只来自成员已批准执行的 host__context-search 工具结果本身。
     assert!(
-        !body.contains(SECRET_CONTEXT_SNIPPET),
-        "对话响应不得包含上下文片段正文：{body}"
+        !json_body(&body)["conversation"]["runs"]
+            .to_string()
+            .contains(SECRET_CONTEXT_SNIPPET),
+        "运行记录不得包含上下文片段正文：{body}"
     );
     let conv = json_body(&body)["conversation"].clone();
     let context_meta = &last_run(&conv)["context"];
@@ -956,8 +1017,8 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
     // 6.5) 成员运行生命周期复用：取消（等待审批中）、重试（已取消最近运行）与拒绝工具调用。
     model.push_reply(assistant_tool_calls(&[(
         "call_cancel_1",
-        "host__system-health",
-        json!({}),
+        "host__context-search",
+        json!({ "query": "星云" }),
     )]));
     let (status, _, body) = http(
         port,
@@ -984,7 +1045,7 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
     assert!(
         messages_of(&cancelled)
             .iter()
-            .any(|msg| msg["role"] == "tool" && msg["toolName"] == "host__system-health"),
+            .any(|msg| msg["role"] == "tool" && msg["toolName"] == "host__context-search"),
         "取消运行应补齐工具占位消息：{cancelled}"
     );
 
@@ -1007,8 +1068,8 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
 
     model.push_reply(assistant_tool_calls(&[(
         "call_deny_1",
-        "host__system-health",
-        json!({}),
+        "host__context-search",
+        json!({ "query": "星云" }),
     )]));
     let (status, _, body) = http(
         port,
@@ -1052,6 +1113,150 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         messages_of(&denied_conv).last().unwrap()["content"],
         SECRET_DENY_REPLY
     );
+
+    // 6.6) 最小权限：成员运行请求实例级宿主工具时，工具对其不可见即不可调用——
+    //      不登记待审批、不自动批准、不产生 agent.tool.request 审计，而是即时回填「工具不存在或当前不可用」后完成运行。
+    for (call_id, tool_name, args) in [
+        ("call_scope_users", "host__users-list", json!({})),
+        (
+            "call_scope_audit",
+            "host__audit-query",
+            json!({ "actionPrefix": "agent." }),
+        ),
+        ("call_scope_backup", "host__backup-status", json!({})),
+        ("call_scope_health", "host__system-health", json!({})),
+    ] {
+        model.push_reply(assistant_tool_calls(&[(call_id, tool_name, args)]));
+        model.push_reply(assistant_text(SECRET_SCOPE_REPLY));
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &format!("/api/agent/conversations/{conv_a_id}/messages"),
+            Some(&json!({ "text": format!("尝试调用实例级工具 {tool_name}") }).to_string()),
+            &member_a_headers,
+        );
+        assert_eq!(status, 200, "{tool_name}：{body}");
+        let conv = json_body(&body)["conversation"].clone();
+        assert_eq!(
+            last_run(&conv)["status"],
+            "completed",
+            "{tool_name} 不应因实例级工具中断运行：{conv}"
+        );
+        assert!(
+            last_run(&conv)["pending"]
+                .as_array()
+                .map(|items| items.is_empty())
+                .unwrap_or(true),
+            "{tool_name} 不得登记为待审批调用：{conv}"
+        );
+        let tool_message = messages_of(&conv)
+            .iter()
+            .rev()
+            .find(|msg| msg["role"] == "tool" && msg["toolName"] == tool_name)
+            .unwrap_or_else(|| panic!("{tool_name} 应回填工具不可用消息：{conv}"));
+        assert!(
+            tool_message["content"]
+                .as_str()
+                .unwrap_or("")
+                .contains("工具不存在或当前不可用"),
+            "{tool_name} 应即时回填工具不可用：{tool_message}"
+        );
+        assert_eq!(
+            messages_of(&conv).last().unwrap()["content"],
+            SECRET_SCOPE_REPLY,
+            "{tool_name} 回填错误后运行应继续完成：{conv}"
+        );
+    }
+
+    // 6.7) 纵深防御：即便对话里存在伪造/遗留的实例级待审批调用（把待审批工具名改成 host__users-list），
+    //      成员批准或拒绝一律 403 agent.tool-forbidden 并记失败审计、执行标记为 false；
+    //      还原为成员安全工具后，成员仍可正常批准并执行。
+    model.push_reply(assistant_tool_calls(&[(
+        "call_tamper_1",
+        "host__context-search",
+        json!({ "query": "星云" }),
+    )]));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/messages"),
+        Some(&json!({ "text": "审批越权校验" }).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let waiting = json_body(&body)["conversation"].clone();
+    assert_eq!(last_run(&waiting)["status"], "waiting_approval");
+    let tamper_run_id = last_run(&waiting)["runId"].as_str().unwrap().to_string();
+    let tamper_invocation = last_run(&waiting)["pending"][0]["invocationId"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let state_path = site.join("data/ops/agent.json");
+    let rewrite_pending_tool = |tool_name: &str| {
+        let raw = std::fs::read_to_string(&state_path).expect("读取 agent.json");
+        let mut state: Value = serde_json::from_str(&raw).expect("解析 agent.json");
+        let conversation = state["conversations"]
+            .as_array_mut()
+            .expect("agent.json 应包含 conversations")
+            .iter_mut()
+            .find(|conv| conv["id"] == conv_a_id.as_str())
+            .expect("agent.json 应包含成员对话");
+        let run = conversation["runs"]
+            .as_array_mut()
+            .expect("对话应包含 runs")
+            .iter_mut()
+            .find(|run| run["runId"] == tamper_run_id.as_str())
+            .expect("对话应包含待审批运行");
+        let pending = run["pending"]
+            .as_array_mut()
+            .expect("运行应包含 pending")
+            .iter_mut()
+            .find(|item| item["invocationId"] == tamper_invocation.as_str())
+            .expect("运行应包含待审批调用");
+        pending["toolName"] = json!(tool_name);
+        std::fs::write(&state_path, serde_json::to_string(&state).unwrap())
+            .expect("写回 agent.json");
+    };
+    rewrite_pending_tool("host__users-list");
+    for suffix in ["approve", "deny"] {
+        let (status, _, body) = http(
+            port,
+            "POST",
+            &format!(
+                "/api/agent/conversations/{conv_a_id}/runs/{tamper_run_id}/pending/{tamper_invocation}/{suffix}"
+            ),
+            Some(&json!({}).to_string()),
+            &member_a_headers,
+        );
+        assert_eq!(status, 403, "伪造实例级工具 {suffix}：{body}");
+        assert_eq!(json_body(&body)["code"], "agent.tool-forbidden", "{body}");
+    }
+    rewrite_pending_tool("host__context-search");
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!(
+            "/api/agent/conversations/{conv_a_id}/runs/{tamper_run_id}/pending/{tamper_invocation}/approve"
+        ),
+        Some(&json!({}).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "还原为成员安全工具后应可批准：{body}");
+    let approved = json_body(&body);
+    assert_eq!(approved["approved"], true);
+    assert_eq!(approved["executed"], true);
+    assert_eq!(approved["tool"], "host__context-search");
+    model.push_reply(assistant_text("越权校验后继续完成"));
+    let (status, _, body) = http(
+        port,
+        "POST",
+        &format!("/api/agent/conversations/{conv_a_id}/runs/{tamper_run_id}/continue"),
+        Some(&json!({}).to_string()),
+        &member_a_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let tamper_done = json_body(&body)["conversation"].clone();
+    assert_eq!(last_run(&tamper_done)["status"], "completed");
 
     // 7) 审计：沿用 agent.* 动作，补齐操作者/归属，只记元信息、不记消息/回复/工具输入输出/上下文片段。
     let (status, _, body) = http(
@@ -1102,9 +1307,55 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         member_events.iter().any(|event| {
             event["action"] == "agent.tool.approve"
                 && event["detail"]["ownerAccountId"] == member_a_id.as_str()
-                && event["detail"]["tool"] == "host__system-health"
+                && event["detail"]["tool"] == "host__context-search"
         }),
         "成员工具审批审计应带操作者与归属：{member_events:?}"
+    );
+    // 最小权限审计：实例级宿主工具从未被登记为待审批调用（无 agent.tool.request）；
+    // 伪造的 host__users-list 审批尝试只留下失败审计（reason=agent.tool-forbidden，不执行）。
+    let instance_tools = [
+        "host__system-health",
+        "host__audit-query",
+        "host__backup-status",
+        "host__users-list",
+    ];
+    for event in events {
+        if event["action"] == "agent.tool.request" {
+            let tool = event["detail"]["tool"].as_str().unwrap_or("");
+            assert!(
+                !instance_tools.contains(&tool),
+                "成员对话不应为实例级工具登记待审批调用：{event}"
+            );
+        }
+    }
+    assert!(
+        !events.iter().any(|event| {
+            event["action"] != "agent.tool.approve"
+                && event["action"] != "agent.tool.deny"
+                && instance_tools.contains(&event["detail"]["tool"].as_str().unwrap_or(""))
+        }),
+        "实例级工具只应出现在被拒绝的审批/拒绝尝试审计里"
+    );
+    let forbidden_events: Vec<&Value> = events
+        .iter()
+        .filter(|event| {
+            (event["action"] == "agent.tool.approve" || event["action"] == "agent.tool.deny")
+                && event["detail"]["tool"] == "host__users-list"
+        })
+        .collect();
+    assert_eq!(
+        forbidden_events.len(),
+        2,
+        "伪造实例级工具的批准与拒绝尝试都应记录审计：{forbidden_events:?}"
+    );
+    assert!(
+        forbidden_events.iter().all(|event| {
+            event["outcome"] == "failure"
+                && event["detail"]["reason"] == "agent.tool-forbidden"
+                && event["detail"]["result"] == "forbidden"
+                && event["detail"]["ownerAccountId"] == member_a_id.as_str()
+        }),
+        "伪造实例级工具的审批尝试应记录失败审计：{forbidden_events:?}"
     );
     for secret in [
         API_KEY,
@@ -1118,6 +1369,7 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         SECRET_RETRY_REPLY,
         SECRET_DENY_INPUT,
         SECRET_DENY_REPLY,
+        SECRET_SCOPE_REPLY,
     ] {
         assert!(!body.contains(secret), "审计不得包含正文或密钥（{secret}）");
     }
