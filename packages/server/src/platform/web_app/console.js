@@ -67,9 +67,13 @@
     content: null,
     contentError: '',
     contentFilters: { type: '', status: '', q: '' },
+    contentSelected: {},
     media: null,
     mediaError: '',
     mediaBusy: false,
+    mediaSelected: {},
+    backupSelected: {},
+    batchBusy: false,
     settings: null,
     settingsCat: 'site',
     settingsQuery: '',
@@ -792,6 +796,110 @@
     return skeletonView(kind || 'cards', message);
   }
 
+  /* -------------------- 批量操作框架 -------------------- */
+
+  function batchSelectionIds(map) {
+    var list = [];
+    Object.keys(map || {}).forEach(function (key) {
+      if (map[key]) list.push(key);
+    });
+    return list;
+  }
+
+  function batchSelectionPrune(map, valid) {
+    var keep = {};
+    Object.keys(map || {}).forEach(function (key) {
+      if (map[key] && valid[key]) keep[key] = true;
+    });
+    return keep;
+  }
+
+  function createBatchBar(options) {
+    var selectAll = options.showSelectAll === false ? null : h('input', {
+      class: 'batch-check', type: 'checkbox',
+      'aria-label': options.selectAllLabel || '全选当前列表'
+    });
+    var countLabel = h('span', { class: 'batch-count' });
+    var actionsWrap = h('div', { class: 'batch-actions' });
+    (options.actions || []).forEach(function (action) {
+      actionsWrap.appendChild(h('button', {
+        class: 'btn btn-sm' + (action.danger ? ' danger' : ''),
+        type: 'button', text: action.label,
+        onclick: action.run
+      }));
+    });
+    if (selectAll) {
+      selectAll.addEventListener('change', function () { options.onToggleAll(selectAll.checked); });
+    }
+    var el = h('div', {
+      class: 'batch-bar', role: 'region', 'aria-label': options.label || '批量操作'
+    });
+    if (selectAll) {
+      el.appendChild(h('label', { class: 'check batch-all' },
+        selectAll, h('span', { text: options.selectAllLabel || '全选当前列表' })));
+    }
+    el.appendChild(countLabel);
+    el.appendChild(h('span', { class: 'spacer' }));
+    el.appendChild(actionsWrap);
+    function update(selectedCount, total, busy) {
+      var en = settingsUiLang() === 'en';
+      countLabel.textContent = (en ? 'Selected ' : '已选 ') + selectedCount + ' / ' + total;
+      if (selectAll) {
+        selectAll.checked = total > 0 && selectedCount === total;
+        selectAll.indeterminate = selectedCount > 0 && selectedCount < total;
+        selectAll.disabled = total === 0 || !!busy;
+      }
+      Array.prototype.forEach.call(actionsWrap.children, function (btn) {
+        btn.disabled = selectedCount === 0 || !!busy;
+      });
+    }
+    return { el: el, update: update };
+  }
+
+  async function runBatchItems(items, worker, labelFn) {
+    var result = { succeeded: [], failures: [] };
+    for (var i = 0; i < items.length; i += 1) {
+      var item = items[i];
+      var label = labelFn ? labelFn(item) : String(i + 1);
+      try {
+        await worker(item);
+        result.succeeded.push(label);
+      } catch (err) {
+        result.failures.push({ label: label, message: (err && err.message) || String(err) });
+      }
+    }
+    return result;
+  }
+
+  function showBatchResultDialog(options) {
+    var failures = options.failures || [];
+    var rows = failures.slice(0, 20).map(function (item) {
+      return [item.label || '—', item.message || '失败'];
+    });
+    if (failures.length > 20) rows.push(['其余', '还有 ' + (failures.length - 20) + ' 项失败']);
+    return showConfirmDialog({
+      title: options.title || '批量操作部分失败',
+      desc: options.desc,
+      rows: rows,
+      confirmText: '知道了',
+      confirmOnly: true
+    });
+  }
+
+  async function reportBatchOutcome(actionZh, result, unitZh, actionEn, unitEn) {
+    var en = settingsUiLang() === 'en';
+    var total = result.succeeded.length + result.failures.length;
+    if (!result.failures.length) {
+      toast(en ? (actionEn + ' ' + total + ' ' + unitEn) : ('已' + actionZh + ' ' + total + ' ' + unitZh), 'success');
+      return;
+    }
+    var desc = en
+      ? (actionEn + ': ' + result.succeeded.length + ' succeeded, ' + result.failures.length + ' failed.')
+      : ('批量' + actionZh + '：成功 ' + result.succeeded.length + ' ' + unitZh + '，失败 ' + result.failures.length + ' ' + unitZh + '。');
+    toast(desc, 'error');
+    await showBatchResultDialog({ desc: desc, failures: result.failures });
+  }
+
   /* -------------------- 视图：总览 -------------------- */
 
   function statCard(label, value, note) {
@@ -927,8 +1035,10 @@
         class: 'btn ' + (options.danger ? 'danger' : 'primary'),
         type: 'button', text: options.confirmText || '确认'
       });
-      dialog.appendChild(h('div', { class: 'card-foot modal-foot' },
-        h('span', { class: 'spacer' }), cancelBtn, confirmBtn));
+      var foot = h('div', { class: 'card-foot modal-foot' }, h('span', { class: 'spacer' }));
+      if (!options.confirmOnly) foot.appendChild(cancelBtn);
+      foot.appendChild(confirmBtn);
+      dialog.appendChild(foot);
       backdrop.appendChild(dialog);
 
       function finish(result) {
@@ -1201,6 +1311,39 @@
     }
   }
 
+  function currentMediaAssets() {
+    return (state.media && state.media.assets) || [];
+  }
+
+  async function runMediaBatchDelete() {
+    if (state.batchBusy) return;
+    var assets = currentMediaAssets().filter(function (asset) {
+      return !!state.mediaSelected[asset.id] && !(asset.usedBy > 0);
+    });
+    if (!assets.length) return;
+    var rows = assets.slice(0, 8).map(function (asset) {
+      return ['文件', asset.filename + (asset.sha256 ? ' · ' + asset.sha256.slice(0, 12) + '…' : '')];
+    });
+    if (assets.length > 8) rows.push(['其余', '还有 ' + (assets.length - 8) + ' 个媒体']);
+    var confirmed = await showConfirmDialog({
+      title: '批量删除媒体',
+      desc: '将永久删除选中的 ' + assets.length + ' 个媒体资产及对象文件；仍被内容引用的媒体不能删除。',
+      rows: rows,
+      confirmText: '删除 ' + assets.length + ' 个媒体',
+      danger: true,
+      warning: '删除后不可恢复；仅未被任何内容引用的媒体可删除。'
+    });
+    if (!confirmed) return;
+    state.batchBusy = true;
+    var result = await runBatchItems(assets, function (asset) {
+      return api('DELETE', '/api/console/content/media/' + encodeURIComponent(asset.id));
+    }, function (asset) { return asset.filename || asset.id; });
+    state.batchBusy = false;
+    state.mediaSelected = {};
+    await reloadMedia();
+    await reportBatchOutcome('删除', result, '项', 'Deleted', 'items');
+  }
+
   function viewMedia() {
     var wrap = h('div', null, pageHead('管理', '媒体', '内容寻址的图片与附件库：上传后生成尺寸变体，内容按 /media/<sha256> 引用。'));
     if (state.mediaError) wrap.appendChild(h('div', { class: 'notice error', text: state.mediaError }));
@@ -1248,6 +1391,29 @@
     );
     wrap.appendChild(usageCard);
 
+    var selectableAssets = assets.filter(function (asset) { return !(asset.usedBy > 0); });
+    var selectableMap = {};
+    selectableAssets.forEach(function (asset) { selectableMap[asset.id] = true; });
+    state.mediaSelected = batchSelectionPrune(state.mediaSelected, selectableMap);
+    var mediaChecks = {};
+    var mediaBatchBar = createBatchBar({
+      label: '批量操作媒体',
+      selectAllLabel: '全选可删除项',
+      actions: [{ label: '批量删除', danger: true, run: runMediaBatchDelete }],
+      onToggleAll: function (checked) {
+        selectableAssets.forEach(function (asset) {
+          if (checked) state.mediaSelected[asset.id] = true;
+          else delete state.mediaSelected[asset.id];
+        });
+        syncMediaBatch();
+      }
+    });
+    function syncMediaBatch() {
+      var count = batchSelectionIds(state.mediaSelected).length;
+      mediaBatchBar.update(count, selectableAssets.length, state.batchBusy);
+      Object.keys(mediaChecks).forEach(function (id) { mediaChecks[id].checked = !!state.mediaSelected[id]; });
+    }
+
     var listCard = h('section', { class: 'card' },
       h('div', { class: 'card-head' },
         h('div', null,
@@ -1257,8 +1423,17 @@
     if (!assets.length) {
       listCard.appendChild(h('div', { class: 'empty', text: '暂无媒体' }));
     } else {
+      listCard.appendChild(mediaBatchBar.el);
       var grid = h('div', { class: 'media-grid' });
       assets.forEach(function (asset) {
+        var selectableAsset = !(asset.usedBy > 0);
+        var assetCheck = h('input', {
+          class: 'batch-check', type: 'checkbox', 'aria-label': '选择媒体',
+          disabled: selectableAsset ? null : true,
+          title: selectableAsset ? null : '仍被内容引用，无法删除'
+        });
+        assetCheck.checked = !!state.mediaSelected[asset.id];
+        if (selectableAsset) mediaChecks[asset.id] = assetCheck;
         var isImage = (asset.mime || '').indexOf('image/') === 0;
         var thumbChildren = [];
         if (isImage) {
@@ -1282,9 +1457,11 @@
           onclick: function () { deleteMediaAsset(asset); }
         });
         var variants = (asset.variants || []).map(function (v) { return v.name + ' ' + v.width + 'w'; }).join(' · ');
-        grid.appendChild(h('article', { class: 'media-card' },
+        var cardNode = h('article', { class: 'media-card' + (state.mediaSelected[asset.id] ? ' is-selected' : '') },
           h('div', { class: 'media-thumb' }, thumbChildren),
           h('div', { class: 'media-body' },
+            h('label', { class: 'media-select-row' }, assetCheck,
+              h('span', { text: selectableAsset ? '选择' : '已引用不可删除' })),
             h('div', { class: 'media-title', text: asset.title || asset.filename, title: asset.filename }),
             h('div', { class: 'item-meta mono', text: asset.sha256.slice(0, 16) + '…' }),
             metaBadges,
@@ -1296,9 +1473,17 @@
               h('a', { class: 'btn ghost btn-sm', href: asset.url, target: '_blank', rel: 'noopener', text: '打开' }),
               deleteBtn)
           )
-        ));
+        );
+        assetCheck.addEventListener('change', function () {
+          if (assetCheck.checked) state.mediaSelected[asset.id] = true;
+          else delete state.mediaSelected[asset.id];
+          cardNode.classList.toggle('is-selected', assetCheck.checked);
+          syncMediaBatch();
+        });
+        grid.appendChild(cardNode);
       });
       listCard.appendChild(grid);
+      syncMediaBatch();
     }
     wrap.appendChild(listCard);
     return wrap;
@@ -1381,6 +1566,50 @@
     }
   }
 
+  function currentContentItems() {
+    var data = state.content;
+    return (data && data.entries && data.entries.items) || [];
+  }
+
+  async function runContentBatchStatus(status, actionZh, actionEn) {
+    if (state.batchBusy) return;
+    var items = currentContentItems().filter(function (item) { return !!state.contentSelected[item.id]; });
+    if (!items.length) return;
+    state.batchBusy = true;
+    var result = await runBatchItems(items, function (item) {
+      return api('POST', '/api/console/content/entries/' + encodeURIComponent(item.id) + '/status', { status: status });
+    }, function (item) { return item.title || item.id; });
+    state.batchBusy = false;
+    state.contentSelected = {};
+    await reloadContent();
+    await reportBatchOutcome(actionZh, result, '项', actionEn, 'items');
+  }
+
+  async function runContentBatchDelete() {
+    if (state.batchBusy) return;
+    var items = currentContentItems().filter(function (item) { return !!state.contentSelected[item.id]; });
+    if (!items.length) return;
+    var rows = items.slice(0, 8).map(function (item) { return ['标题', item.title || item.id]; });
+    if (items.length > 8) rows.push(['其余', '还有 ' + (items.length - 8) + ' 条内容']);
+    var confirmed = await showConfirmDialog({
+      title: '批量删除内容',
+      desc: '将永久删除选中的 ' + items.length + ' 条内容，删除后不可恢复；已发布内容的公开页面会立即返回 404。',
+      rows: rows,
+      confirmText: '删除 ' + items.length + ' 条内容',
+      danger: true,
+      warning: '删除后不可恢复；请确认已备份或不再需要这些内容。'
+    });
+    if (!confirmed) return;
+    state.batchBusy = true;
+    var result = await runBatchItems(items, function (item) {
+      return api('DELETE', '/api/console/content/entries/' + encodeURIComponent(item.id));
+    }, function (item) { return item.title || item.id; });
+    state.batchBusy = false;
+    state.contentSelected = {};
+    await reloadContent();
+    await reportBatchOutcome('删除', result, '项', 'Deleted', 'items');
+  }
+
   async function deleteContentType(type) {
     var confirmed = await showConfirmDialog({
       title: '删除内容类型',
@@ -1456,6 +1685,32 @@
     );
     wrap.appendChild(toolbar);
 
+    var validIds = {};
+    items.forEach(function (item) { validIds[item.id] = true; });
+    state.contentSelected = batchSelectionPrune(state.contentSelected, validIds);
+    var rowChecks = {};
+    var selectAllBox = null;
+    var contentBatchBar = createBatchBar({
+      label: '批量操作内容',
+      showSelectAll: false,
+      actions: [
+        { label: '批量发布', run: function () { runContentBatchStatus('published', '发布', 'Published'); } },
+        { label: '批量撤回', run: function () { runContentBatchStatus('draft', '撤回', 'Unpublished'); } },
+        { label: '批量归档', run: function () { runContentBatchStatus('archived', '归档', 'Archived'); } },
+        { label: '批量删除', danger: true, run: runContentBatchDelete }
+      ]
+    });
+    function syncContentBatch() {
+      var count = batchSelectionIds(state.contentSelected).length;
+      contentBatchBar.update(count, items.length, state.batchBusy);
+      Object.keys(rowChecks).forEach(function (id) { rowChecks[id].checked = !!state.contentSelected[id]; });
+      if (selectAllBox) {
+        selectAllBox.checked = items.length > 0 && count === items.length;
+        selectAllBox.indeterminate = count > 0 && count < items.length;
+        selectAllBox.disabled = !items.length || state.batchBusy;
+      }
+    }
+
     var listCard = h('section', { class: 'card' },
       h('div', { class: 'card-head' },
         h('div', null,
@@ -1466,8 +1721,19 @@
     if (!items.length) {
       listCard.appendChild(h('div', { class: 'empty', text: f.type || f.status || f.q ? '没有符合筛选条件的内容' : '暂无内容' }));
     } else {
+      listCard.appendChild(contentBatchBar.el);
       var tbody = h('tbody');
       items.forEach(function (item) {
+        var rowCheck = h('input', {
+          class: 'batch-check', type: 'checkbox', 'aria-label': '选择内容'
+        });
+        rowCheck.checked = !!state.contentSelected[item.id];
+        rowCheck.addEventListener('change', function () {
+          if (rowCheck.checked) state.contentSelected[item.id] = true;
+          else delete state.contentSelected[item.id];
+          syncContentBatch();
+        });
+        rowChecks[item.id] = rowCheck;
         var chips = h('span', { class: 'content-chips' });
         (item.terms || []).forEach(function (term) {
           chips.appendChild(h('span', { class: 'badge muted', text: (term.taxonomy === 'category' ? '分类：' : '标签：') + term.name }));
@@ -1484,6 +1750,7 @@
         }
         actions.push(h('button', { class: 'btn ghost btn-sm danger', type: 'button', text: '删除', onclick: function () { deleteContentEntry(item); } }));
         tbody.appendChild(h('tr', null,
+          h('td', { class: 'batch-check-cell' }, rowCheck),
           h('td', null,
             h('div', { class: 'content-title', text: item.title }),
             h('div', { class: 'item-meta mono', text: '/' + item.typeKey + '/' + item.slug })),
@@ -1494,12 +1761,22 @@
           h('td', null, h('div', { class: 'content-actions' }, actions))
         ));
       });
+      selectAllBox = h('input', { class: 'batch-check', type: 'checkbox', 'aria-label': '全选当前列表' });
+      selectAllBox.addEventListener('change', function () {
+        items.forEach(function (item) {
+          if (selectAllBox.checked) state.contentSelected[item.id] = true;
+          else delete state.contentSelected[item.id];
+        });
+        syncContentBatch();
+      });
       listCard.appendChild(h('div', { class: 'table-wrap' },
         h('table', { class: 'facts content-table' },
           h('thead', null, h('tr', null,
+            h('th', { class: 'batch-check-cell' }, selectAllBox),
             h('th', { text: '标题' }), h('th', { text: '类型' }), h('th', { text: '状态' }),
             h('th', { text: '分类与标签' }), h('th', { text: '更新时间' }), h('th', { text: '操作' }))),
           tbody)));
+      syncContentBatch();
     }
     wrap.appendChild(listCard);
 
@@ -6429,6 +6706,60 @@
     return card;
   }
 
+  async function runBackupBatchDelete() {
+    if (state.batchBusy) return;
+    var backups = (state.backups || []).filter(function (item) { return !!state.backupSelected[item.name]; });
+    if (!backups.length) return;
+    var names = backups.map(function (item) { return item.name; });
+    var preRestore = names.filter(function (name) { return name.indexOf('pre-restore-') === 0; });
+    var rows = names.slice(0, 8).map(function (name) { return ['备份名称', name]; });
+    if (names.length > 8) rows.push(['其余', '还有 ' + (names.length - 8) + ' 个备份']);
+    var confirmed = await showConfirmDialog({
+      title: '批量删除备份',
+      desc: '将永久删除选中的 ' + names.length + ' 个备份及其全部文件，删除后无法恢复。',
+      rows: rows,
+      confirmText: '删除 ' + names.length + ' 个备份',
+      danger: true,
+      warning: preRestore.length
+        ? '选中的恢复前安全备份默认受保护，确认后还需要再次显式确认。被恢复计划引用的备份会被服务端拒绝删除。'
+        : '删除后无法下载或用于恢复；被恢复计划引用的备份会被服务端拒绝删除。'
+    });
+    if (!confirmed) return;
+    if (preRestore.length) {
+      var preRows = preRestore.slice(0, 8).map(function (name) { return ['备份名称', name]; });
+      if (preRestore.length > 8) preRows.push(['其余', '还有 ' + (preRestore.length - 8) + ' 个恢复前安全备份']);
+      var second = await showConfirmDialog({
+        title: '再次确认删除恢复前安全备份',
+        desc: '选中的恢复前安全备份默认受保护，再次确认将永久删除以下 ' + preRestore.length + ' 个备份。',
+        rows: preRows,
+        confirmText: '仍要删除',
+        danger: true,
+        warning: '此操作不可撤销。'
+      });
+      if (!second) return;
+    }
+    state.batchBusy = true;
+    var result = await runBatchItems(backups, function (item) {
+      var payload = { confirm: true };
+      if (item.name.indexOf('pre-restore-') === 0) payload.confirmProtected = true;
+      return api('DELETE', '/api/console/backups/' + encodeURIComponent(item.name), payload);
+    }, function (item) { return item.name; });
+    state.batchBusy = false;
+    if (state.restoreBackupName && names.indexOf(state.restoreBackupName) !== -1) {
+      state.restoreBackupName = '';
+      state.restoreReport = null;
+      state.restoreError = null;
+    }
+    state.backupSelected = {};
+    try {
+      await loadBackup();
+    } catch (err) {
+      state.backupError = (err && err.message) || String(err);
+    }
+    render();
+    await reportBatchOutcome('删除', result, '个备份', 'Deleted', 'backups');
+  }
+
   async function deleteBackup(name) {
     var preRestore = name.indexOf('pre-restore-') === 0;
     var confirmed = await showConfirmDialog({
@@ -6743,9 +7074,31 @@
     filesCard.appendChild(form);
 
     var backups = state.backups || [];
+    var validBackupNames = {};
+    backups.forEach(function (item) { validBackupNames[item.name] = true; });
+    state.backupSelected = batchSelectionPrune(state.backupSelected, validBackupNames);
+    var backupChecks = {};
+    var backupBatchBar = createBatchBar({
+      label: '批量操作备份',
+      selectAllLabel: '全选当前列表',
+      actions: [{ label: '批量删除', danger: true, run: runBackupBatchDelete }],
+      onToggleAll: function (checked) {
+        backups.forEach(function (item) {
+          if (checked) state.backupSelected[item.name] = true;
+          else delete state.backupSelected[item.name];
+        });
+        syncBackupBatch();
+      }
+    });
+    function syncBackupBatch() {
+      var count = batchSelectionIds(state.backupSelected).length;
+      backupBatchBar.update(count, backups.length, state.batchBusy);
+      Object.keys(backupChecks).forEach(function (name) { backupChecks[name].checked = !!state.backupSelected[name]; });
+    }
     if (!backups.length) {
       filesCard.appendChild(h('div', { class: 'empty', text: 'backups/ 里还没有备份' }));
     } else {
+      filesCard.appendChild(backupBatchBar.el);
       var list = h('dl', { class: 'rows' });
       backups.forEach(function (item) {
         var href = '/api/console/backups/' + encodeURIComponent(item.name) + '/download';
@@ -6754,6 +7107,16 @@
           class: 'btn btn-sm danger', type: 'button', text: '删除',
           onclick: function () { deleteBackup(item.name); }
         });
+        var backupCheck = h('input', {
+          class: 'batch-check', type: 'checkbox', 'aria-label': '选择备份'
+        });
+        backupCheck.checked = !!state.backupSelected[item.name];
+        backupCheck.addEventListener('change', function () {
+          if (backupCheck.checked) state.backupSelected[item.name] = true;
+          else delete state.backupSelected[item.name];
+          syncBackupBatch();
+        });
+        backupChecks[item.name] = backupCheck;
         var tags = [];
         if (item.name.indexOf('pre-restore-') === 0) {
           tags.push(h('span', { class: 'badge warn', text: '恢复前安全备份' }));
@@ -6764,6 +7127,7 @@
         list.appendChild(h('div', { class: 'row' },
           h('dt', { text: item.name }),
           h('dd', null,
+            h('label', { class: 'batch-inline-check' }, backupCheck),
             h('span', { text: formatTimestamp(item.createdAtMs) }), ' ',
             h('span', { class: 'badge muted', text: formatBytes(item.sizeBytes) + ' · ' + item.files + ' 文件' }), ' ',
             tags,
@@ -6774,6 +7138,7 @@
         ));
       });
       filesCard.appendChild(list);
+      syncBackupBatch();
     }
     wrap.appendChild(filesCard);
     wrap.appendChild(retentionCard());

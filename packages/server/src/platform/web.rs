@@ -2214,6 +2214,9 @@ mod tests {
             "prefers-reduced-motion",
             ".settings-search",
             ".state-card",
+            ".batch-bar",
+            ".batch-check-cell",
+            ".media-card.is-selected",
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
@@ -2229,6 +2232,22 @@ mod tests {
             "settingsQuery",
             "搜索设置项…",
             "没有找到匹配的设置项",
+            "createBatchBar",
+            "runBatchItems",
+            "showBatchResultDialog",
+            "reportBatchOutcome",
+            "batchSelectionIds",
+            "batchSelectionPrune",
+            "runContentBatchStatus",
+            "runContentBatchDelete",
+            "runMediaBatchDelete",
+            "runBackupBatchDelete",
+            "contentSelected",
+            "mediaSelected",
+            "backupSelected",
+            "batch-check-cell",
+            "media-select-row",
+            "batch-inline-check",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2265,6 +2284,9 @@ mod tests {
             "'清空搜索': 'Clear search'",
             "'没有找到匹配的设置项': 'No matching settings found'",
             "'加载失败': 'Failed to load'",
+            "'批量删除': 'Batch delete'",
+            "'批量操作部分失败': 'Some batch actions failed'",
+            "'选中的恢复前安全备份默认受保护，确认后还需要再次显式确认。被恢复计划引用的备份会被服务端拒绝删除。':",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

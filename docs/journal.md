@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2026-12-31 · 控制台交互第二批：批量操作框架（内容 / 媒体 / 备份）
+- 做了什么：`console.js` 新增统一批量操作框架（`batchSelectionIds`/`batchSelectionPrune`/`createBatchBar`/`runBatchItems`/`showBatchResultDialog`/`reportBatchOutcome`，`showConfirmDialog` 支持 `confirmOnly`），接入内容列表（表头与行多选、当前列表全选、批量发布/撤回/归档/删除）、媒体库（仅未引用媒体可勾选、批量删除）与备份列表（批量删除，恢复前安全备份二次确认并带 `confirmProtected`）；所有删除类操作二次确认、逐项顺序执行并弹出部分失败汇总，选择随筛选/数据自动裁剪，复用既有单项接口与审计；`console.css` 新增批量栏/选择样式，`i18n.js` 补齐中英词条（含 `{n}` 模板）；README 中英与架构基线 §3/§8 同步；纯前端实现无后端接口/字段改动。
+- 验证：`web.rs` 资产单测扩展覆盖批量框架函数、样式与词条；`tests/console_settings.rs` 集成断言补齐批量操作资源标记；`node --check` console.js/app.js/i18n.js 通过并用 Node 校验批量选择/裁剪与顺序执行/部分失败汇总逻辑；`cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，79 个测试目标，463 passed / 0 failed / 1 ignored）全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo run -p xtask -- verify-template`、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：按用户选择继续下一项基线任务（主题预览/截图或作用域 Token/Webhook 等）。
+
 ## 2026-12-31 · 控制台交互补齐第一批：设计令牌 + 统一骨架屏 + 设置搜索
 - 做了什么：`console.css` 将颜色/间距/圆角/字号/字重/行高/阴影/层级/动效与骨架色收敛为亮/暗语义设计令牌并迁移控制台样式（保持视觉与响应式断点不变）；`console.js` 新增统一骨架屏构建（overview/table/grid/form/list/cards + 内联骨架）与错误重试态，替换总览、内容、媒体、备份、设置、更新、任务、事件、健康、工具、Agent、外观、扩展、审计及备份卡加载占位，加载完成/错误切换正常；设置页新增分类与设置项中英关键词搜索（多词匹配、分类命中、匹配项提示、空态与清空，不改分类切换与保存行为）；`i18n.js` 补新词条；纯前端实现无后端接口/字段改动；README 中英与架构基线 §3/§8 同步。
 - 验证：`web.rs` 新增单测覆盖设计令牌完整性（全部 `var()` 有定义、亮暗主题关键令牌）、骨架屏样式/接入点与设置搜索索引/词条；`tests/console_settings.rs` 补充真实服务下控制台 CSS/JS 资源含令牌、骨架屏与设置搜索的集成断言；`node --check` console.js/app.js/i18n.js 通过并校验多词搜索匹配逻辑；`cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，79 个测试目标，463 passed / 0 failed / 1 ignored）全绿；`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo run -p xtask -- verify-template`、`git diff --check` 全绿。

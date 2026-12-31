@@ -526,8 +526,10 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _head, console_css) = http(port, "GET", console_css_path, None, &[]);
     assert_eq!(status, 200, "{console_css}");
     assert!(
-        console_css.contains("--skeleton-base") && console_css.contains(".settings-search"),
-        "控制台样式缺少设计令牌或设置搜索样式"
+        console_css.contains("--skeleton-base")
+            && console_css.contains(".settings-search")
+            && console_css.contains(".batch-bar"),
+        "控制台样式缺少设计令牌、设置搜索或批量操作样式"
     );
     let console_js_path = body
         .split("src=\"")
@@ -541,8 +543,10 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let (status, _head, console_js) = http(port, "GET", console_js_path, None, &[]);
     assert_eq!(status, 200, "{console_js}");
     assert!(
-        console_js.contains("SETTINGS_CATEGORIES") && console_js.contains("skeletonView"),
-        "控制台脚本缺少骨架屏或设置搜索"
+        console_js.contains("SETTINGS_CATEGORIES")
+            && console_js.contains("skeletonView")
+            && console_js.contains("createBatchBar"),
+        "控制台脚本缺少骨架屏、设置搜索或批量操作"
     );
     let (status, _, body) = http(
         port,
