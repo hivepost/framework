@@ -18,8 +18,7 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use hivepost_host::public_page::{
-    render_public_page, PublicBlock, PublicLayout, PublicPageDocument, PublicRenderContext,
-    PUBLIC_PAGE_CSP,
+    render_public_page, PublicLayout, PublicPageDocument, PublicRenderContext, PUBLIC_PAGE_CSP,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -169,7 +168,7 @@ fn render_content_document_response(
     og_image: Option<String>,
     if_none_match: Option<&str>,
 ) -> Response {
-    match PublicPageDocument::parse(document) {
+    match PublicPageDocument::parse_lenient(document) {
         Ok(page) => {
             let seo = PublicSeo {
                 canonical,
@@ -584,13 +583,7 @@ fn error_page_response(
     title: &str,
     message: &str,
 ) -> Response {
-    let page = PublicPageDocument {
-        title: title.to_string(),
-        description: None,
-        blocks: vec![PublicBlock::Paragraph {
-            text: message.to_string(),
-        }],
-    };
+    let page = PublicPageDocument::simple_paragraph(title, None, message);
     render_page_response(state, status, &page)
 }
 

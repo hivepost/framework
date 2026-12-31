@@ -18,6 +18,7 @@ use axum::http::StatusCode;
 use axum::response::{IntoResponse, Response};
 use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
+use hivepost_host::blocks::{BlockContext, BlockRegistry};
 use rand::rngs::OsRng;
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -444,12 +445,15 @@ fn ordered_list_item(line: &str) -> Option<&str> {
     Some(&line[index + 2..])
 }
 
-fn push_block(blocks: &mut Vec<Value>, block: Value) -> Result<(), ContentError> {
+fn push_block(blocks: &mut Vec<Value>, mut block: Value) -> Result<(), ContentError> {
     if blocks.len() >= MAX_BODY_BLOCKS {
         return Err(ContentError::bad_request(
             "content.body",
             format!("正文区块最多 {MAX_BODY_BLOCKS} 个"),
         ));
+    }
+    if let Some(obj) = block.as_object_mut() {
+        obj.insert("schemaVersion".into(), Value::from(1));
     }
     blocks.push(block);
     Ok(())
@@ -1205,6 +1209,17 @@ async fn validate_entry_request(
     };
     let status = validate_status(&request.status)?;
     let blocks = parse_body_blocks(&request.body)?;
+    let registry = BlockRegistry::builtin();
+    for (index, block) in blocks.iter().enumerate() {
+        registry
+            .validate_node(BlockContext::Document, block)
+            .map_err(|error| {
+                ContentError::bad_request(
+                    "content.body",
+                    format!("正文区块[{}]不合法：{}", index, error.message),
+                )
+            })?;
+    }
     let type_row = client
         .query_opt(
             "SELECT fields::text AS fields_text FROM hivepost_platform.content_types WHERE key = $1",
@@ -2182,6 +2197,7 @@ fn media_meta_from_row(row: &tokio_postgres::Row) -> PublicMediaMeta {
 fn media_meta_to_image_block(meta: &PublicMediaMeta, alt_override: Option<&str>) -> Value {
     let mut block = Map::new();
     block.insert("type".into(), Value::String("image".into()));
+    block.insert("schemaVersion".into(), Value::from(1));
     block.insert(
         "src".into(),
         Value::String(format!("/media/{}", meta.sha256)),
