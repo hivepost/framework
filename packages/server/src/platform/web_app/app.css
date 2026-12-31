@@ -58,6 +58,30 @@ p {
   min-height: 32px;
 }
 
+.view-nav {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px 14px;
+  align-items: center;
+  margin: 0 0 12px;
+  padding: 8px 12px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  background: var(--panel);
+  font-size: 13px;
+}
+
+.view-nav a {
+  color: var(--fg);
+  text-decoration: none;
+  border-bottom: 1px solid transparent;
+}
+
+.view-nav a:hover,
+.view-nav a:focus-visible {
+  border-bottom-color: var(--fg);
+}
+
 .panel {
   background: var(--panel);
   border: 1px solid var(--border);

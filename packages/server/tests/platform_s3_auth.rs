@@ -486,11 +486,32 @@ async fn password_policy_v1_forced_change_and_self_change_revokes_other_sessions
         support::auth::login_with_totp(port, ADMIN_USERNAME, ADMIN_PASSWORD);
     assert_eq!(status, 200, "{legacy_body}");
     assert_eq!(legacy_body["passwordChangeRequired"], true);
-    assert_eq!(legacy_body["redirectTo"], "/workspace?onboarding=password");
+    assert_eq!(legacy_body["redirectTo"], "/account?onboarding=password");
     let legacy = Session {
         cookie: format!("hivepost_session={token_legacy}"),
         csrf: legacy_body["csrfToken"].as_str().unwrap().to_string(),
     };
+    // 受限会话可打开 `/account` 页面本身，但其他接口（含隐私导出）仍 403 auth.password-change-required。
+    let legacy_account_page = http(
+        port,
+        "GET",
+        "/account",
+        &[("Cookie".to_string(), legacy.cookie.clone())],
+        None,
+    );
+    assert_eq!(
+        legacy_account_page.status,
+        200,
+        "{}",
+        legacy_account_page.text()
+    );
+    assert!(legacy_account_page
+        .text()
+        .contains("data-app-view=\"account\""));
+    assert!(legacy_account_page.text().contains("账号与安全"));
+    let blocked_privacy = session_get(port, &legacy, "/api/account/privacy/export");
+    assert_eq!(blocked_privacy.status, 403, "{}", blocked_privacy.text());
+    assert_eq!(blocked_privacy.code(), "auth.password-change-required");
     let blocked = session_get(port, &legacy, "/api/workspaces");
     assert_eq!(blocked.status, 403, "{}", blocked.text());
     assert_eq!(blocked.code(), "auth.password-change-required");

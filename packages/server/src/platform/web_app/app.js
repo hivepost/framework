@@ -34,6 +34,16 @@
 
   var appRoot = document.getElementById("app");
   if (!appRoot) return;
+  // 同一 app.js 承载两个视图：`/account`（账户设置：账号与安全/2FA/隐私导出）与
+  // `/workspace`（工作区/首次体验/保险柜）；服务端在页面壳上写入 data-view。
+  var VIEW_ATTR = appRoot.getAttribute("data-view") || "";
+  var APP_VIEW =
+    VIEW_ATTR === "account" || location.pathname === "/account" ? "account" : "workspace";
+  var IS_ACCOUNT_VIEW = APP_VIEW === "account";
+  function memberSpacePath() {
+    var name = session && session.username ? String(session.username) : "";
+    return name ? "/space/" + encodeURIComponent(name) : "/workspace";
+  }
 
   var session = {
     accountId: null,
@@ -706,9 +716,13 @@
         } catch (_) {
           // 会话失效也继续本地清理。
         }
-        requestLock("已退出登录", true);
-        session.csrfToken = null;
-        location.replace("/login?next=%2Fworkspace");
+        if (IS_ACCOUNT_VIEW) {
+          session.csrfToken = null;
+        } else {
+          requestLock("已退出登录", true);
+          session.csrfToken = null;
+        }
+        location.replace(IS_ACCOUNT_VIEW ? "/login?next=%2Faccount" : "/login?next=%2Fworkspace");
       },
     });
     elements.langButton = h("button", {
@@ -724,6 +738,26 @@
     elements.statusBar.appendChild(elements.langButton);
     elements.statusBar.appendChild(elements.lockButton);
     elements.statusBar.appendChild(elements.logoutButton);
+    elements.viewNav = h("nav", {
+      className: "view-nav",
+      id: "view-nav",
+      "aria-label": "视图导航",
+    });
+    if (IS_ACCOUNT_VIEW) {
+      // 账户设置视图：只构建账号与安全面板，不初始化工作区/保险柜面板。
+      elements.securityPanel = h("section", {
+        id: "security-panel",
+        className: "panel",
+        hidden: true,
+      });
+      appRoot.appendChild(h("h1", { text: BRAND + " 账户设置" }));
+      appRoot.appendChild(elements.viewNav);
+      appRoot.appendChild(elements.statusBar);
+      appRoot.appendChild(elements.status);
+      appRoot.appendChild(elements.error);
+      appRoot.appendChild(elements.securityPanel);
+      return;
+    }
     elements.devicePanel = h("section", { id: "device-panel", className: "panel" });
     elements.onboardingPanel = h("section", {
       id: "onboarding-panel",
@@ -801,11 +835,6 @@
     });
     elements.recoveryWizardPanel = h("section", {
       id: "recovery-wizard-panel",
-      className: "panel",
-      hidden: true,
-    });
-    elements.securityPanel = h("section", {
-      id: "security-panel",
       className: "panel",
       hidden: true,
     });
@@ -935,10 +964,10 @@
     elements.vaultPanel.appendChild(elements.vaultIntro);
     elements.vaultPanel.appendChild(elements.vaultBody);
     appRoot.appendChild(h("h1", { text: BRAND + " 工作区" }));
+    appRoot.appendChild(elements.viewNav);
     appRoot.appendChild(elements.statusBar);
     appRoot.appendChild(elements.status);
     appRoot.appendChild(elements.error);
-    appRoot.appendChild(elements.securityPanel);
     appRoot.appendChild(elements.settingsPanel);
     appRoot.appendChild(elements.ordinaryPanel);
     appRoot.appendChild(elements.onboardingPanel);
@@ -2024,7 +2053,7 @@
         key: "account",
         title: "1. 账号与登录",
         done: true,
-        detail: "已登录；口令、TOTP 与账号安全在「账号与安全」中管理。",
+        detail: "已登录；口令、TOTP 与账号安全在「账户设置」（/account）中管理。",
       },
       {
         key: "workspace",
@@ -2187,8 +2216,86 @@
     );
   }
 
+  function renderViewNav() {
+    if (!elements.viewNav) return;
+    clearNode(elements.viewNav);
+    function navLink(href, id, label) {
+      return h("a", { href: href, id: id, text: label });
+    }
+    if (IS_ACCOUNT_VIEW) {
+      elements.viewNav.appendChild(navLink("/workspace", "nav-workspace-link", "进入工作区"));
+    } else {
+      elements.viewNav.appendChild(
+        h("a", {
+          href: "#ordinary-panel",
+          id: "nav-workspace-view",
+          text: "工作区",
+          onclick: function (event) {
+            event.preventDefault();
+            if (elements.ordinaryPanel && elements.ordinaryPanel.scrollIntoView) {
+              try {
+                elements.ordinaryPanel.scrollIntoView({ block: "start" });
+              } catch (_) {}
+            }
+          },
+        })
+      );
+      elements.viewNav.appendChild(
+        h("a", {
+          href: "#onboarding-panel",
+          id: "nav-onboarding-view",
+          text: "首次体验",
+          onclick: function (event) {
+            event.preventDefault();
+            if (elements.onboardingPanel && elements.onboardingPanel.scrollIntoView) {
+              try {
+                elements.onboardingPanel.scrollIntoView({ block: "start" });
+              } catch (_) {}
+            }
+          },
+        })
+      );
+      elements.viewNav.appendChild(
+        h("a", {
+          href: "#vault-panel",
+          id: "nav-vault-view",
+          text: "保险柜",
+          onclick: function (event) {
+            event.preventDefault();
+            local.vaultPanelOpen = true;
+            render();
+            if (elements.vaultPanel && elements.vaultPanel.scrollIntoView) {
+              try {
+                elements.vaultPanel.scrollIntoView({ block: "start" });
+              } catch (_) {}
+            }
+          },
+        })
+      );
+      elements.viewNav.appendChild(navLink("/account", "nav-account-link", "账户设置"));
+    }
+    if (session.username) {
+      elements.viewNav.appendChild(
+        navLink(memberSpacePath(), "nav-space-link", "我的个人空间")
+      );
+    }
+    if (session.instanceAdmin) {
+      elements.viewNav.appendChild(navLink("/console", "nav-console-link", "控制台"));
+    }
+  }
+
   function render() {
     if (!elements.status) renderShell();
+    renderViewNav();
+    if (IS_ACCOUNT_VIEW) {
+      if (elements.lockButton) elements.lockButton.hidden = true;
+      if (elements.logoutButton) elements.logoutButton.hidden = false;
+      if (elements.securityPanel) {
+        elements.securityPanel.hidden = false;
+        renderSecurityPanel();
+      }
+      return;
+    }
     if (elements.lockButton) elements.lockButton.hidden = !local.unlocked;
     if (elements.logoutButton) elements.logoutButton.hidden = false;
     if (!local.unlocked) {
@@ -2196,10 +2303,6 @@
       local.totpSetupOpen = false;
     }
     var restricted = Boolean(local.restricted);
-    if (elements.securityPanel) {
-      elements.securityPanel.hidden = false;
-      renderSecurityPanel();
-    }
     renderSettingsPanel();
     renderOrdinaryPanel();
     renderOnboarding();
@@ -5656,8 +5759,9 @@
             });
             session.passwordChangeRequired = false;
             if (local.restricted === "password") {
-              setStatus("口令已修改，正在刷新…", "ok");
-              location.replace("/workspace");
+              local.restricted = null;
+              setStatus("口令已修改，正在进入…", "ok");
+              location.replace(session.instanceAdmin ? "/console" : memberSpacePath());
               return;
             }
             setStatus("口令已修改；其他设备会话已撤销。", "ok");
@@ -5979,7 +6083,7 @@
         return r.json();
       });
       if (!me || !me.authenticated) {
-        location.replace("/login?next=%2Fworkspace");
+        location.replace(IS_ACCOUNT_VIEW ? "/login?next=%2Faccount" : "/login?next=%2Fworkspace");
         return;
       }
       session.accountId = me.user && me.user.id;
@@ -5992,6 +6096,26 @@
       session.passwordChangeRequired = Boolean(me.passwordChangeRequired);
       session.totpEnabled = Boolean(me.totpEnabled);
       local.restricted = session.passwordChangeRequired ? "password" : null;
+      if (IS_ACCOUNT_VIEW) {
+        // 账户设置视图不加载 WASM/本地保险柜状态、不请求工作区接口；
+        // 受限会话（需先改密）可打开本页，但其他接口仍由服务端 403 拦截。
+        setStatus("已登录：" + session.username + "。", "info");
+        render();
+        if (local.restricted === "password") {
+          setStatus("请先按新口令策略修改口令。", "info");
+          if (elements.securityPanel && elements.securityPanel.scrollIntoView) {
+            try {
+              elements.securityPanel.scrollIntoView({ block: "start" });
+            } catch (_) {}
+          }
+        }
+        appRoot.setAttribute("aria-busy", "false");
+        return;
+      }
+      if (session.passwordChangeRequired) {
+        location.replace("/account?onboarding=password");
+        return;
+      }
       try {
         lockChannel = new BroadcastChannel(LOCK_CHANNEL);
         lockChannel.onmessage = function (event) {
@@ -6040,16 +6164,7 @@
       if (hasExistingVaultState()) local.vaultEnabled = true;
       setStatus("已登录：" + session.username + "。", "info");
       render();
-      if (local.restricted) {
-        setStatus("请先按新口令策略修改口令。", "info");
-        if (elements.securityPanel) {
-          try {
-            elements.securityPanel.scrollIntoView({ block: "start" });
-          } catch (_) {}
-        }
-      } else {
-        await refreshWorkspaces();
-      }
+      await refreshWorkspaces();
       appRoot.setAttribute("aria-busy", "false");
     } catch (error) {
       setError(humanize(error));

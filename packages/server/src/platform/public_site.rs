@@ -325,7 +325,10 @@ async fn public_space(
     if is_owner {
         blocks.push(json!({
             "type": "links",
-            "items": [{ "label": "进入工作区", "href": "/workspace" }]
+            "items": [
+                { "label": "进入工作区", "href": "/workspace" },
+                { "label": "账户设置", "href": "/account" }
+            ]
         }));
     }
     let canonical_path = format!("/space/{}", path_segment_encode(&space.username));

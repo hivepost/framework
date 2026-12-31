@@ -1293,12 +1293,12 @@ async fn web_app_static_hosting_strict_csp_and_login_next_whitelist() {
     let port = server.port;
 
     // 登录页：外置内容寻址脚本/样式 + 严格 CSP（无 unsafe-inline / 无 wasm-unsafe-eval）；
-    // next 仅白名单 [/workspace , /console] 写入 data-allowed-next 由登录脚本读取。
+    // next 白名单 [/workspace , /console , /account] 写入 data-allowed-next 由登录脚本读取。
     let (status, head, login_html) = http_request(port, "GET", "/login", &[], None);
     assert_eq!(status, 200, "{login_html}");
-    assert!(
-        login_html.contains("data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;]\"")
-    );
+    assert!(login_html.contains(
+        "data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;,&quot;/account&quot;]\""
+    ));
     assert!(!login_html.contains("<style"));
     assert!(!login_html.contains("<script>"));
     assert!(!login_html.contains("style="));

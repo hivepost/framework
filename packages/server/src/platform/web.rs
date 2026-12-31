@@ -117,6 +117,51 @@ impl WebAppAssets {
     }
 
     pub fn render_page(&self, site_name: &str) -> String {
+        self.render_app_page(
+            site_name,
+            "workspace",
+            "工作区",
+            "<p class=\"hint\" id=\"app-view-hint\">工作区 · 首次体验 · 设置 · 保险柜（可选）</p>",
+            "需要启用 JavaScript 才能使用 Web 工作区。",
+        )
+    }
+
+    /// `/account` 独立页面壳：只渲染账户设置视图（账号与安全 / TOTP / 隐私导出），
+    /// 与 `/workspace` 的工作区、保险柜、首次体验视图分离；由同一 `app.js` 按视图构建。
+    pub fn render_account_page(&self, site_name: &str, username: &str, is_admin: bool) -> String {
+        let space_href = format!("/space/{}", percent_encode(username.trim().as_bytes()));
+        let mut quick_nav = "<nav class=\"view-nav\" id=\"account-quick-nav\" aria-label=\"账户导航\"><a href=\"/workspace\">进入工作区</a>".to_string();
+        if !username.trim().is_empty() {
+            quick_nav.push_str(&format!(
+                "<a href=\"{}\">我的个人空间</a>",
+                escape_html(&space_href)
+            ));
+        }
+        if is_admin {
+            quick_nav.push_str("<a href=\"/console\">控制台</a>");
+        }
+        quick_nav.push_str("</nav>");
+        let hint = format!(
+            "<p class=\"hint\" id=\"app-view-hint\">账号与安全 · 修改口令 · TOTP 两步验证 · 隐私与数据导出</p>{}",
+            quick_nav
+        );
+        self.render_app_page(
+            site_name,
+            "account",
+            "账户设置",
+            &hint,
+            "需要启用 JavaScript 才能使用账户设置。",
+        )
+    }
+
+    fn render_app_page(
+        &self,
+        site_name: &str,
+        view: &str,
+        view_title: &str,
+        view_hint: &str,
+        noscript: &str,
+    ) -> String {
         let wasm_attr = self
             .wasm_path
             .as_ref()
@@ -128,6 +173,10 @@ impl WebAppAssets {
             .replace("__APP_WASM__", &wasm_attr)
             .replace("__I18N_JS__", &Self::asset_url(&self.i18n_js_path))
             .replace("__BRAND__", &escape_html(site_name))
+            .replace("__APP_VIEW__", view)
+            .replace("__VIEW_TITLE__", view_title)
+            .replace("__VIEW_HINT__", view_hint)
+            .replace("__NOSCRIPT__", noscript)
     }
 
     pub fn render_login_page(
@@ -240,6 +289,7 @@ pub struct PeerInfo {
 pub fn router(state: PlatformWebState) -> Router {
     let protected = Router::new()
         .route("/workspace", get(web_app_page))
+        .route("/account", get(account_page))
         .route("/console", get(super::console::console_page))
         .route("/api/auth/logout", post(auth_logout))
         .route("/api/auth/password", post(auth_password))
@@ -377,7 +427,7 @@ async fn security_guard(
             .extensions_mut()
             .insert(RequestLogContext::default());
     }
-    let is_web_app_page = request.uri().path() == "/workspace";
+    let is_web_app_page = matches!(request.uri().path(), "/workspace" | "/account");
     let is_console_plugin_page = request.uri().path().starts_with("/console/plugin/");
     let is_platform_app_path = request.uri().path().starts_with("/apps/");
     let metrics_guard = super::metrics::RequestMetricsGuard::start(
@@ -447,6 +497,7 @@ async fn protected_guard(
     let method = request.method().clone();
     let path = request.uri().path().to_string();
     let is_known_page = path == "/workspace"
+        || path == "/account"
         || path == "/console"
         || path.starts_with("/console/plugin/")
         || path.starts_with("/apps/");
@@ -563,7 +614,10 @@ pub(crate) fn maintenance_response(path: &str, site_name: &str, message: Option<
 
 fn restriction_allowed_path(method: &Method, path: &str) -> bool {
     if matches!(*method, Method::GET | Method::HEAD)
-        && (path == "/workspace" || path == "/console" || path.starts_with("/console/plugin/"))
+        && (path == "/workspace"
+            || path == "/account"
+            || path == "/console"
+            || path.starts_with("/console/plugin/"))
     {
         return true;
     }
@@ -586,7 +640,7 @@ fn member_space_path(username: &str) -> String {
 
 fn redirect_for_session(session: &PlatformSession) -> String {
     if session.password_change_required {
-        "/workspace?onboarding=password".to_string()
+        "/account?onboarding=password".to_string()
     } else if session.instance_admin {
         "/console".to_string()
     } else {
@@ -771,7 +825,11 @@ fn html_response_owned(html: String) -> Response {
 }
 
 fn allowed_login_next_paths() -> Vec<String> {
-    vec!["/workspace".to_string(), "/console".to_string()]
+    vec![
+        "/workspace".to_string(),
+        "/console".to_string(),
+        "/account".to_string(),
+    ]
 }
 
 fn escape_html(raw: &str) -> String {
@@ -791,7 +849,7 @@ fn escape_html(raw: &str) -> String {
 
 async fn login_page(State(state): State<PlatformWebState>) -> Response {
     let allowed = serde_json::to_string(&allowed_login_next_paths())
-        .unwrap_or_else(|_| "[\"/workspace\",\"/console\"]".to_string());
+        .unwrap_or_else(|_| "[\"/workspace\",\"/console\",\"/account\"]".to_string());
     let site_name = super::console::effective_site_name(&state.data_dir);
     let (maintenance, message) = super::console::maintenance_status(&state.data_dir);
     let notice = if maintenance {
@@ -815,6 +873,18 @@ async fn login_page(State(state): State<PlatformWebState>) -> Response {
 async fn web_app_page(State(state): State<PlatformWebState>) -> Response {
     let site_name = super::console::effective_site_name(&state.data_dir);
     html_response_owned(state.web_app.render_page(&site_name))
+}
+
+async fn account_page(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    let site_name = super::console::effective_site_name(&state.data_dir);
+    html_response_owned(state.web_app.render_account_page(
+        &site_name,
+        &session.username,
+        session.instance_admin,
+    ))
 }
 
 async fn web_app_asset(
@@ -1989,7 +2059,7 @@ const LOGIN_HTML: &str = r#"<!doctype html>
     <button id="totp-submit" type="submit">验证并登录</button>
   </form>
   <button id="lang-toggle" class="link-btn" type="button">EN</button>
-  <p class="note">会话 12 小时有效；登录后的写操作会校验 CSRF 令牌。首次部署在完成管理员初始化前不会创建任何默认账号。管理员密码至少 12 个字符且不得为常见弱密码或包含用户名；两步验证（TOTP）为可选安全设置，可在控制台「设置 → 账号与安全」绑定。个人/团队档会创建默认普通工作区；可选择是否安装 Agent 工作台插件（不自动授予权限）。</p>
+  <p class="note">会话 12 小时有效；登录后的写操作会校验 CSRF 令牌。首次部署在完成管理员初始化前不会创建任何默认账号。管理员密码至少 12 个字符且不得为常见弱密码或包含用户名；两步验证（TOTP）为可选安全设置，可在登录后的「账户设置」（/account）绑定与导出本人数据。个人/团队档会创建默认普通工作区；可选择是否安装 Agent 工作台插件（不自动授予权限）。</p>
 </main>
 <script src="__LOGIN_JS__" defer></script>
 <script src="__I18N_JS__" defer></script>
@@ -2003,14 +2073,15 @@ const APP_HTML: &str = r#"<!doctype html>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
 <meta name="referrer" content="no-referrer">
-<title>__BRAND__ 工作区</title>
+<title>__BRAND__ __VIEW_TITLE__</title>
 <link rel="stylesheet" href="__APP_CSS__">
 </head>
-<body data-wasm-asset="__APP_WASM__">
-<main id="app">
-<h1>__BRAND__ 工作区</h1>
+<body data-wasm-asset="__APP_WASM__" data-app-view="__APP_VIEW__">
+<main id="app" data-view="__APP_VIEW__">
+<h1>__BRAND__ __VIEW_TITLE__</h1>
+__VIEW_HINT__
 <p id="status">正在加载…</p>
-<noscript>需要启用 JavaScript 才能使用 Web 工作区。</noscript>
+<noscript>__NOSCRIPT__</noscript>
 </main>
 <script src="__APP_JS__" defer></script>
 <script src="__I18N_JS__" defer></script>
@@ -2023,16 +2094,24 @@ mod tests {
     use super::*;
 
     #[test]
-    fn allowed_login_next_paths_whitelist_workspace_and_console_only() {
+    fn allowed_login_next_paths_whitelist_workspace_console_and_account() {
         assert_eq!(
             allowed_login_next_paths(),
-            vec!["/workspace".to_string(), "/console".to_string()]
+            vec![
+                "/workspace".to_string(),
+                "/console".to_string(),
+                "/account".to_string()
+            ]
         );
         let assets = WebAppAssets::new(None);
-        let html = assets.render_login_page("[\"/workspace\",\"/console\"]", "HivePost", None);
-        assert!(
-            html.contains("data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;]\"")
+        let html = assets.render_login_page(
+            "[\"/workspace\",\"/console\",\"/account\"]",
+            "HivePost",
+            None,
         );
+        assert!(html.contains(
+            "data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;,&quot;/account&quot;]\""
+        ));
         assert!(html.contains("/assets/login."));
         assert!(html.contains("src=\"/assets/login."));
         assert!(html.contains("href=\"/assets/login."));
@@ -2042,7 +2121,53 @@ mod tests {
         assert!(LOGIN_JS.contains("dataset.allowedNext"));
         assert!(LOGIN_JS.contains("ALLOWED_NEXT.includes(next)"));
         assert!(LOGIN_JS.contains("safeNextTarget"));
+        assert!(LOGIN_JS.contains("next === \"/account\""));
         assert!(!LOGIN_JS.contains("next.startsWith('/')"));
+    }
+
+    #[test]
+    fn account_page_shell_is_separate_from_workspace() {
+        let assets = WebAppAssets::new(Some(b"\0asm\x01\0\0\0synthetic".to_vec()));
+        let account = assets.render_account_page("我的站点", "owner", true);
+        assert!(
+            account.contains("<title>我的站点 账户设置</title>"),
+            "{account}"
+        );
+        assert!(account.contains("<h1>我的站点 账户设置</h1>"), "{account}");
+        assert!(account.contains("data-app-view=\"account\""), "{account}");
+        assert!(account.contains("账号与安全"), "{account}");
+        assert!(account.contains("隐私与数据导出"), "{account}");
+        assert!(account.contains("href=\"/workspace\""), "{account}");
+        assert!(account.contains("href=\"/console\""), "{account}");
+        assert!(account.contains("href=\"/space/owner\""), "{account}");
+        assert!(!account.contains("<style"));
+        assert!(!account.contains("<script>"));
+        assert!(!account.contains("style="));
+        assert!(!account.contains("onclick="));
+        assert!(!account.contains("__APP_VIEW__"));
+        assert!(!account.contains("__VIEW_HINT__"));
+        let member_account = assets.render_account_page("站点", "member", false);
+        assert!(member_account.contains("href=\"/workspace\""));
+        assert!(!member_account.contains("href=\"/console\""));
+        assert!(member_account.contains("href=\"/space/member\""));
+
+        let workspace = assets.render_page("我的站点");
+        assert!(workspace.contains("data-app-view=\"workspace\""));
+        assert!(workspace.contains("<title>我的站点 工作区</title>"));
+        assert!(!workspace.contains("账号与安全"), "{workspace}");
+        assert!(!workspace.contains("security-panel"), "{workspace}");
+        assert!(!workspace.contains("隐私与数据导出"), "{workspace}");
+        assert!(!workspace.contains("href=\"/account\""), "{workspace}");
+        // 同一 app.js 按视图切换；账号面板仅在 account 视图创建。
+        assert!(APP_JS.contains("data-view"));
+        assert!(APP_JS.contains("IS_ACCOUNT_VIEW"));
+        assert!(APP_JS.contains("if (IS_ACCOUNT_VIEW)"));
+        assert!(APP_JS.contains("security-panel"));
+        assert!(APP_JS.contains("privacy-export-button"));
+        assert!(APP_JS.contains("/api/account/privacy/export"));
+        assert!(APP_JS.contains("nav-account-link"));
+        assert!(APP_JS.contains("nav-workspace-link"));
+        assert!(APP_JS.contains("/account?onboarding=password"));
     }
 
     #[test]

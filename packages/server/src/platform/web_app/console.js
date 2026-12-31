@@ -705,6 +705,7 @@
     var userName = (account && account.username) || root.getAttribute('data-user') || '';
     var foot = h('div', { class: 'side-foot' },
       h('a', { class: 'side-link', href: '/workspace' }, svgIcon('external'), h('span', { text: '打开工作区' })),
+      h('a', { class: 'side-link', href: '/account' }, svgIcon('external'), h('span', { text: '账户设置' })),
       h('div', { class: 'account' },
         h('div', { class: 'avatar', text: (userName || '?').charAt(0).toUpperCase() }),
         h('div', { class: 'account-text' },
@@ -9055,13 +9056,17 @@
       onclick: function () { openTotpDialog(totpEnabled); }
     }));
     buttons.push(h('a', {
+      class: 'btn btn-sm', id: 'account-settings-link', href: '/account',
+      text: '账户设置'
+    }));
+    buttons.push(h('a', {
       class: 'btn btn-sm', href: '/api/account/privacy/export', download: '',
       text: '导出我的数据（隐私导出）'
     }));
     buttons.push(h('button', { class: 'btn btn-sm ghost', type: 'button', text: '退出登录', onclick: logout }));
     return h('section', { class: 'card' },
       h('h2', { class: 'card-title', text: '账号与安全' }),
-      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；两步验证（TOTP）可在此绑定或重新绑定，点击后需重新输入登录密码确认本人操作。修改登录密码与更多安全设置在「工作区 → 账号与安全」。' }),
+      h('p', { class: 'card-desc', text: '当前登录账号与工作区角色；两步验证（TOTP）可在此绑定或重新绑定，点击后需重新输入登录密码确认本人操作。修改登录密码、隐私导出与更多账号设置在「账户设置」。' }),
       dl,
       h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), buttons)
     );
@@ -9102,6 +9107,7 @@
       list.push({ label: '打开插件视图：' + sec.title, hint: '插件', run: function () { navigate('section', sec.pluginId); } });
     });
     list.push({ label: '打开工作区', hint: '/workspace', run: function () { location.href = '/workspace'; } });
+    list.push({ label: '账户设置', hint: '/account', run: function () { location.href = '/account'; } });
     list.push({ label: '退出登录', hint: '账号', run: logout });
     return list;
   }

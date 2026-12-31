@@ -1072,11 +1072,13 @@ async fn public_home_space_and_workspace_route_split() {
     assert_eq!(status, 200, "{body}");
     assert_eq!(json_body(&body)["redirectTo"], "/space/route_member");
 
-    // 登录页 next 白名单只包含 /workspace 与 /console。
+    // 登录页 next 白名单包含 /workspace、/console、/account（顺序与实现一致）。
     let (status, _, login_html) = http(port, "GET", "/login", None, &[]);
     assert_eq!(status, 200);
     assert!(
-        login_html.contains("data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;]\""),
+        login_html.contains(
+            "data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;,&quot;/account&quot;]\""
+        ),
         "{login_html}"
     );
 
@@ -1120,6 +1122,8 @@ async fn public_home_space_and_workspace_route_split() {
     assert!(!body.contains("route_owner@example.com"), "{body}");
     assert!(!body.contains("草稿标题"), "{body}");
     assert!(!body.contains("进入工作区"), "{body}");
+    assert!(!body.contains("账户设置"), "{body}");
+    assert!(!body.contains("href=\"/account\""), "{body}");
     // 用户名大小写不敏感，规范链接使用账号原用户名。
     let (status, _, body) = http(port, "GET", "/space/ROUTE_OWNER", None, &[]);
     assert_eq!(status, 200, "{body}");
@@ -1130,6 +1134,8 @@ async fn public_home_space_and_workspace_route_split() {
     assert_public_security(&head, &body, "本人个人空间");
     assert!(body.contains("进入工作区"), "{body}");
     assert!(body.contains("href=\"/workspace\""), "{body}");
+    assert!(body.contains("账户设置"), "{body}");
+    assert!(body.contains("href=\"/account\""), "{body}");
     let low_head = head.to_ascii_lowercase();
     assert!(low_head.contains("cache-control: no-store"), "{head}");
     assert!(!low_head.contains("etag:"), "{head}");
@@ -1139,6 +1145,8 @@ async fn public_home_space_and_workspace_route_split() {
     assert_public_security(&head, &body, "成员本人空间");
     assert!(body.contains("暂无已发布内容。"), "{body}");
     assert!(body.contains("进入工作区"), "{body}");
+    assert!(body.contains("账户设置"), "{body}");
+    assert!(body.contains("href=\"/account\""), "{body}");
     assert!(
         head.to_ascii_lowercase()
             .contains("cache-control: no-store"),
@@ -1149,11 +1157,13 @@ async fn public_home_space_and_workspace_route_split() {
     assert_content_cacheable(&head, &body, "成员公开空间");
     assert!(body.contains("暂无已发布内容。"), "{body}");
     assert!(!body.contains("进入工作区"), "{body}");
+    assert!(!body.contains("账户设置"), "{body}");
     // 非本人登录访问别人空间：仍是公开缓存页，不显示管理入口。
     let (status, head, body) = http(port, "GET", "/space/route_owner", None, &member_headers);
     assert_eq!(status, 200, "{body}");
     assert_content_cacheable(&head, &body, "他人查看个人空间");
     assert!(!body.contains("进入工作区"), "{body}");
+    assert!(!body.contains("账户设置"), "{body}");
     // 未知用户/空路径 404。
     for path in ["/space/nobody", "/space", "/space/"] {
         let (status, head, body) = http(port, "GET", path, None, &[]);
@@ -1167,6 +1177,64 @@ async fn public_home_space_and_workspace_route_split() {
     assert_eq!(status, 200, "{body}");
     assert!(body.contains("href=\"/space/route_owner\""), "{body}");
     assert!(body.contains("作者：route_owner"), "{body}");
+
+    // `/account` 是受保护的账户设置页（成员与管理员均可访问，仅本人数据）。
+    let (status, head, _) = http(port, "GET", "/account", None, &[]);
+    assert_eq!(status, 302, "{head}");
+    assert_eq!(header_line(&head, "location"), "/login?next=%2Faccount");
+    let mut app_js_path = String::new();
+    for (cookie, label) in [(&member_cookie, "成员"), (&admin_cookie, "管理员")] {
+        let headers = [("Cookie", cookie.as_str())];
+        let (status, head, body) = http(port, "GET", "/account", None, &headers);
+        assert_eq!(status, 200, "{label} 应可访问账户设置：{body}");
+        let csp = header_line(&head, "content-security-policy");
+        assert!(
+            csp.contains("script-src 'self' 'wasm-unsafe-eval'"),
+            "{csp}"
+        );
+        assert!(csp.contains("style-src 'self'"), "{csp}");
+        assert!(!csp.contains("unsafe-inline"), "{csp}");
+        assert_eq!(header_line(&head, "cache-control"), "no-store");
+        assert!(body.contains("/assets/app."), "{body}");
+        assert!(body.contains("data-app-view=\"account\""), "{body}");
+        assert!(
+            body.contains("<title>路由测试站 账户设置</title>"),
+            "{body}"
+        );
+        assert!(body.contains("账号与安全"), "{body}");
+        assert!(body.contains("隐私与数据导出"), "{body}");
+        assert!(body.contains("href=\"/workspace\""), "{body}");
+        assert!(!body.contains("<script>"), "{body}");
+        assert!(!body.contains("style="), "{body}");
+        if app_js_path.is_empty() {
+            app_js_path = body
+                .split("src=\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').next())
+                .unwrap()
+                .to_string();
+        }
+    }
+    assert!(app_js_path.starts_with("/assets/app.") && app_js_path.ends_with(".js"));
+    let (status, _, app_js) = http(port, "GET", &app_js_path, None, &[]);
+    assert_eq!(status, 200, "{app_js}");
+    for marker in [
+        "security-panel",
+        "security-password-form",
+        "totp-setup",
+        "privacy-export-button",
+        "/api/auth/password",
+        "/api/auth/totp/setup",
+        "/api/auth/totp/confirm",
+        "/api/auth/totp/disable",
+        "/api/account/privacy/export",
+        "nav-workspace-link",
+        "nav-account-link",
+        "IS_ACCOUNT_VIEW",
+        "/account?onboarding=password",
+    ] {
+        assert!(app_js.contains(marker), "app.js 缺少 {marker}");
+    }
 
     // `/workspace` 是受保护的工作区应用；未登录跳登录，成员与管理员可进；旧 `/` 不再返回应用。
     let (status, head, _) = http(port, "GET", "/workspace", None, &[]);
@@ -1183,8 +1251,19 @@ async fn public_home_space_and_workspace_route_split() {
         );
         assert!(body.contains("/assets/app."), "{body}");
         assert!(body.contains("data-wasm-asset="), "{body}");
+        assert!(body.contains("data-app-view=\"workspace\""), "{body}");
         assert!(body.contains("<title>路由测试站 工作区</title>"), "{body}");
+        // 账号与安全面板已拆到 `/account`：`/workspace` 页面壳不再包含账号安全面板标记。
+        assert!(!body.contains("账号与安全"), "{body}");
+        assert!(!body.contains("security-panel"), "{body}");
+        assert!(!body.contains("隐私与数据导出"), "{body}");
+        assert!(!body.contains("href=\"/account\""), "{body}");
         assert_eq!(header_line(&head, "cache-control"), "no-store");
+    }
+    // 旧 `/app`、`/admin` 保持 404。
+    for old in ["/app", "/admin"] {
+        let (status, _, _) = http(port, "GET", old, None, &[("Cookie", admin_cookie.as_str())]);
+        assert_eq!(status, 404, "{old} 应保持 404");
     }
     // 成员访问 `/console` 被送回自己的个人空间。
     let (status, head, _) = http(port, "GET", "/console", None, &member_headers);
