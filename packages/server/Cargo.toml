@@ -217,3 +217,8 @@ required-features = ["platform"]
 name = "privacy"
 path = "tests/privacy.rs"
 required-features = ["platform"]
+
+[[test]]
+name = "backup_management"
+path = "tests/backup_management.rs"
+required-features = ["platform"]

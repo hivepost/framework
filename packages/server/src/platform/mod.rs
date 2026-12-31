@@ -8,6 +8,7 @@ pub mod agent_bridge;
 pub mod apps;
 pub mod auth;
 pub mod backup;
+pub mod backup_retention;
 pub mod backup_schedule;
 pub mod backup_status;
 pub mod capability_api;

@@ -39,7 +39,7 @@ HivePost 是**双面服务器**：
 | 用户与权限 | 操作者/外部用户两身份；实例管理员 + 工作区角色 + 插件权限分级；Agent 代表操作者 | 操作者侧完整（`auth.rs` `console.rs` `admin_plugins.rs`）；外部用户契约 v1 预留收口（`platform/external_users.rs`：`ExternalUserProvider` 注入、`ExternalPrincipal` 仅 public scope / 不签发操作者会话 / 不可被 Agent 代表、`/api/external/v1/*` 默认 503 fail-closed、响应 no-store；不落业务表） |
 | 扩展契约 | Manifest v2：页面 + 公开路由 + 工具 + 事件；签名 + 能力沙箱 + 审计 | 现有插件/应用生命周期与权限后端；工具（actions + 工具注册表/MCP）、`publicPages` 公开路由/页面契约、`events` 事件订阅契约（白名单宿主事件 → 只读动作投递）与宿主事件发布（Agent 运行、升级/扩展更新、任务/备份事件）均已落地；缺插件自定义事件发布 |
 | 主题 | 列表/启用/设置；补预览/截图/包校验；负责公开层渲染 | `theme`（host）已有基础与 `publicLayout` 公开页契约（节点校验/服务端渲染/严格 CSP）；缺主题预览与截图 |
-| 备份与恢复 | 加密 zip、校验、恢复计划、定时 runner + retention、版本超前 fail-closed | `backup.rs` `site_backup.rs` `backup_schedule.rs` `backup_status.rs` `ops.rs`；schema v13（30 表）与媒体对象 `media` 闭包随整站备份/校验/恢复（缺失/篡改 fail-closed）；回滚点包含 `data/media/`；定时备份失败邮件通知已落地（`notify.rs` + 事件总线）；缺手动备份删除/保留策略 UI |
+| 备份与恢复 | 加密 zip、校验、恢复计划、定时 runner + retention、版本超前 fail-closed | `backup.rs` `site_backup.rs` `backup_schedule.rs` `backup_status.rs` `backup_retention.rs` `ops.rs`；schema v13（30 表）与媒体对象 `media` 闭包随整站备份/校验/恢复（缺失/篡改 fail-closed）；回滚点包含 `data/media/`；定时备份失败邮件通知已落地（`notify.rs` + 事件总线）；备份生命周期补全已落地：手动备份删除（`DELETE /api/console/backups/{name}`，仅实例管理员 + CSRF + 显式确认，名称/路径穿越校验，404/409 恢复计划引用保护，`pre-restore-*` 需 `confirmProtected` 二次确认，审计 `console.backup.delete` 仅元信息）+ 普通备份保留策略（`backup_retention.rs`：`GET/POST /api/console/backup-retention` 持久化与审计 `console.backup.retention`、只读预览 `.../preview`、确认清理 `.../cleanup` 与审计 `console.backup.cleanup`；永不清理 `.restore-plan.json` 引用、`pre-restore-*`、`scheduled-*` 与升级回滚点，清理前取定时备份锁）；控制台「设置 → 备份」提供删除按钮与保留策略卡（预览/确认清理/中英词条） |
 | 邮件/通知 | SMTP 为宿主基础服务 + 测试发送 + 邀请/重置/备份失败/升级通知 | 已落地：`platform/smtp.rs`（配置校验/口令只写不回显、STARTTLS/SSL-TLS、测试发送）、`platform/notify.rs`（通知接收邮箱、最近通知记录、失败事件发信）；账号邀请/口令重置、定时备份失败、升级与扩展更新事件均复用同一 SMTP/事件通知通道；控制台「设置 → 邮件」与「更新通知」卡 |
 | 调度与事件 | 通用任务调度 + 事件总线（不只备份）；仍允许系统定时器触发 | 已有外部定时驱动的任务调度（含 `agent.scheduled` 到期执行 Agent 定时任务、`update.auto` 自动安全更新）、宿主事件总线与插件事件订阅投递（`tasks.rs` `events.rs` `event_api.rs`）；Agent 运行事件（`agent.run.waiting_approval/completed/failed/cancelled`）、升级/扩展更新事件与任务/备份事件均已发布；缺插件自定义事件发布 |
 | API/集成 | 作用域 Token、Webhook、**MCP 兼容工具协议**；复用设备密钥/MCP token | 部分 |
@@ -134,6 +134,6 @@ HivePost 是**双面服务器**：
 - 身份/安全：`auth.rs`、`totp.rs`、`password_policy.rs`、`recovery_rate.rs`、`metrics.rs`、`privacy.rs`（自助隐私导出）
 - 工作区与加密：`workspace.rs`、`workspace_e2ee.rs`、`workspace_e2ee_http.rs`
 - 扩展/应用：`admin_plugins.rs`、`instance.rs`、`apps/`、`packages/core`、`packages/host`
-- 备份与恢复：`backup.rs`、`site_backup.rs`、`backup_schedule.rs`、`backup_status.rs`、`ops.rs`
+- 备份与恢复：`backup.rs`、`site_backup.rs`、`backup_schedule.rs`、`backup_status.rs`、`backup_retention.rs`、`ops.rs`
 - 前端资源：`platform/web_app/{login,app,console,install}.{js,css}`（内嵌进二进制）
 - 测试：`packages/server/tests/*`

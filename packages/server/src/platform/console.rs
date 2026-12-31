@@ -6,6 +6,7 @@
 
 use super::auth::PlatformSession;
 use super::backup::{create_backup, verify_backup, CreateBackupOptions};
+use super::backup_retention::{self, BackupRetentionConfig};
 use super::backup_schedule::{self, BackupScheduleConfig};
 use super::backup_status::load_backup_status;
 use super::logging::RequestContext;
@@ -18,7 +19,7 @@ use super::workspace::{audit_workspace, json_error, kernel_error_response, works
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{Html, IntoResponse, Response};
-use axum::routing::{get, post};
+use axum::routing::{delete, get, post};
 use axum::{Extension, Json, Router};
 use hivepost_core::web_assets::PANEL_SDK_JS;
 use serde::Deserialize;
@@ -55,6 +56,9 @@ struct ConsoleSettingsFile {
     /// 定时备份调度配置（仅声明计划；实际执行由系统定时器调用 ops backup-scheduled）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     backup_schedule: Option<BackupScheduleConfig>,
+    /// 手动/上传备份保留策略（0 或关闭表示不自动清理；仅实例管理员可改）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    backup_retention: Option<BackupRetentionConfig>,
     /// SMTP 宿主服务配置（口令只写不回显；用于测试发送与后续系统通知）。
     #[serde(default, skip_serializing_if = "Option::is_none")]
     smtp: Option<smtp::SmtpConfig>,
@@ -112,6 +116,14 @@ pub(crate) fn save_model_gateway_config(
 /// 读取已保存的定时备份计划（未配置时返回默认关闭值）。
 pub(crate) fn saved_backup_schedule(data_dir: &Path) -> BackupScheduleConfig {
     load_settings(data_dir).backup_schedule.unwrap_or_default()
+}
+
+/// 读取已保存的备份保留策略（缺省/非法值回退默认关闭，避免坏配置自动删备份）。
+pub(crate) fn saved_backup_retention(data_dir: &Path) -> BackupRetentionConfig {
+    load_settings(data_dir)
+        .backup_retention
+        .filter(|config| backup_retention::validate_retention(config).is_ok())
+        .unwrap_or_default()
 }
 
 /// 读取已保存的更新设置（缺省/非法值安全归一化：通道回退 stable，自动安全更新默认关闭，维护窗口默认未启用）。
@@ -288,6 +300,19 @@ pub fn routes() -> Router<PlatformWebState> {
             )),
         )
         .route("/api/console/backups/{name}/verify", post(backup_verify))
+        .route("/api/console/backups/{name}", delete(backup_delete))
+        .route(
+            "/api/console/backup-retention",
+            get(backup_retention_get).post(backup_retention_set),
+        )
+        .route(
+            "/api/console/backup-retention/preview",
+            post(backup_retention_preview),
+        )
+        .route(
+            "/api/console/backup-retention/cleanup",
+            post(backup_retention_cleanup),
+        )
         .route(
             "/api/console/restore/plan",
             get(restore_plan_get)
@@ -928,6 +953,275 @@ async fn backup_schedule_set(
     Json(view).into_response()
 }
 
+async fn audit_backup_event(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    action: &str,
+    outcome: &str,
+    target_id: Option<&str>,
+    detail: Value,
+) {
+    state
+        .auth
+        .record_instance_audit(
+            Some(&session.account_id),
+            "account",
+            action,
+            outcome,
+            Some(&request_ctx.request_id),
+            Some("backup"),
+            target_id,
+            detail,
+        )
+        .await;
+}
+
+fn backup_retention_view_for(data_dir: &Path, policy: &BackupRetentionConfig) -> Value {
+    let plan = backup_retention::plan_retention(data_dir, policy, site_backup::now_unix_ms());
+    json!({
+        "policy": policy,
+        "limits": backup_retention::retention_limits(),
+        "plan": plan,
+    })
+}
+
+fn backup_retention_view(data_dir: &Path) -> Value {
+    backup_retention_view_for(data_dir, &saved_backup_retention(data_dir))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupRetentionRequest {
+    enabled: bool,
+    mode: String,
+    keep_count: u32,
+    keep_days: u32,
+}
+
+impl BackupRetentionRequest {
+    fn into_config(self) -> Result<BackupRetentionConfig, &'static str> {
+        let mode = match self.mode.as_str() {
+            "count" => backup_retention::RetentionMode::Count,
+            "days" => backup_retention::RetentionMode::Days,
+            _ => return Err("保留模式需为 count 或 days"),
+        };
+        Ok(BackupRetentionConfig {
+            enabled: self.enabled,
+            mode,
+            keep_count: self.keep_count,
+            keep_days: self.keep_days,
+        })
+    }
+}
+
+async fn backup_retention_get(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可查看备份保留策略")
+    {
+        return response;
+    }
+    Json(backup_retention_view(&state.data_dir)).into_response()
+}
+
+/// 保存手动/上传备份保留策略（仅实例管理员 + CSRF + 审计）；不删除任何备份。
+async fn backup_retention_set(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<BackupRetentionRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可修改备份保留策略")
+    {
+        return response;
+    }
+    let config = match request.into_config() {
+        Ok(config) => config,
+        Err(message) => {
+            return json_error(StatusCode::BAD_REQUEST, "console.backup-retention", message)
+        }
+    };
+    if let Err(message) = backup_retention::validate_retention(&config) {
+        return json_error(StatusCode::BAD_REQUEST, "console.backup-retention", message);
+    }
+    let mut next = load_settings(&state.data_dir);
+    next.schema = CONSOLE_SETTINGS_SCHEMA;
+    next.backup_retention = Some(config.clone());
+    if let Err(message) = save_settings(&state.data_dir, &next) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "console.io", message);
+    }
+    audit_backup_event(
+        &state,
+        &session,
+        &request_ctx,
+        "console.backup.retention",
+        "success",
+        Some("retention"),
+        json!({
+            "enabled": config.enabled,
+            "mode": config.mode,
+            "keepCount": config.keep_count,
+            "keepDays": config.keep_days,
+            "active": config.is_active(),
+        }),
+    )
+    .await;
+    let mut view = backup_retention_view(&state.data_dir);
+    if let Some(object) = view.as_object_mut() {
+        object.insert("ok".to_string(), Value::Bool(true));
+    }
+    Json(view).into_response()
+}
+
+/// 只读预览（仅实例管理员 + CSRF）：按请求中的策略计算将清理的备份，不落盘、不删除。
+async fn backup_retention_preview(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Json(request): Json<BackupRetentionRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可预览备份保留策略")
+    {
+        return response;
+    }
+    let config = match request.into_config() {
+        Ok(config) => config,
+        Err(message) => {
+            return json_error(StatusCode::BAD_REQUEST, "console.backup-retention", message)
+        }
+    };
+    if let Err(message) = backup_retention::validate_retention(&config) {
+        return json_error(StatusCode::BAD_REQUEST, "console.backup-retention", message);
+    }
+    Json(backup_retention_view_for(&state.data_dir, &config)).into_response()
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupCleanupRequest {
+    #[serde(default)]
+    confirm: bool,
+}
+
+/// 按已保存的保留策略执行清理（仅实例管理员 + CSRF + 显式 confirm + 审计）。
+async fn backup_retention_cleanup(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<BackupCleanupRequest>,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可执行备份保留清理")
+    {
+        return response;
+    }
+    if !request.confirm {
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.backup-cleanup",
+            "执行清理需要明确确认（confirm=true）",
+        );
+    }
+    let config = saved_backup_retention(&state.data_dir);
+    if !config.is_active() {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.cleanup",
+            "failure",
+            Some("retention"),
+            json!({ "reason": "inactive", "mode": config.mode, "keepCount": config.keep_count, "keepDays": config.keep_days }),
+        )
+        .await;
+        return json_error(
+            StatusCode::CONFLICT,
+            "console.backup-retention",
+            "保留策略未启用或保留数量为 0，不执行清理",
+        );
+    }
+    let Ok(_guard) = BACKUP_CREATE_LOCK.try_lock() else {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.cleanup",
+            "failure",
+            Some("retention"),
+            json!({ "reason": "busy" }),
+        )
+        .await;
+        return json_error(
+            StatusCode::CONFLICT,
+            "console.backup-busy",
+            "已有备份任务正在执行，请稍候",
+        );
+    };
+    let outcome = backup_retention::execute_retention(&state.data_dir, &config);
+    match outcome {
+        Ok(report) => {
+            audit_backup_event(
+                &state,
+                &session,
+                &request_ctx,
+                "console.backup.cleanup",
+                "success",
+                Some("retention"),
+                json!({
+                    "mode": config.mode,
+                    "keepCount": config.keep_count,
+                    "keepDays": config.keep_days,
+                    "removed": report.removed,
+                    "removedCount": report.removed.len(),
+                    "removedBytes": report.removed_bytes,
+                    "protectedCount": report.protected_count,
+                    "failedCount": report.failed.len(),
+                }),
+            )
+            .await;
+            let mut view = backup_retention_view(&state.data_dir);
+            if let Some(object) = view.as_object_mut() {
+                object.insert("ok".to_string(), Value::Bool(true));
+                object.insert(
+                    "cleanup".to_string(),
+                    serde_json::to_value(&report).unwrap_or(Value::Null),
+                );
+            }
+            Json(view).into_response()
+        }
+        Err(code) => {
+            audit_backup_event(
+                &state,
+                &session,
+                &request_ctx,
+                "console.backup.cleanup",
+                "failure",
+                Some("retention"),
+                json!({ "reason": code }),
+            )
+            .await;
+            let (status, error_code, message) = match code {
+                "backup.retention-inactive" | "backup.retention-config" => (
+                    StatusCode::CONFLICT,
+                    "console.backup-retention",
+                    "保留策略未启用或配置无效，不执行清理",
+                ),
+                "backup.scheduled-busy" => (
+                    StatusCode::CONFLICT,
+                    "console.backup-busy",
+                    "定时备份任务正在运行，请稍后再执行清理",
+                ),
+                _ => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "console.backup-cleanup",
+                    "执行备份保留清理失败",
+                ),
+            };
+            json_error(status, error_code, message)
+        }
+    }
+}
+
 const BACKUP_LIST_LIMIT: usize = 50;
 static BACKUP_CREATE_LOCK: tokio::sync::Mutex<()> = tokio::sync::Mutex::const_new(());
 
@@ -1087,6 +1381,235 @@ fn backup_not_found() -> Response {
         "console.backup-not-found",
         "备份不存在",
     )
+}
+
+#[derive(Default, Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct BackupDeleteRequest {
+    #[serde(default)]
+    confirm: bool,
+    #[serde(default)]
+    confirm_protected: bool,
+}
+
+/// 删除手动/上传备份（仅实例管理员 + CSRF + 显式确认 + 审计）。
+/// 拒绝路径穿越/根外路径；不存在 404；被 `.restore-plan.json` 引用 409；
+/// `pre-restore-*` 恢复前安全备份需额外 `confirmProtected=true`。
+async fn backup_delete(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    AxumPath(name): AxumPath<String>,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Err(response) = require_instance_admin(&session, "仅实例管理员可删除备份") {
+        return response;
+    }
+    let request: BackupDeleteRequest = if body.is_empty() {
+        BackupDeleteRequest::default()
+    } else {
+        match serde_json::from_slice(&body) {
+            Ok(value) => value,
+            Err(_) => {
+                audit_backup_event(
+                    &state,
+                    &session,
+                    &request_ctx,
+                    "console.backup.delete",
+                    "failure",
+                    None,
+                    json!({ "reason": "invalid-body" }),
+                )
+                .await;
+                return json_error(
+                    StatusCode::BAD_REQUEST,
+                    "console.backup-delete",
+                    "请求体不合法",
+                );
+            }
+        }
+    };
+    if !site_backup::is_valid_backup_name(&name) {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.delete",
+            "failure",
+            None,
+            json!({ "reason": "invalid-name" }),
+        )
+        .await;
+        return json_error(StatusCode::BAD_REQUEST, "console.backup", "备份名称不合法");
+    }
+    if !request.confirm {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.delete",
+            "failure",
+            Some(&name),
+            json!({ "reason": "confirm-required" }),
+        )
+        .await;
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.backup-confirm",
+            "删除备份需要明确确认（confirm=true）",
+        );
+    }
+    let backups_root = site_backup::backups_dir(&state.data_dir);
+    let Some(dir) = resolve_backup_dir(&state.data_dir, &name) else {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.delete",
+            "failure",
+            Some(&name),
+            json!({ "reason": "not-found" }),
+        )
+        .await;
+        return backup_not_found();
+    };
+    let Ok(canonical_root) = fs::canonicalize(&backups_root) else {
+        return backup_not_found();
+    };
+    if dir.parent() != Some(canonical_root.as_path()) {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.delete",
+            "failure",
+            Some(&name),
+            json!({ "reason": "outside-root" }),
+        )
+        .await;
+        return backup_not_found();
+    }
+    let Some(entry) = site_backup::backup_entry_for_dir(&dir, &name) else {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.delete",
+            "failure",
+            Some(&name),
+            json!({ "reason": "not-a-backup" }),
+        )
+        .await;
+        return backup_not_found();
+    };
+    if let Some(plan) = site_backup::read_restore_plan(&state.data_dir) {
+        if plan.backup_name == name {
+            audit_backup_event(
+                &state,
+                &session,
+                &request_ctx,
+                "console.backup.delete",
+                "failure",
+                Some(&name),
+                json!({ "reason": "restore-plan" }),
+            )
+            .await;
+            return json_error(
+                StatusCode::CONFLICT,
+                "console.backup-in-use",
+                "该备份正被恢复计划引用，请先取消恢复计划或完成恢复后再删除",
+            );
+        }
+    }
+    let pre_restore = site_backup::is_pre_restore_backup(&name);
+    if pre_restore && !request.confirm_protected {
+        audit_backup_event(
+            &state,
+            &session,
+            &request_ctx,
+            "console.backup.delete",
+            "failure",
+            Some(&name),
+            json!({ "reason": "protected", "preRestore": true }),
+        )
+        .await;
+        return json_error(
+            StatusCode::BAD_REQUEST,
+            "console.backup-protected",
+            "恢复前安全备份默认受保护：确认删除需显式传入 confirmProtected=true",
+        );
+    }
+    let _schedule_guard = if site_backup::is_scheduled_backup(&name) {
+        match backup_schedule::acquire_schedule_lock(&state.data_dir) {
+            Ok(guard) => Some(guard),
+            Err(_) => {
+                audit_backup_event(
+                    &state,
+                    &session,
+                    &request_ctx,
+                    "console.backup.delete",
+                    "failure",
+                    Some(&name),
+                    json!({ "reason": "scheduled-busy" }),
+                )
+                .await;
+                return json_error(
+                    StatusCode::CONFLICT,
+                    "console.backup-busy",
+                    "定时备份任务正在运行，请稍后再删除该备份",
+                );
+            }
+        }
+    } else {
+        None
+    };
+    match site_backup::remove_backup_dir(&backups_root, &name) {
+        Ok(()) => {
+            audit_backup_event(
+                &state,
+                &session,
+                &request_ctx,
+                "console.backup.delete",
+                "success",
+                Some(&name),
+                json!({
+                    "sizeBytes": entry.size_bytes,
+                    "files": entry.files,
+                    "createdAtMs": entry.created_at_ms,
+                    "preRestore": pre_restore,
+                    "confirmedProtected": request.confirm_protected,
+                }),
+            )
+            .await;
+            Json(json!({
+                "ok": true,
+                "deleted": name,
+                "sizeBytes": entry.size_bytes,
+                "files": entry.files,
+            }))
+            .into_response()
+        }
+        Err(code) => {
+            audit_backup_event(
+                &state,
+                &session,
+                &request_ctx,
+                "console.backup.delete",
+                "failure",
+                Some(&name),
+                json!({ "reason": code }),
+            )
+            .await;
+            match code {
+                "not-found" | "outside-root" => backup_not_found(),
+                _ => json_error(
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    "console.backup",
+                    "删除备份失败",
+                ),
+            }
+        }
+    }
 }
 
 async fn backup_download(

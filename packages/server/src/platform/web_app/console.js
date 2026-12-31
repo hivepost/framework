@@ -83,6 +83,10 @@
     restoreReport: null,
     restoreError: null,
     backupSchedule: null,
+    backupRetention: null,
+    retentionDraft: null,
+    retentionPreview: null,
+    retentionPreviewError: '',
     smtp: null,
     health: null,
     healthError: '',
@@ -274,12 +278,25 @@
       api('GET', '/api/platform/admin/ops/backup-status'),
       api('GET', '/api/console/backups'),
       api('GET', '/api/console/restore/plan'),
-      api('GET', '/api/console/backup-schedule')
+      api('GET', '/api/console/backup-schedule'),
+      api('GET', '/api/console/backup-retention')
     ]);
     state.backup = results[0];
     state.backups = (results[1] && results[1].backups) || [];
     state.restorePlan = (results[2] && results[2].plan) || null;
     state.backupSchedule = results[3] || null;
+    state.backupRetention = results[4] || null;
+    state.retentionPreview = null;
+    state.retentionPreviewError = '';
+    if (state.backupRetention && state.backupRetention.policy) {
+      var rp = state.backupRetention.policy;
+      state.retentionDraft = {
+        enabled: !!rp.enabled,
+        mode: rp.mode === 'days' ? 'days' : 'count',
+        keepCount: typeof rp.keepCount === 'number' ? rp.keepCount : 7,
+        keepDays: typeof rp.keepDays === 'number' ? rp.keepDays : 30
+      };
+    }
     state.backupError = '';
   }
   async function loadSections() { state.sections = await api('GET', '/api/console/sections'); }
@@ -6097,6 +6114,274 @@
     return card;
   }
 
+  async function deleteBackup(name) {
+    var preRestore = name.indexOf('pre-restore-') === 0;
+    var confirmed = await showConfirmDialog({
+      title: '删除备份',
+      desc: '将永久删除备份 ' + name + ' 及其全部文件，删除后无法恢复。',
+      rows: [['备份名称', name], ['备份类型', preRestore ? '恢复前安全备份' : '普通备份']],
+      confirmText: '删除备份',
+      danger: true,
+      warning: preRestore
+        ? '这是恢复前安全备份：若恢复失败将无法自动回滚。确认后还需要再次显式确认。'
+        : '删除后无法下载或用于恢复；被恢复计划引用的备份会被服务端拒绝删除。'
+    });
+    if (!confirmed) return;
+    var confirmProtected = false;
+    if (preRestore) {
+      var second = await showConfirmDialog({
+        title: '再次确认删除恢复前安全备份',
+        desc: '恢复前安全备份默认受保护。再次确认将永久删除 ' + name + '。',
+        rows: [['备份名称', name]],
+        confirmText: '仍要删除',
+        danger: true,
+        warning: '此操作不可撤销。'
+      });
+      if (!second) return;
+      confirmProtected = true;
+    }
+    try {
+      await api('DELETE', '/api/console/backups/' + encodeURIComponent(name), {
+        confirm: true,
+        confirmProtected: confirmProtected
+      });
+      if (state.restoreBackupName === name) {
+        state.restoreBackupName = '';
+        state.restoreReport = null;
+        state.restoreError = null;
+      }
+      toast('备份已删除', 'success');
+      await loadBackup().catch(function () {});
+      render();
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+      await loadBackup().catch(function () {});
+      render();
+    }
+  }
+
+  function currentRetentionDraft() {
+    if (state.retentionDraft) return state.retentionDraft;
+    var policy = (state.backupRetention && state.backupRetention.policy) || {};
+    state.retentionDraft = {
+      enabled: !!policy.enabled,
+      mode: policy.mode === 'days' ? 'days' : 'count',
+      keepCount: typeof policy.keepCount === 'number' ? policy.keepCount : 7,
+      keepDays: typeof policy.keepDays === 'number' ? policy.keepDays : 30
+    };
+    return state.retentionDraft;
+  }
+
+  function retentionRequest(draft) {
+    return {
+      enabled: !!draft.enabled,
+      mode: draft.mode === 'days' ? 'days' : 'count',
+      keepCount: parseInt(draft.keepCount, 10) || 0,
+      keepDays: parseInt(draft.keepDays, 10) || 0
+    };
+  }
+
+  function retentionProtectedLabel(reason) {
+    if (reason === 'restore-plan') return '恢复计划引用';
+    if (reason === 'pre-restore') return '恢复前安全备份';
+    if (reason === 'scheduled') return '定时备份';
+    return reason || '受保护';
+  }
+
+  async function saveRetention(button) {
+    var draft = currentRetentionDraft();
+    if (button) button.disabled = true;
+    try {
+      state.backupRetention = await api('POST', '/api/console/backup-retention', retentionRequest(draft));
+      state.retentionPreview = state.backupRetention && state.backupRetention.plan ? state.backupRetention.plan : null;
+      state.retentionPreviewError = '';
+      toast('保留策略已保存', 'success');
+      render();
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+      if (button) button.disabled = false;
+    }
+  }
+
+  async function previewRetention(button) {
+    var draft = currentRetentionDraft();
+    if (button) button.disabled = true;
+    try {
+      var res = await api('POST', '/api/console/backup-retention/preview', retentionRequest(draft));
+      state.retentionPreview = (res && res.plan) || null;
+      state.retentionPreviewError = '';
+      toast('已生成清理预览（只读）', 'success');
+      render();
+    } catch (err) {
+      state.retentionPreviewError = err.message || String(err);
+      toast(state.retentionPreviewError, 'error');
+      if (button) button.disabled = false;
+      render();
+    }
+  }
+
+  async function runRetentionCleanup() {
+    var plan = state.retentionPreview || (state.backupRetention && state.backupRetention.plan);
+    var candidates = (plan && plan.candidates) || [];
+    if (!candidates.length) {
+      toast('没有命中保留策略的备份', 'error');
+      return;
+    }
+    var rows = candidates.slice(0, 20).map(function (item) {
+      return ['将删除', item.name + ' · ' + formatTimestamp(item.createdAtMs) + ' · ' + formatBytes(item.sizeBytes)];
+    });
+    if (candidates.length > 20) rows.push(['其余', '还有 ' + (candidates.length - 20) + ' 个备份']);
+    var confirmed = await showConfirmDialog({
+      title: '确认执行保留策略清理',
+      desc: '将按已保存的保留策略永久删除以下普通备份，删除后无法恢复。',
+      rows: rows,
+      confirmText: '确认清理',
+      danger: true,
+      warning: '受保护的备份（.restore-plan.json 引用、pre-restore-*、scheduled-*）不会删除；升级回滚点不受影响。'
+    });
+    if (!confirmed) return;
+    try {
+      var res = await api('POST', '/api/console/backup-retention/cleanup', { confirm: true });
+      var removed = (res && res.cleanup && res.cleanup.removed) || [];
+      toast('保留策略清理完成：已删除 ' + removed.length + ' 个备份', 'success');
+      state.retentionPreview = (res && res.plan) || null;
+      await loadBackup().catch(function () {});
+      render();
+    } catch (err) {
+      toast(err.message || String(err), 'error');
+      render();
+    }
+  }
+
+  function retentionCard() {
+    var card = h('section', { class: 'card' });
+    card.appendChild(h('h2', { class: 'card-title', text: '备份保留策略' }));
+    card.appendChild(h('p', {
+      class: 'card-desc',
+      text: '为手动、上传与手动命名的普通备份设置自动保留规则（保留最近 N 份或最近 N 天；关闭或设为 0 表示不自动清理）。预览只读，执行清理前会再次确认；受保护的备份永不被清理。'
+    }));
+    var data = state.backupRetention;
+    if (!data) {
+      card.appendChild(h('p', { class: 'card-desc', text: '正在读取保留策略…' }));
+      return card;
+    }
+    var limits = data.limits || {};
+    var draft = currentRetentionDraft();
+    var previewPlan = state.retentionPreview || data.plan || null;
+    var enabledInput = h('input', { type: 'checkbox', id: 'retention-enabled' });
+    enabledInput.checked = !!draft.enabled;
+    enabledInput.addEventListener('change', function () {
+      draft.enabled = enabledInput.checked;
+    });
+    var modeSelect = h('select', { class: 'select', id: 'retention-mode' });
+    [
+      ['count', '保留最近份数'],
+      ['days', '保留最近天数']
+    ].forEach(function (entry) {
+      var opt = h('option', { value: entry[0], text: entry[1] });
+      if (draft.mode === entry[0]) opt.selected = true;
+      modeSelect.appendChild(opt);
+    });
+    modeSelect.addEventListener('change', function () {
+      draft.mode = modeSelect.value === 'days' ? 'days' : 'count';
+    });
+    var countInput = h('input', {
+      class: 'input', id: 'retention-keep-count', type: 'number',
+      min: 0, max: limits.maxKeepCount || 100, step: 1
+    });
+    countInput.value = String(typeof draft.keepCount === 'number' ? draft.keepCount : 7);
+    countInput.addEventListener('input', function () {
+      draft.keepCount = parseInt(countInput.value, 10) || 0;
+    });
+    var daysInput = h('input', {
+      class: 'input', id: 'retention-keep-days', type: 'number',
+      min: 0, max: limits.maxKeepDays || 3650, step: 1
+    });
+    daysInput.value = String(typeof draft.keepDays === 'number' ? draft.keepDays : 30);
+    daysInput.addEventListener('input', function () {
+      draft.keepDays = parseInt(daysInput.value, 10) || 0;
+    });
+    var saveBtn = h('button', {
+      class: 'btn primary btn-sm', type: 'button', text: '保存保留策略',
+      onclick: function () { saveRetention(saveBtn); }
+    });
+    var previewBtn = h('button', {
+      class: 'btn btn-sm', type: 'button', text: '预览将清理的备份',
+      onclick: function () { previewRetention(previewBtn); }
+    });
+    card.appendChild(h('div', { class: 'schedule-grid' },
+      h('div', { class: 'field' },
+        h('label', { class: 'check', for: 'retention-enabled' }, enabledInput, h('span', { text: '启用保留策略' })),
+        h('span', { class: 'help', text: '关闭或把对应上限设为 0 时不自动清理；保存策略不会删除任何备份。' })),
+      h('div', { class: 'field' },
+        h('label', { for: 'retention-mode', text: '保留规则' }),
+        modeSelect,
+        h('span', { class: 'help', text: '只作用于手动/上传/手动命名的普通备份；scheduled-* 由上方定时备份的保留份数管理。' })),
+      h('div', { class: 'field' },
+        h('label', { for: 'retention-keep-count', text: '保留最近份数' }),
+        countInput,
+        h('span', { class: 'help', text: '0–' + (limits.maxKeepCount || 100) + ' 份；0 表示不自动清理。' })),
+      h('div', { class: 'field' },
+        h('label', { for: 'retention-keep-days', text: '保留最近天数' }),
+        daysInput,
+        h('span', { class: 'help', text: '0–' + (limits.maxKeepDays || 3650) + ' 天；0 表示不自动清理。' }))
+    ));
+    card.appendChild(h('div', { class: 'card-foot' },
+      previewBtn,
+      h('span', { class: 'spacer' }),
+      saveBtn
+    ));
+    if (state.retentionPreviewError) {
+      card.appendChild(h('p', { class: 'schedule-warning', text: state.retentionPreviewError }));
+    }
+    if (previewPlan) {
+      var candidates = previewPlan.candidates || [];
+      var protectedList = previewPlan.protected || [];
+      var box = h('div', { class: 'retention-preview' });
+      box.appendChild(h('dl', { class: 'rows' },
+        kvRow('策略状态', previewPlan.active ? '生效中' : '未启用（不自动清理）'),
+        kvRow('规则', previewPlan.mode === 'days'
+          ? '保留最近 ' + previewPlan.limit + ' 天'
+          : '保留最近 ' + previewPlan.limit + ' 份'),
+        kvRow('将清理', candidates.length + ' 个备份 · ' + formatBytes(previewPlan.candidateBytes || 0)),
+        kvRow('受保护（不清理）', protectedList.length + ' 个')
+      ));
+      if (candidates.length) {
+        var list = h('dl', { class: 'rows' });
+        candidates.forEach(function (item) {
+          list.appendChild(h('div', { class: 'row' },
+            h('dt', { text: item.name }),
+            h('dd', null,
+              h('span', { text: formatTimestamp(item.createdAtMs) }), ' ',
+              h('span', { class: 'badge muted', text: formatBytes(item.sizeBytes) + ' · ' + item.files + ' 文件' }))));
+        });
+        box.appendChild(list);
+      } else {
+        box.appendChild(h('div', { class: 'empty', text: '按当前策略没有需要清理的备份' }));
+      }
+      if (protectedList.length) {
+        box.appendChild(h('p', {
+          class: 'help',
+          text: '受保护：' + protectedList.map(function (item) {
+            return item.name + '（' + retentionProtectedLabel(item.reason) + '）';
+          }).join('、')
+        }));
+      }
+      box.appendChild(h('p', {
+        class: 'help',
+        text: '预览只读：不会删除任何文件；执行清理只删除上方列出的普通备份，恢复计划引用、pre-restore-*、scheduled-* 与升级回滚点均不受影响。'
+      }));
+      var cleanupBtn = h('button', {
+        class: 'btn btn-sm danger', type: 'button', text: '确认执行清理',
+        disabled: !previewPlan.active || !candidates.length,
+        onclick: function () { runRetentionCleanup(); }
+      });
+      box.appendChild(h('div', { class: 'card-foot' }, h('span', { class: 'spacer' }), cleanupBtn));
+      card.appendChild(box);
+    }
+    return card;
+  }
+
   function sectionBackup() {
     var o = state.overview || {};
     var canView = !!(o.account && o.account.instanceAdmin);
@@ -6148,18 +6433,33 @@
       backups.forEach(function (item) {
         var href = '/api/console/backups/' + encodeURIComponent(item.name) + '/download';
         var link = h('a', { class: 'btn btn-sm', href: href, download: item.name + '.zip' }, '下载');
+        var removeBtn = h('button', {
+          class: 'btn btn-sm danger', type: 'button', text: '删除',
+          onclick: function () { deleteBackup(item.name); }
+        });
+        var tags = [];
+        if (item.name.indexOf('pre-restore-') === 0) {
+          tags.push(h('span', { class: 'badge warn', text: '恢复前安全备份' }));
+        }
+        if (state.restorePlan && state.restorePlan.backupName === item.name) {
+          tags.push(h('span', { class: 'badge warn', text: '恢复计划引用' }));
+        }
         list.appendChild(h('div', { class: 'row' },
           h('dt', { text: item.name }),
           h('dd', null,
             h('span', { text: formatTimestamp(item.createdAtMs) }), ' ',
             h('span', { class: 'badge muted', text: formatBytes(item.sizeBytes) + ' · ' + item.files + ' 文件' }), ' ',
-            link
+            tags,
+            tags.length ? ' ' : null,
+            link, ' ',
+            removeBtn
           )
         ));
       });
       filesCard.appendChild(list);
     }
     wrap.appendChild(filesCard);
+    wrap.appendChild(retentionCard());
     wrap.appendChild(sectionRestore());
     return wrap;
   }

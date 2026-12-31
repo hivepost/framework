@@ -685,6 +685,26 @@ non-instance-admins.
   backup referenced by `.restore-plan.json` are never pruned). Failures write a failure status
   with a whitelisted error code and exit non-zero. The backup card shows the plan, next due
   time, last result and stale/failure warnings.
+- Manual backup deletion: Console → Settings → Backup lists every backup with a Delete button
+  requiring explicit confirmation. `DELETE /api/console/backups/{name}` (instance admin + CSRF,
+  `confirm: true`) validates the backup name, only removes a direct legal backup directory under
+  `backups/` (path traversal and paths outside the root are rejected with 400), returns 404 when
+  missing, and refuses with 409 when the backup is referenced by `backups/.restore-plan.json`.
+  `pre-restore-*` safety backups are protected by default: deletion additionally requires
+  `confirmProtected: true` (a second confirmation dialog in the UI). Every delete attempt is
+  audited as `console.backup.delete` with metadata only (name/size/files/createdAtMs/reason; no
+  passwords or file contents); upgrade rollback points and other directories are untouched.
+- Retention policy for ordinary backups: Console → Settings → Backup can persist a policy for
+  manual, uploaded and manually named backups (keep latest N backups or latest N days; disabled
+  or 0 means no automatic cleanup). `GET/POST /api/console/backup-retention` (instance admin;
+  writes require CSRF) stores the policy in console settings and audits it as
+  `console.backup.retention`; `POST /api/console/backup-retention/preview` is a read-only preview
+  of candidates; `POST /api/console/backup-retention/cleanup` (explicit `confirm: true`) deletes
+  only matching ordinary backups and audits `console.backup.cleanup`. Protected backups are never
+  removed by this policy: backups referenced by `.restore-plan.json`, all `pre-restore-*` safety
+  backups, and `scheduled-*` backups (still managed by the scheduled retention above). Cleanup
+  takes the scheduled-backup lock and refuses to run while a scheduled task holds it; upgrade
+  rollback points are never touched.
 
 ### CI and releases
 
@@ -874,6 +894,8 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 
   `--database-url` 缺省读 `config/hivepost.json`。保留 `config/`、`themes/`、`plugins/`、`apps/`、`backups/`、`logs/`，只替换 `data/` 与 `hivepost_platform` / `hivepost_app_*` schema。恢复前自动创建安全备份（`backups/pre-restore-<ms>`，同口令，可用 `--skip-pre-restore-backup` 跳过），失败自动回滚；成功后清除恢复计划，数据与 schema 跟随备份，较旧版本在下次启动时自动迁移（比当前程序新的备份按既有规则 fail-closed）。
 - 定时备份：控制台「设置 → 备份」可保存备份计划（启用、间隔 1–168 小时、保留 1–30 份）并一键复制部署配置（systemd service + timer / cron / Windows `schtasks`）。控制台只保存计划、不保存口令；系统定时器周期调用 `hivepost-server-ops backup-scheduled --site-dir <站点> --password-file <口令文件> [--retention <份数>]`：取独占锁 → 创建 `backups/scheduled-<毫秒>/` → 只读校验 → 原子写入 `data/ops/backup-status.json`（仅白名单摘要，0600）→ 只清理超出保留份数的 `scheduled-*` 备份（手动/上传/恢复前备份以及 `.restore-plan.json` 引用的备份永不清理）。失败也会写入失败状态（白名单错误码）并返回非零退出码。备份卡展示计划、下次预计时间、最近结果以及超期/失败告警。
+- 手动备份删除：控制台「设置 → 备份」的每个备份行提供「删除」按钮并逐项确认。`DELETE /api/console/backups/{name}`（仅实例管理员 + CSRF，请求体 `confirm: true`）校验备份名称，只允许删除 `backups/` 根目录下的合法直系备份目录（非法名称/路径穿越返回 400），不存在返回 404，被 `backups/.restore-plan.json` 引用时返回 409 并保留文件。`pre-restore-*` 恢复前安全备份默认受保护：手动删除必须额外显式传入 `confirmProtected: true`（界面会二次确认）。每次删除尝试写审计 `console.backup.delete`，只记录备份名/字节数/文件数/创建时间等元信息与拒绝原因，不记口令或文件内容；不会清理升级回滚点或备份根以外的目录。
+- 普通备份保留策略：控制台「设置 → 备份」可为手动、上传与手动命名的普通备份保存保留策略（保留最近 N 份或最近 N 天；关闭或设为 0 表示不自动清理）。`GET/POST /api/console/backup-retention`（仅实例管理员，写入需 CSRF）持久化到控制台设置并审计 `console.backup.retention`；`POST /api/console/backup-retention/preview` 只读预览将清理的备份（不删除、不落盘）；`POST /api/console/backup-retention/cleanup`（需显式 `confirm: true`）只删除策略命中的普通备份并审计 `console.backup.cleanup`。受保护备份永不被该策略清理：`.restore-plan.json` 引用的备份、全部 `pre-restore-*` 恢复前安全备份，以及仍由上方定时备份 retention 管理的 `scheduled-*`；执行清理前会获取定时备份独占锁，定时任务运行期间拒绝清理；升级回滚点不受影响。
 
 ### 状态
 

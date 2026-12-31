@@ -39,6 +39,21 @@ pub fn site_root_from_data_dir(data_dir: &Path) -> Option<PathBuf> {
     data_dir.parent().map(Path::to_path_buf)
 }
 
+/// 恢复前安全备份目录名前缀（`restore-site` 在覆盖前自动创建）；默认受保护。
+pub const PRE_RESTORE_PREFIX: &str = "pre-restore-";
+/// 定时备份目录名前缀；由定时任务自己的 retention 管理。
+pub const SCHEDULED_PREFIX: &str = "scheduled-";
+
+/// 是否为恢复前安全备份（`pre-restore-*`）。
+pub fn is_pre_restore_backup(name: &str) -> bool {
+    name.starts_with(PRE_RESTORE_PREFIX)
+}
+
+/// 是否为定时备份（`scheduled-*`）。
+pub fn is_scheduled_backup(name: &str) -> bool {
+    name.starts_with(SCHEDULED_PREFIX)
+}
+
 /// 备份目录名是否安全（单段路径：字母数字与 `.` `_` `-`，不以 `.` 开头）。
 pub fn is_valid_backup_name(name: &str) -> bool {
     !name.is_empty()
@@ -270,6 +285,24 @@ pub fn backup_entry_for_dir(dir: &Path, name: &str) -> Option<BackupEntry> {
         size_bytes,
         files,
     })
+}
+
+/// 删除 backups 根目录下的一个合法备份目录（直系子目录且含合法 `manifest.json`）。
+/// 拒绝名称穿越、位于根外的符号链接目标与非备份目录；不存在返回 `not-found`。
+pub fn remove_backup_dir(backups_root: &Path, name: &str) -> Result<(), &'static str> {
+    if !is_valid_backup_name(name) {
+        return Err("invalid-name");
+    }
+    let canonical_root = fs::canonicalize(backups_root).map_err(|_| "not-found")?;
+    let canonical_dir = fs::canonicalize(backups_root.join(name)).map_err(|_| "not-found")?;
+    if canonical_dir.parent() != Some(canonical_root.as_path()) {
+        return Err("outside-root");
+    }
+    if !canonical_dir.is_dir() || !canonical_dir.join(BACKUP_MANIFEST_FILE).is_file() {
+        return Err("not-found");
+    }
+    fs::remove_dir_all(&canonical_dir).map_err(|_| "io")?;
+    Ok(())
 }
 
 fn le_u16(bytes: &[u8], at: usize) -> Option<u16> {
