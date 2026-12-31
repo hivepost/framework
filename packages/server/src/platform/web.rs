@@ -2229,6 +2229,8 @@ mod tests {
             ".agent-context-sources",
             ".agent-context-meta",
             ".agent-citation",
+            ".agent-streaming",
+            ".agent-msg.is-streaming",
         ] {
             assert!(CONSOLE_CSS.contains(marker), "console.css 缺少 {marker}");
         }
@@ -2284,6 +2286,12 @@ mod tests {
             "agentContextFormFrom",
             "/api/console/agent/context",
             "host__context-search",
+            "apiNdjson",
+            "agentStreaming",
+            "agentStreamEventHandler",
+            "?stream=1",
+            "取消生成",
+            "正在生成…",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2338,6 +2346,9 @@ mod tests {
             "'保存上下文配置': 'Save context settings'",
             "'上下文引用': 'Context citations'",
             "'已选 {n} 个来源': 'Selected {n} sources'",
+            "'正在生成…': 'Generating…'",
+            "'取消生成': 'Cancel generation'",
+            "'流式响应失败': 'Streaming response failed'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

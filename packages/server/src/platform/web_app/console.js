@@ -136,6 +136,7 @@
     agentGatewayForm: null,
     agentDraft: '',
     agentBusy: false,
+    agentStreaming: null,
     agentTestResult: null,
     agentPolicyChoice: 'manual',
     agentContextForm: null,
@@ -220,6 +221,62 @@
       throw err;
     }
     return data;
+  }
+
+  async function apiNdjson(path, body, onEvent) {
+    var res = await fetch(path, {
+      method: 'POST',
+      credentials: 'same-origin',
+      headers: {
+        'Content-Type': 'application/json',
+        'X-Hivepost-CSRF': state.csrf
+      },
+      body: JSON.stringify(body || {})
+    });
+    if (res.status === 401) {
+      location.replace('/login?next=' + encodeURIComponent('/console'));
+      throw new Error('未登录');
+    }
+    if (!res.ok) {
+      var data = null;
+      try { data = await res.json(); } catch (_) { data = null; }
+      var err = new Error((data && (data.error || data.message)) || ('请求失败（' + res.status + '）'));
+      if (data && data.code) err.code = data.code;
+      throw err;
+    }
+    var reader = res.body && res.body.getReader ? res.body.getReader() : null;
+    function consume(line) {
+      var trimmed = String(line || '').trim();
+      if (!trimmed) return;
+      var event = null;
+      try { event = JSON.parse(trimmed); } catch (_) { return; }
+      if (event) onEvent(event);
+    }
+    if (!reader) {
+      var whole = await res.text();
+      whole.split('\n').forEach(consume);
+      return;
+    }
+    var decoder = new TextDecoder('utf-8');
+    var buffer = '';
+    try {
+      while (true) {
+        var chunk = await reader.read();
+        if (chunk.done) break;
+        buffer += decoder.decode(chunk.value, { stream: true });
+        var idx;
+        while ((idx = buffer.indexOf('\n')) >= 0) {
+          var line = buffer.slice(0, idx);
+          buffer = buffer.slice(idx + 1);
+          consume(line);
+        }
+      }
+      buffer += decoder.decode();
+      if (buffer.trim()) consume(buffer);
+    } catch (err) {
+      try { reader.cancel(); } catch (_) {}
+      throw err;
+    }
   }
 
   /* -------------------- 亮/暗 -------------------- */
@@ -5246,6 +5303,44 @@
     }
   }
 
+  var agentStreamRenderTimer = null;
+  function queueAgentStreamRender() {
+    if (agentStreamRenderTimer) return;
+    agentStreamRenderTimer = setTimeout(function () {
+      agentStreamRenderTimer = null;
+      render();
+    }, 80);
+  }
+  function agentStreamEventHandler(conversationId) {
+    return function (event) {
+      if (!event || !event.type) return;
+      if (event.type === 'start') {
+        state.agentStreaming = { conversationId: conversationId, runId: event.runId || '', text: '', cancelled: false };
+        queueAgentStreamRender();
+        return;
+      }
+      if (event.type === 'delta') {
+        if (!state.agentStreaming) {
+          state.agentStreaming = { conversationId: conversationId, runId: event.runId || '', text: '', cancelled: false };
+        }
+        if (event.runId) state.agentStreaming.runId = event.runId;
+        state.agentStreaming.text += event.text || '';
+        queueAgentStreamRender();
+        return;
+      }
+      if (event.type === 'done') {
+        if (event.conversation) state.agentConv = event.conversation;
+        state.agentStreaming = null;
+        queueAgentStreamRender();
+        return;
+      }
+      if (event.type === 'error') {
+        state.agentStreaming = null;
+        throw new Error(event.message || '流式响应失败');
+      }
+    };
+  }
+
   async function sendAgentMessage() {
     if (state.agentBusy) return;
     var conv = state.agentConv;
@@ -5254,14 +5349,20 @@
     if (!text) { toast('请输入消息内容', 'error'); return; }
     state.agentBusy = true;
     state.agentError = '';
+    state.agentStreaming = { conversationId: conv.id, runId: '', text: '', cancelled: false };
     render();
     try {
-      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/messages', { text: text });
-      state.agentConv = res.conversation;
+      await apiNdjson(
+        '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/messages?stream=1',
+        { text: text },
+        agentStreamEventHandler(conv.id)
+      );
       state.agentDraft = '';
+      state.agentStreaming = null;
       await loadAgent();
       await loadAgentConversation(conv.id);
     } catch (err) {
+      state.agentStreaming = null;
       state.agentError = (err && err.message) || '发送失败';
       toast(state.agentError, 'error');
       try { await loadAgentConversation(conv.id); } catch (_) {}
@@ -5276,12 +5377,19 @@
     var runs = conv.runs || [];
     var last = runs.length ? runs[runs.length - 1] : null;
     if (!last) { state.agentBusy = false; render(); return; }
+    state.agentStreaming = { conversationId: conv.id, runId: last.runId, text: '', cancelled: false };
+    render();
     try {
-      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/runs/' + encodeURIComponent(last.runId) + '/continue', {});
-      state.agentConv = res.conversation;
+      await apiNdjson(
+        '/api/console/agent/conversations/' + encodeURIComponent(conv.id) + '/runs/' + encodeURIComponent(last.runId) + '/continue?stream=1',
+        {},
+        agentStreamEventHandler(conv.id)
+      );
+      state.agentStreaming = null;
       await loadAgent();
       await loadAgentConversation(conv.id);
     } catch (err) {
+      state.agentStreaming = null;
       toast((err && err.message) || '继续运行失败', 'error');
       try { await loadAgentConversation(conv.id); } catch (_) {}
     }
@@ -5326,20 +5434,33 @@
   }
 
   async function cancelAgentRun(runId) {
-    if (state.agentBusy || !state.agentConv) return;
-    state.agentBusy = true;
-    render();
+    var streaming = Boolean(state.agentStreaming && state.agentStreaming.runId === runId);
+    if (!streaming && state.agentBusy) return;
+    if (!state.agentConv) return;
+    if (!streaming) {
+      state.agentBusy = true;
+      render();
+    }
     try {
       var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(state.agentConv.id) + '/runs/' + encodeURIComponent(runId) + '/cancel', {});
       state.agentConv = res.conversation;
       toast('运行已取消', 'success');
       await loadAgent();
-      await loadAgentConversation(state.agentConv.id);
+      if (streaming) {
+        if (state.agentStreaming) {
+          state.agentStreaming.cancelled = true;
+          queueAgentStreamRender();
+        }
+      } else {
+        await loadAgentConversation(state.agentConv.id);
+      }
     } catch (err) {
       toast((err && err.message) || '取消运行失败', 'error');
     }
-    state.agentBusy = false;
-    render();
+    if (!streaming) {
+      state.agentBusy = false;
+      render();
+    }
   }
 
   async function retryAgentRun(runId) {
@@ -5347,13 +5468,19 @@
     state.agentBusy = true;
     render();
     var convId = state.agentConv.id;
+    state.agentStreaming = { conversationId: convId, runId: '', text: '', cancelled: false };
     try {
-      var res = await api('POST', '/api/console/agent/conversations/' + encodeURIComponent(convId) + '/runs/' + encodeURIComponent(runId) + '/retry', {});
-      state.agentConv = res.conversation;
+      await apiNdjson(
+        '/api/console/agent/conversations/' + encodeURIComponent(convId) + '/runs/' + encodeURIComponent(runId) + '/retry?stream=1',
+        {},
+        agentStreamEventHandler(convId)
+      );
+      state.agentStreaming = null;
       toast('已重新运行', 'success');
       await loadAgent();
       await loadAgentConversation(convId);
     } catch (err) {
+      state.agentStreaming = null;
       toast((err && err.message) || '重试失败', 'error');
       try { await loadAgentConversation(convId); } catch (_) {}
     }
@@ -6180,6 +6307,21 @@
       var contextMeta = renderAgentContextMeta(lastRun);
       if (contextMeta) main.appendChild(contextMeta);
       main.appendChild(renderAgentMessages(conv));
+      var streaming = (state.agentStreaming && state.agentStreaming.conversationId === conv.id) ? state.agentStreaming : null;
+      if (streaming) {
+        var streamBox = h('div', { class: 'agent-streaming' },
+          h('div', { class: 'agent-msg assistant is-streaming' },
+            h('div', { class: 'agent-msg-role', text: streaming.cancelled ? 'Agent · 正在取消…' : 'Agent · 正在生成…' }),
+            h('div', { class: 'agent-msg-text', text: streaming.text || (streaming.cancelled ? '' : '等待模型响应…') })
+          )
+        );
+        if (streaming.runId && !streaming.cancelled) {
+          streamBox.appendChild(h('div', { class: 'agent-stream-foot' },
+            h('button', { class: 'btn btn-sm ghost danger', type: 'button', text: '取消生成', onclick: function () { cancelAgentRun(streaming.runId); } })
+          ));
+        }
+        main.appendChild(streamBox);
+      }
       var runState = renderAgentRunState(conv);
       if (runState) main.appendChild(runState);
       var runHistory = renderAgentRunHistory(conv, lastRun);
@@ -6196,7 +6338,7 @@
       var gatewayReady = Boolean(data.gateway && data.gateway.configured);
       var waiting = Boolean(lastRun && lastRun.status === 'waiting_approval');
       var sendDisabled = state.agentBusy || waiting || !gatewayReady;
-      var hint = !gatewayReady ? '请先配置并保存模型网关。' : (waiting ? '请先处理上方待审批的工具调用。' : '发送后模型可能请求工具调用；每次调用都会暂停等待你在上方批准。');
+      var hint = state.agentStreaming ? '正在流式生成回复…可点击上方「取消生成」中止。' : (!gatewayReady ? '请先配置并保存模型网关。' : (waiting ? '请先处理上方待审批的工具调用。' : '发送后模型可能请求工具调用；每次调用都会暂停等待你在上方批准。'));
       composer.appendChild(h('div', { class: 'agent-composer-foot' },
         h('span', { class: 'help', text: hint }),
         h('span', { class: 'spacer' }),

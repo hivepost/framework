@@ -6,6 +6,7 @@
 use super::PlatformError;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
+use std::collections::BTreeMap;
 use std::io::{Read, Write};
 use std::net::{TcpStream, ToSocketAddrs};
 use std::time::{Duration, Instant};
@@ -20,6 +21,8 @@ const MAX_REQUEST_BYTES: usize = 512 * 1024;
 const MAX_BASE_URL_CHARS: usize = 300;
 const MAX_MODEL_CHARS: usize = 120;
 const MAX_API_KEY_CHARS: usize = 512;
+const STREAM_POLL_INTERVAL: Duration = Duration::from_millis(100);
+const MAX_STREAM_TOOL_CALL_SLOTS: usize = 64;
 
 fn default_timeout_ms() -> u64 {
     DEFAULT_TIMEOUT_MS
@@ -305,6 +308,22 @@ fn timeout_error() -> PlatformError {
     PlatformError::new("model.timeout", "模型服务响应超时")
 }
 
+fn usage_fields(usage: Option<&Value>) -> (u64, u64, u64) {
+    let field = |name: &str| -> u64 {
+        usage
+            .and_then(|value| value.get(name))
+            .and_then(Value::as_u64)
+            .unwrap_or(0)
+    };
+    let prompt_tokens = field("prompt_tokens");
+    let completion_tokens = field("completion_tokens");
+    let mut total_tokens = field("total_tokens");
+    if total_tokens == 0 {
+        total_tokens = prompt_tokens.saturating_add(completion_tokens);
+    }
+    (prompt_tokens, completion_tokens, total_tokens)
+}
+
 /// 调用一次 OpenAI 兼容的 `/chat/completions`，返回解析后的内容、工具调用与用量。
 pub fn chat_completion(
     config: &ModelGatewayConfig,
@@ -312,39 +331,10 @@ pub fn chat_completion(
 ) -> Result<ChatResponse, PlatformError> {
     let endpoint =
         validate_stored(config).map_err(|message| PlatformError::new("model.config", message))?;
-    let mut payload = json!({
-        "model": config.model,
-        "messages": request.messages,
-        "stream": false,
-    });
-    if !request.tools.is_empty() {
-        payload["tools"] = json!(request.tools);
-        payload["tool_choice"] = json!("auto");
-    }
-    let body = serde_json::to_vec(&payload)
-        .map_err(|_| PlatformError::new("model.config", "模型请求无法序列化"))?;
-    if body.len() > MAX_REQUEST_BYTES {
-        return Err(PlatformError::new(
-            "model.request-too-large",
-            format!(
-                "模型请求 {} 字节，超过上限 {MAX_REQUEST_BYTES} 字节",
-                body.len()
-            ),
-        ));
-    }
+    let body = build_chat_body(config, request, false)?;
     let timeout = Duration::from_millis(config.timeout_ms);
     let mut stream = connect(&endpoint, timeout)?;
-    let host_header = if endpoint.host.starts_with('[') {
-        if endpoint.port == if endpoint.tls { 443 } else { 80 } {
-            endpoint.host.clone()
-        } else {
-            format!("{}:{}", endpoint.host, endpoint.port)
-        }
-    } else if endpoint.port == if endpoint.tls { 443 } else { 80 } {
-        endpoint.host.clone()
-    } else {
-        format!("{}:{}", endpoint.host, endpoint.port)
-    };
+    let host_header = host_header_for(&endpoint);
     let mut head = format!(
         "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: hivepost-model-gateway/1\r\nAccept: application/json\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
         endpoint.path,
@@ -361,6 +351,512 @@ pub fn chat_completion(
         return Err(status_error(status));
     }
     parse_chat_response(&response_body)
+}
+
+fn build_chat_body(
+    config: &ModelGatewayConfig,
+    request: &ChatRequest,
+    stream: bool,
+) -> Result<Vec<u8>, PlatformError> {
+    let mut payload = json!({
+        "model": config.model,
+        "messages": request.messages,
+        "stream": stream,
+    });
+    if !request.tools.is_empty() {
+        payload["tools"] = json!(request.tools);
+        payload["tool_choice"] = json!("auto");
+    }
+    let body = serde_json::to_vec(&payload)
+        .map_err(|_| PlatformError::new("model.config", "模型请求无法序列化"))?;
+    if body.len() > MAX_REQUEST_BYTES {
+        return Err(PlatformError::new(
+            "model.request-too-large",
+            format!(
+                "模型请求 {} 字节，超过上限 {MAX_REQUEST_BYTES} 字节",
+                body.len()
+            ),
+        ));
+    }
+    Ok(body)
+}
+
+fn host_header_for(endpoint: &ParsedEndpoint) -> String {
+    let default_port = if endpoint.tls { 443 } else { 80 };
+    if endpoint.port == default_port {
+        endpoint.host.clone()
+    } else {
+        format!("{}:{}", endpoint.host, endpoint.port)
+    }
+}
+
+/// 流式调用 OpenAI 兼容的 `/chat/completions`（`stream: true`，SSE `data:` 分片）。
+/// `on_delta` 收到文本增量；`keep_going` 返回 false 时停止读取并返回已累计响应（用于取消运行）。
+/// 服务端忽略 `stream` 并直接返回 JSON 时自动按非流式响应解析。
+pub fn chat_completion_streaming(
+    config: &ModelGatewayConfig,
+    request: &ChatRequest,
+    on_delta: &mut dyn FnMut(&str),
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<ChatResponse, PlatformError> {
+    let endpoint =
+        validate_stored(config).map_err(|message| PlatformError::new("model.config", message))?;
+    let body = build_chat_body(config, request, true)?;
+    let timeout = Duration::from_millis(config.timeout_ms);
+    let mut stream = connect(&endpoint, timeout)?;
+    let host_header = host_header_for(&endpoint);
+    let mut head = format!(
+        "POST {} HTTP/1.1\r\nHost: {}\r\nUser-Agent: hivepost-model-gateway/1\r\nAccept: text/event-stream\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n",
+        endpoint.path,
+        host_header,
+        body.len()
+    );
+    if let Some(key) = config.api_key.as_deref() {
+        head.push_str(&format!("Authorization: Bearer {key}\r\n"));
+    }
+    head.push_str("\r\n");
+    write_request(&mut stream, head.as_bytes(), &body, timeout)?;
+    let deadline = Instant::now() + timeout;
+    let response_head = read_stream_head(&mut stream, deadline)?;
+    if !(200..300).contains(&response_head.status) {
+        return Err(status_error(response_head.status));
+    }
+    if !response_head
+        .content_type
+        .to_ascii_lowercase()
+        .contains("text/event-stream")
+    {
+        let raw = read_remaining_body(
+            &mut stream,
+            response_head.leftover,
+            response_head.chunked,
+            response_head.content_length,
+            deadline,
+        )?;
+        return parse_chat_response(&raw);
+    }
+    stream
+        .set_read_timeout(Some(STREAM_POLL_INTERVAL))
+        .map_err(|error| {
+            PlatformError::new("model.connect", format!("设置流式读取超时失败：{error}"))
+        })?;
+    let mut pending_wire = response_head.leftover;
+    let chunked = response_head.chunked;
+    let content_length = response_head.content_length;
+    let mut chunk_decoder = ChunkedDecoder::new();
+    let mut body_total = 0usize;
+    let mut sse_bytes: Vec<u8> = Vec::new();
+    let mut parse = StreamParseState::new();
+    let mut buf = [0u8; 8192];
+    let mut cancelled = false;
+    loop {
+        let (decoded, transport_done) = if chunked {
+            let (out, done) = chunk_decoder.push(&pending_wire)?;
+            pending_wire.clear();
+            (out, done)
+        } else if let Some(length) = content_length {
+            let remaining = length.saturating_sub(body_total);
+            let take = pending_wire.len().min(remaining);
+            let out: Vec<u8> = pending_wire.drain(..take).collect();
+            body_total += out.len();
+            let done = body_total >= length;
+            (out, done)
+        } else {
+            (std::mem::take(&mut pending_wire), false)
+        };
+        if !decoded.is_empty() {
+            sse_bytes.extend_from_slice(&decoded);
+            process_sse_lines(&mut sse_bytes, &mut parse, on_delta)?;
+        }
+        if parse.done {
+            break;
+        }
+        if transport_done {
+            process_sse_tail(&mut sse_bytes, &mut parse, on_delta)?;
+            break;
+        }
+        if !keep_going() {
+            cancelled = true;
+            break;
+        }
+        match read_stream_chunk(&mut stream, &mut buf, deadline, keep_going)? {
+            StreamChunkRead::Data(n) => pending_wire.extend_from_slice(&buf[..n]),
+            StreamChunkRead::Eof => {
+                if chunked && !chunk_decoder.is_done() {
+                    return Err(protocol_error("模型服务流式响应不完整"));
+                }
+                if let Some(length) = content_length {
+                    if body_total < length {
+                        return Err(protocol_error("模型服务流式响应不完整"));
+                    }
+                }
+                process_sse_tail(&mut sse_bytes, &mut parse, on_delta)?;
+                break;
+            }
+            StreamChunkRead::Cancelled => {
+                cancelled = true;
+                break;
+            }
+        }
+    }
+    if !cancelled && !parse.saw_event && parse.content.is_empty() && parse.tool_calls.is_empty() {
+        return Err(protocol_error("模型服务流式响应为空"));
+    }
+    Ok(parse.into_response())
+}
+
+fn read_stream_chunk(
+    stream: &mut Stream,
+    buf: &mut [u8],
+    deadline: Instant,
+    keep_going: &mut dyn FnMut() -> bool,
+) -> Result<StreamChunkRead, PlatformError> {
+    loop {
+        if Instant::now() >= deadline {
+            return Err(timeout_error());
+        }
+        if !keep_going() {
+            return Ok(StreamChunkRead::Cancelled);
+        }
+        match stream.read(buf) {
+            Ok(0) => return Ok(StreamChunkRead::Eof),
+            Ok(n) => return Ok(StreamChunkRead::Data(n)),
+            Err(error) if error.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(error)
+                if matches!(
+                    error.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                continue;
+            }
+            Err(error) => {
+                return Err(PlatformError::new(
+                    "model.connect",
+                    format!("读取模型服务流式响应失败：{error}"),
+                ))
+            }
+        }
+    }
+}
+
+enum StreamChunkRead {
+    Data(usize),
+    Eof,
+    Cancelled,
+}
+
+struct StreamResponseHead {
+    status: u16,
+    content_type: String,
+    chunked: bool,
+    content_length: Option<usize>,
+    leftover: Vec<u8>,
+}
+
+fn read_stream_head(
+    stream: &mut Stream,
+    deadline: Instant,
+) -> Result<StreamResponseHead, PlatformError> {
+    let mut raw: Vec<u8> = Vec::new();
+    let mut buf = [0u8; 8192];
+    let header_end = loop {
+        if let Some(pos) = find_subslice(&raw, b"\r\n\r\n") {
+            break pos;
+        }
+        if raw.len() > MAX_HEADER_BYTES {
+            return Err(protocol_error("模型服务响应头过大"));
+        }
+        let n = read_some(stream, &mut buf, deadline)?;
+        if n == 0 {
+            return Err(protocol_error("模型服务提前关闭连接"));
+        }
+        raw.extend_from_slice(&buf[..n]);
+    };
+    let head = String::from_utf8_lossy(&raw[..header_end]).into_owned();
+    let mut lines = head.split("\r\n");
+    let status = lines
+        .next()
+        .unwrap_or("")
+        .split_whitespace()
+        .nth(1)
+        .and_then(|value| value.parse::<u16>().ok())
+        .ok_or_else(|| protocol_error("模型服务响应状态行非法"))?;
+    let mut content_type = String::new();
+    let mut content_length: Option<usize> = None;
+    let mut chunked = false;
+    for line in lines {
+        let Some((name, value)) = line.split_once(':') else {
+            continue;
+        };
+        let name = name.trim().to_ascii_lowercase();
+        let value = value.trim();
+        if name == "content-type" {
+            content_type = value.to_string();
+        } else if name == "content-length" {
+            content_length = value.parse::<usize>().ok();
+        } else if name == "transfer-encoding" && value.to_ascii_lowercase().contains("chunked") {
+            chunked = true;
+        }
+    }
+    Ok(StreamResponseHead {
+        status,
+        content_type,
+        chunked,
+        content_length,
+        leftover: raw[header_end + 4..].to_vec(),
+    })
+}
+
+fn read_remaining_body(
+    stream: &mut Stream,
+    mut raw: Vec<u8>,
+    chunked: bool,
+    content_length: Option<usize>,
+    deadline: Instant,
+) -> Result<Vec<u8>, PlatformError> {
+    let mut buf = [0u8; 8192];
+    if chunked {
+        loop {
+            if let Some(decoded) = decode_chunked(&raw)? {
+                return Ok(decoded);
+            }
+            if raw.len() > MAX_RESPONSE_BYTES + 4096 {
+                return Err(protocol_error("模型服务响应过大"));
+            }
+            let n = read_some(stream, &mut buf, deadline)?;
+            if n == 0 {
+                return Err(protocol_error("模型服务分块响应不完整"));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+    }
+    if let Some(length) = content_length {
+        if length > MAX_RESPONSE_BYTES {
+            return Err(protocol_error("模型服务响应过大"));
+        }
+        while raw.len() < length {
+            let n = read_some(stream, &mut buf, deadline)?;
+            if n == 0 {
+                return Err(protocol_error("模型服务响应不完整"));
+            }
+            raw.extend_from_slice(&buf[..n]);
+        }
+        raw.truncate(length);
+        return Ok(raw);
+    }
+    loop {
+        if raw.len() > MAX_RESPONSE_BYTES {
+            return Err(protocol_error("模型服务响应过大"));
+        }
+        let n = read_some(stream, &mut buf, deadline)?;
+        if n == 0 {
+            break;
+        }
+        raw.extend_from_slice(&buf[..n]);
+    }
+    Ok(raw)
+}
+
+#[derive(Default)]
+struct PendingStreamToolCall {
+    id: String,
+    name: String,
+    arguments: String,
+}
+
+struct StreamParseState {
+    model: Option<String>,
+    content: String,
+    tool_calls: BTreeMap<usize, PendingStreamToolCall>,
+    prompt_tokens: u64,
+    completion_tokens: u64,
+    total_tokens: u64,
+    done: bool,
+    saw_event: bool,
+}
+
+impl StreamParseState {
+    fn new() -> Self {
+        Self {
+            model: None,
+            content: String::new(),
+            tool_calls: BTreeMap::new(),
+            prompt_tokens: 0,
+            completion_tokens: 0,
+            total_tokens: 0,
+            done: false,
+            saw_event: false,
+        }
+    }
+
+    fn into_response(self) -> ChatResponse {
+        let tool_calls = self
+            .tool_calls
+            .into_values()
+            .map(|call| ModelToolCall {
+                id: call.id,
+                name: call.name,
+                arguments: if call.arguments.trim().is_empty() {
+                    "{}".to_string()
+                } else {
+                    call.arguments
+                },
+            })
+            .collect();
+        let mut total_tokens = self.total_tokens;
+        if total_tokens == 0 {
+            total_tokens = self.prompt_tokens.saturating_add(self.completion_tokens);
+        }
+        ChatResponse {
+            model: self.model,
+            content: self.content,
+            tool_calls,
+            prompt_tokens: self.prompt_tokens,
+            completion_tokens: self.completion_tokens,
+            total_tokens,
+        }
+    }
+}
+
+fn process_sse_lines(
+    sse_bytes: &mut Vec<u8>,
+    parse: &mut StreamParseState,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(), PlatformError> {
+    while let Some(pos) = sse_bytes.iter().position(|byte| *byte == b'\n') {
+        let line: Vec<u8> = sse_bytes.drain(..=pos).collect();
+        process_sse_line(&line[..line.len().saturating_sub(1)], parse, on_delta)?;
+        if parse.done {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn process_sse_tail(
+    sse_bytes: &mut Vec<u8>,
+    parse: &mut StreamParseState,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(), PlatformError> {
+    if parse.done || sse_bytes.is_empty() {
+        return Ok(());
+    }
+    let tail = std::mem::take(sse_bytes);
+    process_sse_line(&tail, parse, on_delta)
+}
+
+fn process_sse_line(
+    raw_line: &[u8],
+    parse: &mut StreamParseState,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(), PlatformError> {
+    let line = String::from_utf8_lossy(raw_line);
+    let line = line.trim_end_matches('\r').trim();
+    let Some(data) = line.strip_prefix("data:") else {
+        return Ok(());
+    };
+    apply_stream_payload(parse, data.trim(), on_delta)
+}
+
+fn apply_stream_payload(
+    parse: &mut StreamParseState,
+    data: &str,
+    on_delta: &mut dyn FnMut(&str),
+) -> Result<(), PlatformError> {
+    if data.is_empty() {
+        return Ok(());
+    }
+    if data == "[DONE]" {
+        parse.saw_event = true;
+        parse.done = true;
+        return Ok(());
+    }
+    let value: Value =
+        serde_json::from_str(data).map_err(|_| protocol_error("模型服务流式分片不是合法 JSON"))?;
+    parse.saw_event = true;
+    if value.get("error").is_some() {
+        return Err(PlatformError::new("model.http", "模型服务流式响应返回错误"));
+    }
+    if let Some(model) = value.get("model").and_then(Value::as_str) {
+        parse.model = Some(model.to_string());
+    }
+    if let Some(usage) = value.get("usage") {
+        let (prompt, completion, total) = usage_fields(Some(usage));
+        if prompt > 0 {
+            parse.prompt_tokens = prompt;
+        }
+        if completion > 0 {
+            parse.completion_tokens = completion;
+        }
+        if total > 0 {
+            parse.total_tokens = total;
+        }
+    }
+    let Some(choice) = value
+        .get("choices")
+        .and_then(Value::as_array)
+        .and_then(|choices| choices.first())
+    else {
+        return Ok(());
+    };
+    let Some(delta) = choice.get("delta").and_then(Value::as_object) else {
+        return Ok(());
+    };
+    match delta.get("content") {
+        None | Some(Value::Null) => {}
+        Some(Value::String(text)) => emit_delta(parse, text, on_delta),
+        Some(Value::Array(parts)) => {
+            for part in parts {
+                if part.get("type").and_then(Value::as_str) == Some("text") {
+                    if let Some(text) = part.get("text").and_then(Value::as_str) {
+                        emit_delta(parse, text, on_delta);
+                    }
+                }
+            }
+        }
+        _ => return Err(protocol_error("模型服务流式响应的 content 格式非法")),
+    }
+    if let Some(tool_calls) = delta.get("tool_calls").and_then(Value::as_array) {
+        for item in tool_calls {
+            let index = item.get("index").and_then(Value::as_u64).unwrap_or(0) as usize;
+            if index >= MAX_STREAM_TOOL_CALL_SLOTS {
+                return Err(protocol_error("模型服务流式工具调用索引非法"));
+            }
+            let entry = parse.tool_calls.entry(index).or_default();
+            if let Some(id) = item.get("id").and_then(Value::as_str) {
+                if !id.is_empty() {
+                    entry.id = id.to_string();
+                }
+            }
+            let Some(function) = item.get("function").and_then(Value::as_object) else {
+                continue;
+            };
+            if let Some(name) = function.get("name").and_then(Value::as_str) {
+                if !name.is_empty() {
+                    entry.name.push_str(name);
+                }
+            }
+            match function.get("arguments") {
+                None | Some(Value::Null) => {}
+                Some(Value::String(raw)) => entry.arguments.push_str(raw),
+                Some(Value::Object(map)) => {
+                    entry.arguments =
+                        serde_json::to_string(map).unwrap_or_else(|_| "{}".to_string());
+                }
+                _ => return Err(protocol_error("模型服务流式工具调用参数格式非法")),
+            }
+        }
+    }
+    Ok(())
+}
+
+fn emit_delta(parse: &mut StreamParseState, text: &str, on_delta: &mut dyn FnMut(&str)) {
+    if text.is_empty() {
+        return;
+    }
+    parse.content.push_str(text);
+    on_delta(text);
 }
 
 fn status_error(status: u16) -> PlatformError {
@@ -448,18 +944,7 @@ pub fn parse_chat_response(body: &[u8]) -> Result<ChatResponse, PlatformError> {
         }
     }
     let usage = root.get("usage");
-    let usage_field = |name: &str| -> u64 {
-        usage
-            .and_then(|value| value.get(name))
-            .and_then(Value::as_u64)
-            .unwrap_or(0)
-    };
-    let mut total_tokens = usage_field("total_tokens");
-    let prompt_tokens = usage_field("prompt_tokens");
-    let completion_tokens = usage_field("completion_tokens");
-    if total_tokens == 0 {
-        total_tokens = prompt_tokens.saturating_add(completion_tokens);
-    }
+    let (prompt_tokens, completion_tokens, total_tokens) = usage_fields(usage);
     let model = root
         .get("model")
         .and_then(Value::as_str)
@@ -477,6 +962,15 @@ pub fn parse_chat_response(body: &[u8]) -> Result<ChatResponse, PlatformError> {
 enum Stream {
     Plain(TcpStream),
     Tls(Box<native_tls::TlsStream<TcpStream>>),
+}
+
+impl Stream {
+    fn set_read_timeout(&self, timeout: Option<Duration>) -> std::io::Result<()> {
+        match self {
+            Stream::Plain(stream) => stream.set_read_timeout(timeout),
+            Stream::Tls(stream) => stream.get_ref().set_read_timeout(timeout),
+        }
+    }
 }
 
 impl Read for Stream {
@@ -726,40 +1220,89 @@ fn read_response(stream: &mut Stream, timeout: Duration) -> Result<(u16, Vec<u8>
     Ok((status, body))
 }
 
+/// 增量分块传输解码器：数据不完整时保留缓冲，后续 push 继续解码。
+struct ChunkedDecoder {
+    raw: Vec<u8>,
+    decoded_total: usize,
+    done: bool,
+}
+
+impl ChunkedDecoder {
+    fn new() -> Self {
+        Self {
+            raw: Vec::new(),
+            decoded_total: 0,
+            done: false,
+        }
+    }
+
+    fn is_done(&self) -> bool {
+        self.done
+    }
+
+    fn push(&mut self, bytes: &[u8]) -> Result<(Vec<u8>, bool), PlatformError> {
+        self.raw.extend_from_slice(bytes);
+        let mut out = Vec::new();
+        let mut pos = 0usize;
+        loop {
+            if self.done {
+                break;
+            }
+            if self.raw.len() < pos + 2 {
+                break;
+            }
+            let Some(rel) = find_subslice(&self.raw[pos..], b"\r\n") else {
+                break;
+            };
+            let line_end = pos + rel;
+            let line = std::str::from_utf8(&self.raw[pos..line_end])
+                .map_err(|_| protocol_error("模型服务分块编码非法"))?;
+            let size_text = line.split(';').next().unwrap_or("").trim();
+            let size = usize::from_str_radix(size_text, 16)
+                .map_err(|_| protocol_error("模型服务分块编码非法"))?;
+            let data_start = line_end + 2;
+            if size == 0 {
+                if self.raw.len() < data_start + 2 {
+                    break;
+                }
+                if &self.raw[data_start..data_start + 2] == b"\r\n" {
+                    pos = data_start + 2;
+                    self.done = true;
+                    break;
+                }
+                let Some(trailer_end) = find_subslice(&self.raw[data_start..], b"\r\n\r\n") else {
+                    break;
+                };
+                pos = data_start + trailer_end + 4;
+                self.done = true;
+                break;
+            }
+            if self.decoded_total + out.len() + size > MAX_RESPONSE_BYTES {
+                return Err(protocol_error("模型服务响应过大"));
+            }
+            let data_end = data_start + size;
+            if self.raw.len() < data_end + 2 {
+                break;
+            }
+            if &self.raw[data_end..data_end + 2] != b"\r\n" {
+                return Err(protocol_error("模型服务分块编码非法"));
+            }
+            out.extend_from_slice(&self.raw[data_start..data_end]);
+            pos = data_end + 2;
+        }
+        self.decoded_total += out.len();
+        if pos > 0 {
+            self.raw.drain(..pos);
+        }
+        Ok((out, self.done))
+    }
+}
+
 /// 解析分块传输编码；数据不完整时返回 `Ok(None)` 表示需要继续读取。
 fn decode_chunked(raw: &[u8]) -> Result<Option<Vec<u8>>, PlatformError> {
-    let mut out = Vec::new();
-    let mut pos = 0usize;
-    loop {
-        let Some(rel) = find_subslice(&raw[pos..], b"\r\n") else {
-            return Ok(None);
-        };
-        let line_end = pos + rel;
-        let line = std::str::from_utf8(&raw[pos..line_end])
-            .map_err(|_| protocol_error("模型服务分块编码非法"))?;
-        let size_text = line.split(';').next().unwrap_or("").trim();
-        let size = usize::from_str_radix(size_text, 16)
-            .map_err(|_| protocol_error("模型服务分块编码非法"))?;
-        let data_start = line_end + 2;
-        if size == 0 {
-            if raw.len() >= data_start + 2 {
-                return Ok(Some(out));
-            }
-            return Ok(None);
-        }
-        if out.len() + size > MAX_RESPONSE_BYTES {
-            return Err(protocol_error("模型服务响应过大"));
-        }
-        let data_end = data_start + size;
-        if raw.len() < data_end + 2 {
-            return Ok(None);
-        }
-        if &raw[data_end..data_end + 2] != b"\r\n" {
-            return Err(protocol_error("模型服务分块编码非法"));
-        }
-        out.extend_from_slice(&raw[data_start..data_end]);
-        pos = data_end + 2;
-    }
+    let mut decoder = ChunkedDecoder::new();
+    let (out, done) = decoder.push(raw)?;
+    Ok(done.then_some(out))
 }
 
 #[cfg(test)]
@@ -946,5 +1489,73 @@ mod tests {
         assert!(decode_chunked(partial).unwrap().is_none());
         let bad = b"zz\r\n";
         assert!(decode_chunked(bad).is_err());
+
+        // 增量解码：分片边界跨块长度/数据/终止块时保留缓冲继续解析。
+        let mut decoder = ChunkedDecoder::new();
+        let (out, done) = decoder.push(b"4\r\nWi").unwrap();
+        assert!(out.is_empty() && !done);
+        let (out, done) = decoder.push(b"ki\r\n5\r\npedia\r\n0").unwrap();
+        assert_eq!(out, b"Wikipedia");
+        assert!(!done);
+        let (out, done) = decoder.push(b"\r\n\r\n").unwrap();
+        assert!(out.is_empty());
+        assert!(done && decoder.is_done());
+    }
+
+    #[test]
+    fn stream_sse_accumulates_content_tool_calls_usage_across_fragments() {
+        let raw = concat!(
+            "data: {\"model\":\"m-1\",\"choices\":[{\"delta\":{\"role\":\"assistant\",\"content\":\"你好\"}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"content\":[{\"type\":\"text\",\"text\":\"，世界\"}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_1\",\"type\":\"function\",\"function\":{\"name\":\"host__context-search\",\"arguments\":\"{\\\"query\\\":\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"\\\"stream\\\"}\"}}]}}]}\n\n",
+            "data: {\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":1,\"id\":\"call_2\",\"function\":{\"name\":\"agent-demo__echo\",\"arguments\":\"{}\"}}]}}]}\n\n",
+            "data: {\"choices\":[],\"usage\":{\"prompt_tokens\":9,\"completion_tokens\":4,\"total_tokens\":13}}\n\n",
+            "data: [DONE]\n\n"
+        );
+        let mut parse = StreamParseState::new();
+        let mut deltas: Vec<String> = Vec::new();
+        let mut on_delta = |text: &str| deltas.push(text.to_string());
+        let mut sse: Vec<u8> = Vec::new();
+        // 以 7 字节切分原始 SSE 字节流，覆盖跨 UTF-8 字符与跨行边界。
+        for piece in raw.as_bytes().chunks(7) {
+            sse.extend_from_slice(piece);
+            process_sse_lines(&mut sse, &mut parse, &mut on_delta).unwrap();
+        }
+        assert_eq!(deltas, vec!["你好", "，世界"]);
+        assert!(parse.done && parse.saw_event);
+        let response = parse.into_response();
+        assert_eq!(response.model.as_deref(), Some("m-1"));
+        assert_eq!(response.content, "你好，世界");
+        assert_eq!(response.tool_calls.len(), 2);
+        assert_eq!(response.tool_calls[0].id, "call_1");
+        assert_eq!(response.tool_calls[0].name, "host__context-search");
+        assert_eq!(response.tool_calls[0].arguments, "{\"query\":\"stream\"}");
+        assert_eq!(response.tool_calls[1].id, "call_2");
+        assert_eq!(response.tool_calls[1].name, "agent-demo__echo");
+        assert_eq!(response.prompt_tokens, 9);
+        assert_eq!(response.completion_tokens, 4);
+        assert_eq!(response.total_tokens, 13);
+
+        // 尾部无换行的 data 行也能解析；错误分片稳定报错。
+        let mut parse = StreamParseState::new();
+        {
+            let mut deltas: Vec<String> = Vec::new();
+            let mut on_delta = |text: &str| deltas.push(text.to_string());
+            process_sse_line(
+                "data: {\"choices\":[{\"delta\":{\"content\":\"尾\"}}]}".as_bytes(),
+                &mut parse,
+                &mut on_delta,
+            )
+            .unwrap();
+            assert_eq!(deltas, vec!["尾"]);
+        }
+        let mut bad = StreamParseState::new();
+        let mut discard = |_text: &str| {};
+        assert!(apply_stream_payload(&mut bad, "not-json", &mut discard).is_err());
+        let error =
+            apply_stream_payload(&mut bad, "{\"error\":{\"message\":\"bad\"}}", &mut discard)
+                .unwrap_err();
+        assert_eq!(error.code, "model.http");
     }
 }

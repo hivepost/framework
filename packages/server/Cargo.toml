@@ -164,6 +164,11 @@ path = "tests/agent_bridge.rs"
 required-features = ["platform"]
 
 [[test]]
+name = "agent_stream"
+path = "tests/agent_stream.rs"
+required-features = ["platform"]
+
+[[test]]
 name = "updates"
 path = "tests/updates.rs"
 required-features = ["platform"]

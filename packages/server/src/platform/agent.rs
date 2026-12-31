@@ -18,8 +18,9 @@ use super::model_gateway::{self, ChatRequest};
 use super::web::PlatformWebState;
 use super::workspace::json_error;
 use super::PlatformError;
-use axum::extract::{Path as AxumPath, State};
-use axum::http::StatusCode;
+use axum::body::Body;
+use axum::extract::{Path as AxumPath, Query, State};
+use axum::http::{header, StatusCode};
 use axum::response::{IntoResponse, Response};
 use axum::routing::{get, post};
 use axum::{Extension, Json, Router};
@@ -31,6 +32,7 @@ use serde_json::{json, Map, Value};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Instant;
 
@@ -1114,6 +1116,172 @@ async fn fail_run_with_audit(
     Ok(())
 }
 
+/* -------------------- 流式响应（NDJSON：start / delta / done / error） -------------------- */
+
+#[derive(Deserialize, Default)]
+#[serde(rename_all = "camelCase")]
+struct AgentStreamQuery {
+    #[serde(default)]
+    stream: Option<String>,
+}
+
+fn stream_requested(query: &AgentStreamQuery) -> bool {
+    matches!(query.stream.as_deref(), Some("1" | "true"))
+}
+
+/// 运行流式增量句柄：模型增量文本只发送给当前流式响应（不写状态/审计正文），
+/// 并通过检查运行状态实现中途取消。
+#[derive(Clone)]
+struct RunStreamHandle {
+    delta_tx: tokio::sync::mpsc::Sender<String>,
+    agent: Arc<Mutex<AgentStore>>,
+    conversation_id: String,
+    run_id: String,
+}
+
+impl RunStreamHandle {
+    fn is_active(&self) -> bool {
+        let Ok(store) = self.agent.lock() else {
+            return false;
+        };
+        let Some(conv_idx) = store.conversation_index(&self.conversation_id) else {
+            return false;
+        };
+        let Some(run_idx) = store.run_index(&self.conversation_id, &self.run_id) else {
+            return false;
+        };
+        store.state.conversations[conv_idx].runs[run_idx].status == "running"
+    }
+
+    fn emit_delta(&self, text: &str) {
+        if text.is_empty() {
+            return;
+        }
+        let line = json!({
+            "type": "delta",
+            "conversationId": self.conversation_id,
+            "runId": self.run_id,
+            "text": text,
+        })
+        .to_string()
+            + "\n";
+        let _ = self.delta_tx.try_send(line);
+    }
+
+    async fn send_event(&self, value: Value) {
+        let _ = self.delta_tx.send(value.to_string() + "\n").await;
+    }
+}
+
+fn snapshot_conversation(state: &PlatformWebState, conversation_id: &str) -> Option<Value> {
+    let mut store = state.agent.lock().ok()?;
+    store.reload_if_changed();
+    let conv = store
+        .state
+        .conversations
+        .iter()
+        .find(|conv| conv.id == conversation_id)?;
+    serde_json::to_value(conv).ok()
+}
+
+fn ndjson_response(body: String) -> Response {
+    match Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from(body))
+    {
+        Ok(response) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent.internal",
+            "流式响应构建失败",
+        ),
+    }
+}
+
+fn conversation_stream_response(state: &PlatformWebState, conversation_id: &str) -> Response {
+    match snapshot_conversation(state, conversation_id) {
+        Some(conversation) => ndjson_response(
+            json!({ "type": "done", "conversation": conversation }).to_string() + "\n",
+        ),
+        None => json_error(StatusCode::NOT_FOUND, "agent.not-found", "对话不存在"),
+    }
+}
+
+async fn drive_run_streaming_response(
+    state: PlatformWebState,
+    actor: AgentActor,
+    request_id: Option<String>,
+    conversation_id: String,
+    run_id: String,
+) -> Response {
+    let (delta_tx, delta_rx) = tokio::sync::mpsc::channel::<String>(256);
+    let task_handle = RunStreamHandle {
+        delta_tx,
+        agent: state.agent.clone(),
+        conversation_id: conversation_id.clone(),
+        run_id: run_id.clone(),
+    };
+    let task_state = state.clone();
+    let task_conversation = conversation_id;
+    let task_run = run_id;
+    tokio::spawn(async move {
+        task_handle
+            .send_event(json!({
+                "type": "start",
+                "conversationId": task_conversation,
+                "runId": task_run,
+            }))
+            .await;
+        let result = drive_run(
+            &task_state,
+            &actor,
+            request_id.as_deref(),
+            &task_conversation,
+            &task_run,
+            Some(task_handle.clone()),
+        )
+        .await;
+        let event = match result {
+            Ok(()) => match snapshot_conversation(&task_state, &task_conversation) {
+                Some(conversation) => json!({ "type": "done", "conversation": conversation }),
+                None => json!({
+                    "type": "error",
+                    "code": "agent.not-found",
+                    "message": "对话不存在",
+                }),
+            },
+            Err(_) => json!({
+                "type": "error",
+                "code": "agent.stream",
+                "message": "流式运行响应失败，请刷新对话",
+            }),
+        };
+        task_handle.send_event(event).await;
+    });
+    let stream = futures_util::stream::unfold(delta_rx, |mut rx| async move {
+        rx.recv()
+            .await
+            .map(|line| (Ok::<_, std::convert::Infallible>(line), rx))
+    });
+    match Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/x-ndjson; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .header("X-Accel-Buffering", "no")
+        .body(Body::from_stream(stream))
+    {
+        Ok(response) => response,
+        Err(_) => json_error(
+            StatusCode::INTERNAL_SERVER_ERROR,
+            "agent.internal",
+            "流式响应构建失败",
+        ),
+    }
+}
+
 /* -------------------- 模型 → 工具 → 回填主循环 -------------------- */
 
 struct AutoApproval {
@@ -1139,6 +1307,7 @@ async fn drive_run(
     request_id: Option<&str>,
     conv_id: &str,
     run_id: &str,
+    stream: Option<RunStreamHandle>,
 ) -> Result<(), Response> {
     let specs = match tool_catalog(state) {
         Ok(specs) => specs,
@@ -1290,9 +1459,51 @@ async fn drive_run(
             messages: build_model_messages_with_context(&messages, context_block.as_deref()),
             tools: tool_defs(&specs),
         };
-        let outcome =
-            tokio::task::spawn_blocking(move || model_gateway::chat_completion(&config, &request))
+        let outcome = match stream.as_ref() {
+            Some(stream_handle) => {
+                let handle = stream_handle.clone();
+                let stream_config = config.clone();
+                let stream_request = request.clone();
+                let emitted = Arc::new(AtomicBool::new(false));
+                let emitted_flag = emitted.clone();
+                let first = tokio::task::spawn_blocking(move || {
+                    let mut on_delta = |delta: &str| {
+                        if !delta.is_empty() {
+                            emitted_flag.store(true, Ordering::SeqCst);
+                            handle.emit_delta(delta);
+                        }
+                    };
+                    let mut keep_going = || handle.is_active();
+                    model_gateway::chat_completion_streaming(
+                        &stream_config,
+                        &stream_request,
+                        &mut on_delta,
+                        &mut keep_going,
+                    )
+                })
                 .await;
+                match first {
+                    Ok(Ok(response)) => Ok(Ok(response)),
+                    // 尚未产生任何增量文本时的协议/请求错误回退一次非流式调用。
+                    Ok(Err(error))
+                        if !emitted.load(Ordering::SeqCst)
+                            && matches!(error.code, "model.protocol" | "model.http") =>
+                    {
+                        tokio::task::spawn_blocking(move || {
+                            model_gateway::chat_completion(&config, &request)
+                        })
+                        .await
+                    }
+                    other => other,
+                }
+            }
+            None => {
+                tokio::task::spawn_blocking(move || {
+                    model_gateway::chat_completion(&config, &request)
+                })
+                .await
+            }
+        };
         let response = match outcome {
             Ok(Ok(response)) => response,
             Ok(Err(error)) => {
@@ -2275,6 +2486,7 @@ async fn conversation_send(
     Extension(session): Extension<PlatformSession>,
     Extension(request_ctx): Extension<RequestContext>,
     AxumPath(conversation_id): AxumPath<String>,
+    Query(query): Query<AgentStreamQuery>,
     Json(request): Json<SendMessageRequest>,
 ) -> Response {
     if let Err(response) = require_admin(&session, "仅实例管理员可使用 Agent") {
@@ -2406,12 +2618,24 @@ async fn conversation_send(
         }),
     )
     .await;
+    let actor = AgentActor::from_session(&session);
+    if stream_requested(&query) {
+        return drive_run_streaming_response(
+            state,
+            actor,
+            Some(request_ctx.request_id.clone()),
+            conversation_id,
+            run_id,
+        )
+        .await;
+    }
     if let Err(response) = drive_run(
         &state,
-        &AgentActor::from_session(&session),
+        &actor,
         Some(&request_ctx.request_id),
         &conversation_id,
         &run_id,
+        None,
     )
     .await
     {
@@ -2425,7 +2649,9 @@ async fn run_continue(
     Extension(session): Extension<PlatformSession>,
     Extension(request_ctx): Extension<RequestContext>,
     AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<AgentStreamQuery>,
 ) -> Response {
+    let stream_mode = stream_requested(&query);
     if let Err(response) = require_admin(&session, "仅实例管理员可继续 Agent 运行") {
         return response;
     }
@@ -2458,7 +2684,11 @@ async fn run_continue(
     };
     let Some(pending) = pending else {
         // 运行已结束：幂等返回当前对话详情。
-        return conversation_response(&state, &conversation_id);
+        return if stream_mode {
+            conversation_stream_response(&state, &conversation_id)
+        } else {
+            conversation_response(&state, &conversation_id)
+        };
     };
     let mut resolved = Vec::new();
     let mut still_pending = Vec::new();
@@ -2483,7 +2713,11 @@ async fn run_continue(
             return json_error(StatusCode::NOT_FOUND, "agent.not-found", "运行记录不存在");
         };
         if store.state.conversations[conv_idx].runs[run_idx].status != "waiting_approval" {
-            return conversation_response(&state, &conversation_id);
+            return if stream_mode {
+                conversation_stream_response(&state, &conversation_id)
+            } else {
+                conversation_response(&state, &conversation_id)
+            };
         }
         for done in resolved {
             if !store.push_message(
@@ -2564,20 +2798,37 @@ async fn run_continue(
         )
         .await;
     }
+    let actor = AgentActor::from_session(&session);
     if needs_drive {
+        if stream_mode {
+            return drive_run_streaming_response(
+                state,
+                actor,
+                Some(request_ctx.request_id.clone()),
+                conversation_id,
+                run_id,
+            )
+            .await;
+        }
         if let Err(response) = drive_run(
             &state,
-            &AgentActor::from_session(&session),
+            &actor,
             Some(&request_ctx.request_id),
             &conversation_id,
             &run_id,
+            None,
         )
         .await
         {
             return response;
         }
+        return conversation_response(&state, &conversation_id);
     }
-    conversation_response(&state, &conversation_id)
+    if stream_mode {
+        conversation_stream_response(&state, &conversation_id)
+    } else {
+        conversation_response(&state, &conversation_id)
+    }
 }
 
 /* -------------------- 运行取消 / 重试 -------------------- */
@@ -2722,6 +2973,7 @@ async fn run_retry(
     Extension(session): Extension<PlatformSession>,
     Extension(request_ctx): Extension<RequestContext>,
     AxumPath((conversation_id, run_id)): AxumPath<(String, String)>,
+    Query(query): Query<AgentStreamQuery>,
 ) -> Response {
     if let Err(response) = require_admin(&session, "仅实例管理员可重试 Agent 运行") {
         return response;
@@ -2819,12 +3071,24 @@ async fn run_retry(
         }),
     )
     .await;
+    let actor = AgentActor::from_session(&session);
+    if stream_requested(&query) {
+        return drive_run_streaming_response(
+            state,
+            actor,
+            Some(request_ctx.request_id.clone()),
+            conversation_id,
+            new_run_id,
+        )
+        .await;
+    }
     if let Err(response) = drive_run(
         &state,
-        &AgentActor::from_session(&session),
+        &actor,
         Some(&request_ctx.request_id),
         &conversation_id,
         &new_run_id,
+        None,
     )
     .await
     {
@@ -3250,7 +3514,7 @@ async fn trigger_scheduled_task(
         store.save();
         (conversation_id, run_id)
     };
-    drive_run(state, actor, request_id, &conversation_id, &run_id)
+    drive_run(state, actor, request_id, &conversation_id, &run_id, None)
         .await
         .map_err(|_| "agent.internal".to_string())?;
     Ok((conversation_id, run_id))

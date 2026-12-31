@@ -491,6 +491,22 @@ non-instance-admins.
   are searchable, `context.disabled` / `context.source-disabled` fail closed) and the Agent page
   shows configured sources and per-run citations; context snippets stay out of run/audit/event
   payloads.
+- Agent streaming output: `POST /api/console/agent/conversations/{id}/messages?stream=1` (also
+  `/runs/{runId}/continue?stream=1` and `/runs/{runId}/retry?stream=1`) returns a bounded NDJSON
+  stream (`application/x-ndjson; charset=utf-8`, `Cache-Control: no-store`,
+  `X-Accel-Buffering: no`) of `start` / `delta` / `done` / `error` events; requests without
+  `stream=1` keep the existing JSON response unchanged. `model_gateway` sends `stream: true` and
+  parses OpenAI-compatible SSE `data:` fragments incrementally (content deltas, tool-call name/
+  argument fragments, usage, `[DONE]`; JSON content arrays supported, chunked transfer decoded
+  incrementally). If a server ignores `stream` and answers with JSON the gateway parses it as a
+  non-stream response; HTTP 400/protocol errors before any delta trigger one non-stream retry,
+  while auth/rate-limit/connect/timeout errors fail with their stable error codes. Incremental
+  text is only written to the active stream response — never to `agent.json`, audit or event
+  payloads — and the final assistant message is stored once. Cancelling a streaming run stops
+  model reading (checked between deltas and every 100 ms while idle) without saving a partial
+  assistant message. Console → Workspace → Agent consumes the stream via `fetch` reader, shows
+  the streaming reply bubble with a "Cancel generation" action, and refreshes the canonical
+  conversation on `done`.
 
 ### Public read-only pages
 
@@ -954,6 +970,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - 工具调用闭环（`packages/server/src/platform/agent.rs`）：发送消息后宿主把对话与工具定义交给模型；模型返回工具调用时，宿主按统一能力面逐个登记为待确认调用（调用方 `source = model`、`client = agent`、`userId = 当前管理员`、`reason = agent run <runId>`），运行进入 `waiting_approval`，在 Agent 页（或「工具」页）批准并执行或拒绝后点击继续（页面在批准/拒绝后自动继续），宿主把工具输出（超长截断）、`capability.denied` 或失败原因作为工具结果回填给模型进入下一轮，直到模型给出最终回复（单次运行最多 6 次模型调用、单轮最多 6 个工具调用）。未知/不可用工具或非法参数不会登记，宿主立即把 `capability.not-found` / `capability.input-invalid` 等错误回填给模型并在同一次运行内继续。等待审批期间不能向同一对话发送新消息（409 `agent.run-active`）。
 - 工具审批策略：`POST /api/console/agent/policy` 切换 `manual`（默认，全部人工批准）与 `auto-read-host`（自动批准宿主内置只读工具）；策略存于 `data/ops/agent.json` 的 `toolPolicy`。`auto-read-host` 下模型请求宿主内置只读工具时，宿主仍先经统一能力面登记调用（调用方 `model`/`agent`），随即以决定者 `agent-policy` 批准并执行并把输出回填模型；插件动作与非只读工具在该策略下仍需人工批准。每次自动批准写调用记录与审计 `agent.tool.auto_approved`（含策略名、工具名、输出摘要/字节数或失败码），可随时切回 `manual`。
 - 站点上下文检索（`packages/server/src/platform/agent_context.rs`）：实例管理员在控制台 Agent 页选择上下文来源（`content` 已发布内容、`media` 媒体元数据、`notices` 系统提醒；默认不启用），`POST /api/console/agent/context`（实例管理员 + CSRF）校验并保存来源白名单与长度上限（500–8000 字符，默认 4000，每次运行最多引用 8 条、单条片段最多 240 字符），配置写入 `data/ops/agent.json` 并审计 `agent.context.update`（只记来源与上限）。每次 Agent 运行按最近用户消息只读检索已启用来源（草稿/归档不可见、媒体不含二进制与路径），装配带来源引用（`content:<type>/<slug>`、`media:<sha256>`、`notice:<id>`）的上下文块；片段只作为临时 `system` 消息发给模型，不写入对话消息、运行状态、审计或事件：运行记录只保存 `context` 元信息（来源、引用 ref/标题、片段字符数与 SHA-256、总字符数、truncated、digest），并审计 `agent.context.assemble`（同元信息，无正文）；超出长度上限按来源顺序截断并标记 `truncated`。模型也可调用宿主内置只读工具 `host__context-search`（进入统一能力面/待确认/批准/审计与 MCP 工具目录，仅可检索已启用来源：未启用来源返回 `context.source-disabled`，未启用任何来源返回 `context.disabled`）。控制台 Agent 页新增「站点上下文」配置卡与运行上下文引用展示（来源、引用 ref/标题、字符数与截断标记）。
+- 流式输出（`model_gateway.rs` + `agent.rs`）：`POST /api/console/agent/conversations/{id}/messages?stream=1`（以及 `/runs/{runId}/continue?stream=1`、`/runs/{runId}/retry?stream=1`）返回有界 NDJSON 流（`application/x-ndjson; charset=utf-8`、`Cache-Control: no-store`、`X-Accel-Buffering: no`），事件类型 `start`（对话/运行 id）/ `delta`（增量文本）/ `done`（最终对话快照）/ `error`；不带 `stream=1` 时保持既有 JSON 响应不变。模型网关发送 `stream: true`，增量解析 OpenAI 兼容 SSE `data:` 分片（文本增量含字符串与文本片段数组、工具调用名称与参数跨分片拼接、用量、`[DONE]`，并增量解码 chunked 传输）；服务端忽略 `stream` 直接返回 JSON 时按非流式响应解析，未产生任何增量前的 HTTP 400/协议错误回退一次非流式调用，鉴权/限流/连接/超时仍返回固定错误码（流式总超时受网关超时约束）。增量文本只发送给当前流式响应，不写入 `agent.json`、审计或事件载荷；最终助手消息仍只保存一条。取消运行会在分片之间及空闲 100ms 轮询时中止模型读取，不保存半截助手消息；运行失败/取消时流以 `done` 事件返回最终对话状态。控制台 Agent 页通过 `fetch` 流式读取 NDJSON，实时展示「正在生成…」气泡与「取消生成」按钮，收到 `done` 后以服务端对话快照刷新。
 - Agent 事件：运行时经宿主事件总线发布 `agent.run.waiting_approval`（载荷含对话/运行 id、待确认数量与工具名）、`agent.run.completed`（对话/运行 id、轮数、Token 用量）、`agent.run.failed`（对话/运行 id、错误码）、`agent.run.cancelled`（对话/运行 id、取消时待确认数量），四者加入插件可订阅白名单 `HOST_EVENT_KINDS`；插件可按现有 `events[]` 契约声明只读订阅动作（如运行完成回执），投递记录写入 `data/ops/event-deliveries.json`。事件载荷与审计均不含消息正文、模型回复或工具输出正文。
 - 运行生命周期：`POST /api/console/agent/conversations/{id}/runs/{runId}/cancel` 取消等待审批或进行中的运行（运行置为 `cancelled`、待确认调用被拒绝、为未返回的工具调用补齐 `agent.cancelled` 工具占位并发布 `agent.run.cancelled` 事件，审计 `agent.run.cancelled`）；`POST .../runs/{runId}/retry` 重试最近一次失败或已取消的运行（先生成新运行并记录 `retriedFrom`，缺失的工具结果补齐取消占位后重新驱动模型/工具闭环，审计 `agent.run.retry`）。已完成运行不可取消或重试（409 `agent.run-state`）。控制台 Agent 页展示最近运行历史（状态、轮数、Token、错误）及最新运行的取消/重试按钮。
 - 定时任务与调度：`POST /api/console/agent/scheduled` 创建 Agent 定时任务（标题 ≤60 字符、提示词 ≤2000 字符只存本机且不写审计、间隔 1–168 小时、可启用/停用，最多 8 个），`POST/DELETE /api/console/agent/scheduled/{id}` 更新/删除，`POST .../{id}/run` 立即执行；每次执行在定时任务专属对话中追加提示词并驱动模型/工具闭环（受工具审批策略约束）。宿主内置任务 `agent.scheduled` 接入 `tasks.rs`：有启用的定时任务时按小时检查，外部定时器执行 `hivepost-server-ops task-run --due-only`（或 `--task agent.scheduled`）时在 ops 进程中按各自 `lastRunAtMs` 与间隔判断到期并运行到期的定时任务（报告 `detail.tasks` 含 taskId/对话/运行/状态；无到期任务时不连接模型；所在对话仍有等待审批/进行中运行会跳过该任务直到处理完成）。Agent 状态文件（`data/ops/agent.json`）在每次访问前按文件签名检测跨进程写入并重新加载，控制台与 ops 进程共享同一状态。审计 `agent.scheduled.create/update/delete/run` 只记任务 id、间隔、启用状态与运行 id，不记提示词正文。
