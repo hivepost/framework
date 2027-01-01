@@ -526,6 +526,8 @@ pub(crate) struct PlatformRouterBoot<'a> {
     pub hsm_key_hex: &'a str,
     pub logger: Arc<StructuredLogger>,
     pub app_publisher_registry: Option<PathBuf>,
+    /// 路由绑定表文件（站点目录模式为 `<站点根>/config/routes.json`；环境变量模式为 `<data>/config/routes.json`）。
+    pub routes_path: PathBuf,
 }
 
 /// 构造已安装平台的完整 HTTP 路由（健康探针 + 平台页面/API + 请求日志中间件），返回 (router, setup_required)。
@@ -550,17 +552,10 @@ pub(crate) async fn build_platform_router(
         .await
         .map_err(|_| "平台数据库错误（platform.unavailable）：无法读取初始化状态".to_string())?;
     crate::platform::updates::finalize_restart_on_boot(boot.data_dir, &platform_auth).await;
-    // 子域名路由（`HIVEPOST_BASE_DOMAIN`）：配置非法在启动期 fail-closed；合法时把派生主机
-    // `space.<base>` / `studio.<base>` 并入 Host/Origin 白名单（Host 守卫仍先于子域名分发）。
-    let subdomain = match crate::platform::subdomain::SubdomainConfig::from_env() {
-        Ok(value) => value.map(Arc::new),
-        Err(message) => return Err(format!("子域名配置错误（subdomain.config）：{message}")),
-    };
-    let mut host_allowlist = api::allowed_hosts_for(boot.host, boot.port);
-    if let Some(config) = subdomain.as_deref() {
-        host_allowlist.extend(config.allowed_hosts());
-    }
-    let allowed_hosts = Arc::new(host_allowlist);
+    // 路由绑定表（`config/routes.json`，后置配置；未配置时内置默认纯路径绑定，`HIVEPOST_BASE_DOMAIN`
+    // 为兼容便捷写法）。启动期非法即 fail-closed；精确主机绑定由绑定表动态放行（含热加载）。
+    let routing = crate::platform::routing::RoutingStore::open(boot.routes_path.clone())?;
+    let allowed_hosts = Arc::new(api::allowed_hosts_for(boot.host, boot.port));
     let e2ee = Arc::new(WorkspaceE2eeRepository::new(
         boot.db.clone(),
         boot.data_dir.to_path_buf(),
@@ -593,7 +588,7 @@ pub(crate) async fn build_platform_router(
         bridge: crate::platform::agent_bridge::load_store(boot.data_dir),
         api_tokens: crate::platform::api_tokens::load_store(boot.data_dir),
         webhooks: crate::platform::webhooks::load_store(boot.data_dir),
-        subdomain,
+        routing,
     };
     let routes = platform_web::router(web_state.clone());
     crate::platform::webhooks::spawn_delivery_worker(web_state.clone());
@@ -789,6 +784,7 @@ pub async fn run_main() -> ExitCode {
                     hsm_key_hex: &hsm_key_hex,
                     logger,
                     app_publisher_registry,
+                    routes_path: data_dir.join("config").join("routes.json"),
                 })
                 .await
                 {

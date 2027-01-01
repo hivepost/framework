@@ -12,6 +12,7 @@
   config/
     hivepost.json           # 安装向导写入的站点配置（0600）；存在即已安装
     hivepost.example.json   # 发行包示例配置（不会被自动加载）
+    routes.json             # 可选：路由绑定表（安装后由运维/控制台写入，热加载；升级不触碰）
   data/                     # 站点运行时数据（迁移只增不删，升级保留）
     site-state.json         # 站点版本与站点迁移历史
     console/settings.json   # 控制台设置（维护模式、SMTP、模型网关、更新通道与维护窗口、备份保留策略等；0600）
@@ -42,6 +43,28 @@
 - 文件存在但非法：启动 fail-closed。
 - 写入采用临时文件 + 原子替换；Unix 上权限 `0600`；父目录不存在时先创建标准目录。
 
+## 2.1 `config/routes.json`（路由绑定表，可选，后置配置）
+
+站点安装完成后按需创建；不存在时使用内置默认绑定（纯路径模型：任意基础允许主机上 `/`、`/space`、`/studio`、`/account`、`/workspace`、`/console` 原生直通、Cookie 主机绑定）。文件**按请求指纹热加载**：校验通过即整体替换（无需重启），非法内容保留上一份有效表并在 stderr 报告（`RoutingStore::last_error`）；启动时文件非法则 fail-closed（`routing.config`）。
+
+| 字段 | 类型 | 必填 | 说明 |
+|---|---|---|---|
+| `schema` | number | 否 | 只支持 `1` |
+| `primaryHost` | string | 否 | 规范主域名（`主机[:端口]`，小写主机名，拒绝协议/路径/IP 字面量/IPv6）。省略时取 `public-site` 的精确 canonical 绑定主机；存在精确主机绑定时必须能确定 |
+| `aliasRedirect` | string | 否 | `temporary`（默认，302 + `Cache-Control: no-store`）或 `permanent`（301，允许缓存）；用于非 canonical 绑定跳转与未归属路径回主域名 |
+| `bindings[]` | array | 是 | 非空；每项 `{ id, host, pathPrefix, surface, canonical, frontend, sessionScope }` |
+| `bindings[].id` | string | 是 | 1–64 位 ASCII 字母/数字/`-`/`_`，全表唯一 |
+| `bindings[].host` | string | 是 | `*`（任意基础允许主机）或精确主机（`example.com`、`example.com:4318`）。精确主机自动加入 Host/Origin 允许集合；`*.domain` 通配主机暂不支持 |
+| `bindings[].pathPrefix` | string | 否 | 默认 `/`；以 `/` 开头、不以 `/` 结尾（`/` 除外）、不含 `..`/空白/百分号；不能是 `/api`、`/assets`、`/media` 保留前缀；同一主机内 `(host, pathPrefix)` 唯一 |
+| `bindings[].surface` | string | 是 | `public-site` / `space` / `studio` / `account` / `workspace` / `console` |
+| `bindings[].canonical` | bool | 否 | 默认 `true`；每个业务面**恰好一个** canonical 绑定；`false` 为别名入口（跳转到该业务面 canonical 地址） |
+| `bindings[].frontend` | string | 否 | 预留给业务面自定义前端；当前必须省略或等于该业务面默认前端（`theme` / `public` / `studio` / `account` / `workspace` / `console`） |
+| `bindings[].sessionScope` | string | 否 | `host-only`（默认，会话 Cookie 不带 `Domain`）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名去端口>`）；需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时必须显式启用，且精确主机须位于规范主域名之下 |
+
+- 语义与分发规则见 [api.md](api.md) §2.1；示例见该节 JSON。
+- 环境变量模式（未使用站点目录）下该文件路径为 `<data-dir>/config/routes.json`。
+- 与 `HIVEPOST_BASE_DOMAIN` 互斥（同时配置启动 fail-closed）。若同时存在，请删除其一（推荐 `routes.json`）。
+
 ## 3. 启动参数（`hivepost-server`）
 
 | 参数 | 说明 |
@@ -69,7 +92,7 @@
 | `HIVEPOST_DATABASE_URL` | 无 | 平台/运维进程在未从站点配置或 `--database-url` 取得连接串时读取；校验规则同 `databaseUrl`（必须显式 `sslmode=disable`） |
 | `HIVEPOST_LOG_LEVEL` | `info` | 只能是 `error` / `warn` / `info` / `debug`；其他值 fail-closed |
 | `HIVEPOST_ALLOWED_HOSTS` | 无 | 逗号分隔的额外 `Host` 请求头白名单项（小写），补充 Host 守卫的派生允许项 |
-| `HIVEPOST_BASE_DOMAIN` | 无（关闭） | 规范站点主机（如 `example.com` 或带端口的 `localhost:4318`），设置后派生 `space.<base>`（公开个人空间）与 `studio.<base>`（创作台）两台子域名主机并把它们并入 Host/Origin 白名单；会话 Cookie 追加 `Domain=<主域名>`（不含端口）以跨子域名共享。只接受主机名（可带 `:端口`），拒绝协议前缀、路径、凭据、IP 字面量与 IPv6；非法值启动期 fail-closed（`subdomain.config`）。路由规则见 [api.md](api.md) §2.1 |
+| `HIVEPOST_BASE_DOMAIN` | 无（关闭） | `config/routes.json` 的内置便捷写法：给定规范站点主机（如 `example.com` 或带端口的 `localhost:4318`）时展开为内置绑定表（`*` 主机上 `/`、`/account`、`/workspace`、`/console` canonical 直通，`/space`、`/studio` 路径非 canonical 跳转，另加 `space.<base>` / `studio.<base>` 精确主机 canonical 绑定，会话 `shared-parent`）。只接受主机名（可带 `:端口`），拒绝协议前缀、路径、凭据、IP 字面量与 IPv6；非法值启动期 fail-closed（`routing.config`）；与 `config/routes.json` 互斥。路由规则见 [api.md](api.md) §2.1 |
 | `HIVEPOST_COOKIE_SECURE` | 关闭 | 为会话 Cookie 强制附加 `Secure`。非回环绑定或显式开启时附加 `Secure`（要求 HTTPS 反向代理） |
 | `HIVEPOST_PLATFORM_HSM_KEY` | 自动生成 | 32 字节 hex 平台密钥；与 `data/host/platform-hsm.key` 二选一（显式优先） |
 | `HIVEPOST_PUBLISHER_REGISTRY` | 无 | 发布者信任根文件路径 |

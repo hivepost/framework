@@ -7,7 +7,7 @@
 
 ### 1.1 会话与 CSRF
 
-- 登录成功后服务端下发 Cookie `hivepost_session=<token>`：`Path=/; HttpOnly; SameSite=Strict`；非回环绑定或显式 `HIVEPOST_COOKIE_SECURE` 时附加 `Secure`；配置 `HIVEPOST_BASE_DOMAIN` 时追加 `Domain=<主域名>`（退出登录的清除 Cookie 使用同一作用域，主域名登录一次即可在 `studio.<base>` 使用创作台）。
+- 登录成功后服务端下发 Cookie `hivepost_session=<token>`：`Path=/; HttpOnly; SameSite=Strict`；非回环绑定或显式 `HIVEPOST_COOKIE_SECURE` 时附加 `Secure`。默认是主机绑定 Cookie（不带 `Domain`）；仅当路由绑定表显式启用 `sessionScope: shared-parent` 时追加 `Domain=<规范主域名>`（退出登录的清除 Cookie 使用同一作用域）。
 - 会话是平台会话（PostgreSQL 存储），与工作区端到端密钥、集成 API Token、`HIVEPOST_MCP_TOKEN` 完全隔离。
 - **所有会改变状态的会话接口**（`POST` / `PUT` / `DELETE` / `PATCH`）都要求请求头 `X-Hivepost-CSRF: <session.csrfToken>`；令牌由 `GET /api/auth/me` 返回。缺失或不匹配返回 `403 auth.csrf`。
 - 强制改密（口令策略版本过期）的受限会话只允许打开 `/account` 等页面壳与改密接口，其他接口返回 `403 auth.password-change-required`。
@@ -29,8 +29,8 @@
 | 400 | 字段校验失败 / 非法配置 | `agent.message`、`update.window`、`content.body`、`agent.policy` |
 | 401 | 未登录 / 会话失效 | `auth.required` |
 | 403 | 权限、CSRF、受限会话、只读配置、Host/Origin 守卫 | `auth.csrf`、`auth.host`、`auth.origin`、`console.forbidden`、`auth.password-change-required`、`workspace.forbidden`、`agent.read-only`、`agent.tool-forbidden` |
-| 404 | 不存在或无权访问（成员跨账号访问统一 404，不泄露存在性）；创作台子域名不提供的接口 | `agent.not-found`、`content.not-found`、`http.not-found` |
-| 405 | 子域名主机不接受该方法的请求（如公开空间子域名上的写请求） | `http.method-not-allowed` |
+| 404 | 不存在或无权访问（成员跨账号访问统一 404，不泄露存在性）；精确绑定主机未开放的业务接口或未绑定主机 | `agent.not-found`、`content.not-found`、`http.not-found` |
+| 405 | 主机/业务面不接受该方法或该写入（只读的公开空间主机、精确主机上的未归属写入、非规范别名主机写入） | `http.method-not-allowed` |
 | 409 | 状态冲突 / 需二次确认 | `upgrade.in-progress`、`upgrade.state`、`extension.permissions-unconfirmed` |
 | 422 | JSON 提取器拒绝（缺字段、未知字段、类型不符） | 无业务 `code`，返回 axum 纯文本；例如成员发送消息必须提交 `{"text":"..."}` |
 | 5xx | 内部错误 / 上游失败 | `agent.internal`、`model.*`、`upgrade.fetch` |
@@ -72,28 +72,45 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | `GET /account` | 任意登录账号 | 账户设置：账号安全（改密、TOTP、隐私导出）与公开资料（handle/显示名/简介/头像） |
 | `/app`、`/admin` | — | 旧路径保持 `404` |
 
-### 2.1 子域名主机（`HIVEPOST_BASE_DOMAIN`）
+### 2.1 路由绑定表（`config/routes.json`，后置配置）
 
-未设置 `HIVEPOST_BASE_DOMAIN` 时只有上表的纯路径路由。设置为规范站点主机（如 `example.com` 或 `localhost:4318`）后派生两台主机并在路由匹配之前分发：
+安装后由运维在站点 `config/routes.json` 写入（或由控制台写入，热加载、无需重启）；未配置时使用内置默认绑定，等价于上表的纯路径模型。
+**一台后端、多个主机/路径入口绑定不同业务面与前端**：每条绑定 `{ id, host, pathPrefix, surface, canonical?, frontend?, sessionScope? }` 把 `(host, pathPrefix)` 挂载点映射到 `surface`（`public-site` / `space` / `studio` / `account` / `workspace` / `console`）。顶层可写 `schema`（必须 `1`）、`primaryHost`（规范主域名）、`aliasRedirect`（`temporary` 默认 → `302` + `no-store`；`permanent` → `301`）。
 
-| 主机 | 请求 | 结果 |
+```json
+{
+  "schema": 1,
+  "primaryHost": "example.com",
+  "bindings": [
+    { "id": "site",    "host": "example.com",       "pathPrefix": "/",         "surface": "public-site" },
+    { "id": "space",   "host": "space.example.com", "pathPrefix": "/",         "surface": "space" },
+    { "id": "studio",  "host": "studio.example.com","pathPrefix": "/",         "surface": "studio", "sessionScope": "shared-parent" },
+    { "id": "account", "host": "example.com",       "pathPrefix": "/account",  "surface": "account" },
+    { "id": "workspace","host": "example.com",      "pathPrefix": "/workspace","surface": "workspace" },
+    { "id": "console", "host": "example.com",       "pathPrefix": "/console",  "surface": "console" }
+  ]
+}
+```
+
+| 场景 | 请求 | 结果 |
 |---|---|---|
-| 主域名 | `GET/HEAD /space/{handle}`、`/space/{handle}/feed.xml` | `302` → `<scheme>://space.<base>/{handle}`（及 `/{handle}/feed.xml`），`Cache-Control: no-store` |
-| 主域名 | `GET/HEAD /studio` | `302` → `<scheme>://studio.<base>/`，`no-store` |
-| 主域名 | 其余路径与非 GET 方法 | 保持上表既有行为 |
-| `space.<base>` | `GET/HEAD /{handle}`、`/{handle}/feed.xml` | 内部改写为 `/space/{handle}`（规范地址即 `/{handle}`；旧 handle `302` 到 `/{current}`） |
-| `space.<base>` | `GET/HEAD /assets/*`、`/media/*` | 直接服务（公开样式表、头像与图片） |
-| `space.<base>` | 其余 `GET/HEAD` 路径 | `302` → `<scheme>://<base><同路径与查询串>`，`no-store` |
-| `space.<base>` | 非 `GET/HEAD` | `405` `http.method-not-allowed`（只读子域名） |
-| `studio.<base>` | `GET/HEAD /`（与 `/studio`） | 内部改写为 `/studio`（创作台页面；未登录 `302` → `<scheme>://<base>/login?next=%2Fstudio`） |
-| `studio.<base>` | `GET/HEAD /assets/*`、`/media/*`；`/api/studio/*`、`/api/auth/me`、`/api/auth/logout` | 直接服务（写请求仍需同站 `Origin` 与 CSRF） |
-| `studio.<base>` | 其余 `/api/*` | `404` `http.not-found` |
-| `studio.<base>` | 其余 `GET/HEAD` 路径 | `302` → `<scheme>://<base><同路径与查询串>`，`no-store` |
-| `studio.<base>` | 其余非 `GET/HEAD` 请求 | `405` `http.method-not-allowed` |
+| 默认/未配置 | 上表全部路径 | 直通（`*` 绑定、全部 canonical、Cookie 主机绑定） |
+| 主域名（已把业务面绑定到精确主机） | `GET/HEAD /space/{handle}`（及 `/feed.xml`）、`/studio`、`/console` 等 | `302`（或 `aliasRedirect: permanent` 时 `301`）→ 对应业务面 canonical 绑定的绝对地址（挂载前缀替换原生基路径） |
+| 主域名（路径模型） | `/space/{handle}`、`/studio`、`/workspace` 等 | 命中该主机上对应原生前缀绑定，直通 |
+| 精确主机（如 `space.example.com`） | `GET/HEAD /{handle}`、`/{handle}/feed.xml` | 改写为 `/space/{handle}`（旧 handle 留当前主机 `302` → `/{current}`）；根 `/` → 主域名 `/`；其余 GET/HEAD → 主域名同路径；非 GET/HEAD → `405` |
+| 精确主机（`studio.example.com` / `admin.example.com`） | `GET/HEAD /`（及原生 `/studio`、`/console`） | 改写为 `/studio` 或 `/console` |
+| 任意绑定主机 | `GET /assets/*`、`/media/*` | 直通（共享静态资源/媒体） |
+| 精确主机 | `/api/studio/*`、`/api/console/*`、`/api/auth/me` 等该主机绑定业务面的接口 | 直通（写请求仍须同站 `Origin` + CSRF；非 canonical 别名主机拒绝写入 `405`） |
+| 精确主机 | 其它 `/api/*` | `404` `http.not-found` |
+| 精确主机 | 其它页面 GET/HEAD | `302` → 主域名同路径与查询串；其余写请求 `405` |
+| 别名绑定（`canonical: false`，如 `www.example.com` → `public-site`） | GET/HEAD | 跳转（302/301）到该业务面 canonical 绑定的规范地址 |
+| 未绑定任何主机 | 任意 | Host 守卫 `403 auth.host`（精确主机绑定会动态加入允许集合）；若因精确绑定存在而该主机无可用绑定 → `404 http.not-found` |
 
-- Host/Origin 守卫先于分发：派生主机（含端口）精确加入允许列表，任何其它主机仍 `403 auth.host`。
-- 规范化后的对外地址（`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml`）：站点级与内容页在主域名，个人空间与作者订阅源在 `space.<base>/{handle}`；维护模式在公开空间子域名返回 503 维护页，在创作台子域名对非管理员返回 503。
-- 配置非法（协议前缀、路径、IP 字面量、非法端口等）在启动期 fail-closed（`subdomain.config`）。
+- **Host/Origin 守卫**：允许集合 = 基础集合（回环、绑定地址、`HIVEPOST_ALLOWED_HOSTS`）∪ 绑定表精确主机 ∪ `primaryHost`，热加载即时生效。`Origin` 与 `Host` 使用同一集合。
+- **Cookie 作用域**：`sessionScope: shared-parent` 才在会话/清除 Cookie 上追加 `Domain=<primaryHost 去掉端口>`（要求所有精确主机都在该主域名之下）；需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时**必须**启用，否则启动校验失败。默认 `host-only`。
+- **校验（fail-closed）**：每业务面恰好一个 canonical 绑定；`(host, pathPrefix)` 唯一；`host` 只能 `*` 或 `主机[:端口]`（通配 `*.domain` 暂不支持）；`pathPrefix` 不能与 `/api`、`/assets`、`/media` 冲突；`frontend` 目前只接受业务面默认前端；存在精确主机绑定时必须能确定规范主域名；启动期非法拒绝启动（`routing.config`）；运行期非法更新保留上一份有效表并在 stderr 报告，删除文件恢复内置默认。
+- **对外链接**：`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml` 全部按绑定表 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`）；维护模式在公开空间主机返回 503 维护页、在创作台/控制台主机对非管理员返回 503。
+- **兼容写法**：`HIVEPOST_BASE_DOMAIN=<主域名>` 展开为内置绑定表（`*` 路径绑定中 `space`/`studio` 为非 canonical 跳转 + `space.<base>`、`studio.<base>` 精确主机绑定 + `shared-parent`）；与 `config/routes.json` 互斥。
 
 ## 3. API 分组
 

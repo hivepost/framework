@@ -642,32 +642,47 @@ non-instance-admins.
   types/accounts return 404 and maintenance mode returns 503. Public pages (home, personal space,
   type list and content detail) emit `<link rel="alternate" type="application/rss+xml">`
   autodiscovery tags in `<head>`.
-- Subdomain hosts (`HIVEPOST_BASE_DOMAIN`, opt-in; unset keeps path-only routing): setting the
-  canonical site host (for example `example.com` or `localhost:4318`) enables two derived hosts —
-  `space.<base>` (public personal space) and `studio.<base>` (member studio). The Host/Origin guard
-  allowlists exactly those two authorities (port included) and dispatching runs before routing:
-  - Canonical redirects on the apex (`302`, `Location: <scheme>://<host>/...`, `Cache-Control:
-    no-store`): `GET/HEAD /space/{handle}` and `/space/{handle}/feed.xml` go to
-    `space.<base>/{handle}` (and `/{handle}/feed.xml`); `GET/HEAD /studio` goes to `studio.<base>/`.
-    All other apex paths and non-GET methods keep their existing behaviour.
-  - `space.<base>` is read-only: `/{handle}` is rewritten internally to `/space/{handle}` (and
-    `/{handle}/feed.xml` to `/space/{handle}/feed.xml`), sits on the canonical space URL and
-    carries the canonical link, author feed autodiscovery and (for old handles) a same-host
-    `302` to `/{current}`. `/assets/*` and `/media/*` (stylesheet, avatar, images) are served
-    directly; any other GET/HEAD path `302`s to the same path on the apex; writes return `405
-    http.method-not-allowed`.
-  - `studio.<base>` serves the studio page at `/` (rewritten to `/studio`; strict app CSP,
-    `no-store`, signed-out visitors `302` to `http://<base>/login?next=%2Fstudio`), `/assets/*`,
-    `/media/*`, and only `/api/studio/*`, `/api/auth/me`, `/api/auth/logout` (same-site `Origin`
-    for writes, CSRF still required); other `/api/*` paths return `404 http.not-found`, other
-    GET/HEAD paths `302` to the apex and non-API writes return `405` (`http.method-not-allowed`).
-  - Session cookies gain `Domain=<base>` when subdomains are enabled (and the clear-cookie header
-    on logout uses the same scope), so one sign-in at the apex works on `studio.<base>` and lets
-    owners see their management links on `space.<base>`.
-  - Canonical URLs, RSS links (`atom:link`, channel/item links), `<link rel="alternate">`
-    autodiscovery, `robots.txt` and `sitemap.xml` follow the canonical hosts: site-level and
-    content URLs stay on the apex, personal spaces and author feeds move to `space.<base>/{handle}`
-    (item links inside author feeds still point at the apex content pages).
+- Route bindings (post-install `config/routes.json`, hot-reloaded): one backend serves multiple
+  hosts / path prefixes, each bound to a surface and frontend. The file lives next to
+  `config/hivepost.json` (created or edited by the operator after install; the install wizard never
+  touches it). Each binding is `{ id, host, pathPrefix, surface, canonical?, frontend?,
+  sessionScope? }`:
+  - `host` is `*` (any host allowed by the base Host guard) or an exact authority such as
+    `example.com` / `example.com:4318`; exact hosts are allowlisted dynamically by the table (and
+    drop out of the allowlist as soon as the binding disappears). `pathPrefix` mounts the surface
+    at that external prefix (default `/`); `surface` is one of `public-site`, `space`, `studio`,
+    `account`, `workspace`, `console`; `frontend` is reserved for per-surface frontends (currently
+    only the surface default is accepted); `sessionScope` is `host-only` (default; session cookie
+    stays host-bound) or `shared-parent` (adds `Domain=<primary domain>` to the session and
+    clear-cookie headers; required when a login-requiring surface is bound to a separate host).
+  - Every surface needs exactly one `canonical` binding; non-canonical bindings (for example
+    `www.example.com` for `public-site`) and unowned paths on exact-bound hosts redirect to the
+    canonical entry (`aliasRedirect`: `temporary` → `302` + `Cache-Control: no-store` (default),
+    `permanent` → `301`). `primaryHost` declares the canonical site host (or it is derived from the
+    exact `public-site` canonical binding).
+  - Without `config/routes.json` the built-in defaults apply: `*` bindings mount `/`,
+    `/space`, `/studio`, `/account`, `/workspace`, `/console` as canonical paths with host-only
+    cookies — identical to the historical path model. `HIVEPOST_BASE_DOMAIN=<base>` remains as a
+    shorthand that expands into the same table (primary path bindings where `space`/`studio` paths
+    redirect, plus `space.<base>` / `studio.<base>` exact-host bindings, `shared-parent` cookies);
+    it is mutually exclusive with `config/routes.json` (startup fails closed on ambiguity).
+  - Dispatch runs before route matching: exact-host bindings shadow `*` bindings for that host;
+    `/assets/*` and `/media/*` are shared pass-through; APIs belong to surfaces (exact hosts only
+    expose the APIs of their bound surfaces and reject writes on non-canonical alias hosts with
+    `405 http.method-not-allowed`; unowned `/api/*` returns `404 http.not-found`; primary hosts
+    keep the historical full API routing). `space` hosts are read-only (`/{handle}` rewrites to
+    `/space/{handle}`, `/` redirects to the primary home, other GET/HEAD paths redirect to the
+    primary host, writes return `405`). `studio` hosts serve the studio page at `/` (rewritten to
+    `/studio`), `console` hosts at `/` (rewritten to `/console`), and `account` / `workspace`
+    hosts resolve their native alias paths or a mount prefix.
+  - Canonical URLs, RSS channel/self links, autodiscovery links, `robots.txt` and `sitemap.xml`
+    are all generated from the table's canonical bindings (`public-site` for the site and content
+    pages, `space` for personal spaces and author feeds; item links inside author feeds still
+    point at the content pages). Old author handles redirect within the current host when it has
+    the canonical `space` binding, otherwise to the canonical URL.
+  - Invalid updates are ignored at runtime: the last valid table keeps serving while the error is
+    reported on stderr (`RoutingStore::last_error`); an invalid table present at startup fails the
+    process (`routing.config`). Deleting `config/routes.json` falls back to the built-in defaults.
 - Backup integration: platform schema v13 introduced media (30 tables = v12 + `media_assets`; current schema is v15 with `agent_conversations`); new backup
   manifests add a `media` component (`{ file: "media", files, bytes, sha256 }` closure digest +
   `includes.mediaFiles`) and backup directories carry `media/objects/...`. Verify / restore
@@ -1034,12 +1049,13 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - 配额与管理：单文件最多 8 MiB，媒体库最多 200 MiB / 2000 个资产；控制台「管理 → 媒体」支持上传（文件 + alt）、预览、alt 编辑、复制 `/media/<sha256>`、删除与「清理未使用媒体」。接口：`GET /api/console/content/media`、`POST /api/console/content/media/upload`（原始字节，`Content-Type: application/octet-stream`，路由级 8 MiB 上限）、`POST/DELETE /api/console/content/media/{id}`、`POST /api/console/content/media/cleanup`；仅实例管理员 + CSRF，审计 `content.media.upload/update/delete/cleanup`。被内容引用（条目封面 `featured_media_id` 或正文图片块）的媒体删除返回 `409 content.media-in-use`；孤儿清理只删除未被引用资产与对象文件。
 - 公开媒体：`GET /media/{sha256}`（原始或任一变体摘要）返回原始字节与 `Cache-Control: public, max-age=31536000, immutable`、`ETag` / 条件请求 304、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`；图片 `inline`，非图片附件强制 `Content-Disposition: attachment`（含 UTF-8 文件名）。条目支持封面图 `featuredMediaId` 与正文图片块 `![alt](/media/<sha256>)`（保存时校验图片存在且为图片类型），详情页渲染 `<figure class="hp-figure">` 图片（含 `srcset` / `sizes`、`loading="lazy"`、`decoding="async"`、宽高），封面同时用于 `og:image`。
 - 缓存与 SEO：内容公开页输出 `canonical`、`meta robots`（正常 `index,follow`，错误页 `noindex,nofollow`）、Open Graph（`og:title` / `og:description` / `og:type` / `og:url` / `og:site_name` / `og:image`）与 Twitter 卡片；响应带 `ETag`（渲染 HTML 的 SHA-256）与 `Cache-Control: public, max-age=0, must-revalidate`，`If-None-Match` 命中返回 304（无正文，保留 ETag / Cache-Control / CSP）。`GET /robots.txt` 输出 Sitemap 绝对地址；`GET /sitemap.xml` 列出已发布条目的 `/c/{type}/{slug}` 与 `lastmod`（最多 5000 条）；维护模式下两者返回 503。`/p/*` 插件公开页保持原 `Cache-Control: no-store`。公开订阅源（RSS 2.0）：`GET /feed.xml`（全站）、`GET /c/{type}/feed.xml`（按类型）、`GET /space/{handle}/feed.xml`（按作者，旧 handle 302 到当前 handle 的订阅源）各输出最近 30 条已发布内容（绝对链接、`guid`、`pubDate`、`<category>` 与全部转义的标题/摘要），响应 `application/rss+xml; charset=utf-8`、`ETag` + `Cache-Control: public, max-age=0, must-revalidate` 并支持 `If-None-Match` 返回 304；未知类型/账号 404、维护模式 503。公开页（首页、个人空间、类型列表、内容详情）`<head>` 输出 `<link rel="alternate" type="application/rss+xml">` 自动发现链接。
-- 子域名主机（`HIVEPOST_BASE_DOMAIN`，可选开启；未设置时保持纯路径路由）：配置规范站点主机（如 `example.com` 或 `localhost:4318`）后派生两台主机——`space.<base>`（公开个人空间）与 `studio.<base>`（成员创作台）。Host/Origin 守卫精确放行这两个派生主机（含端口），主机分发先于路由匹配执行：
-  - 主域名规范跳转（`302`、`Location: <scheme>://<host>/...`、`Cache-Control: no-store`）：`GET/HEAD /space/{handle}` 与 `/space/{handle}/feed.xml` 跳到 `space.<base>/{handle}`（及 `/{handle}/feed.xml`）；`GET/HEAD /studio` 跳到 `studio.<base>/`；其余主域名路径与非 GET 方法保持既有行为。
-  - `space.<base>` 只读：`/{handle}` 内部改写为 `/space/{handle}`（`/{handle}/feed.xml` 改写为 `/space/{handle}/feed.xml`），规范地址即子域名地址，`canonical`、作者订阅源自动发现链接落在子域名，旧 handle 在同主机内 `302` 到 `/{current}`；`/assets/*` 与 `/media/*`（样式表、头像、图片）直接服务，其余 GET/HEAD 路径 `302` 回主域名同路径（保留查询串），写请求返回 `405 http.method-not-allowed`。
-  - `studio.<base>` 承载创作台页面：`/` 改写为 `/studio`（严格应用 CSP、`no-store`，未登录 `302` 到 `http://<base>/login?next=%2Fstudio`），直接服务 `/assets/*`、`/media/*`，接口只提供 `/api/studio/*`、`/api/auth/me`、`/api/auth/logout`（写请求须同站 `Origin` 且仍校验 CSRF），其余 `/api/*` 返回 `404 http.not-found`，其余 GET/HEAD 路径 `302` 回主域名，非接口写请求返回 `405`（`http.method-not-allowed`）。
-  - 启用子域名后会话 Cookie 追加 `Domain=<主域名>`（退出登录清除 Cookie 同样带该作用域），主域名登录一次即可在 `studio.<base>` 使用创作台，所有者在 `space.<base>` 也能看到管理入口。
-  - `canonical`、RSS 链接（`atom:link` / 频道 / 条目）、`<link rel="alternate">` 自动发现、`robots.txt` 与 `sitemap.xml` 统一按规范主机生成：站点级与内容页地址留在主域名，个人空间与作者订阅源改指 `space.<base>/{handle}`（作者订阅源里的条目链接仍指向主域名内容页）。
+- 路由绑定表（后置配置 `config/routes.json`，热加载）：一台后端服务多个主机或路径前缀，每个入口绑定一个业务面与前端。文件与 `config/hivepost.json` 同放站点 `config/`（安装后由运维或控制台创建/修改，安装向导不碰它）。每条绑定为 `{ id, host, pathPrefix, surface, canonical?, frontend?, sessionScope? }`：
+  - `host` 取 `*`（任意经基础 Host 守卫放行的主机）或精确主机（如 `example.com` / `example.com:4318`）；精确主机会按绑定表动态加入 Host/Origin 白名单，绑定移除后立即失效。`pathPrefix` 是该业务面的对外挂载前缀（默认 `/`）；`surface` 为 `public-site`、`space`、`studio`、`account`、`workspace`、`console` 之一；`frontend` 预留给业务面自定义前端（当前只接受各业务面默认前端）；`sessionScope` 取 `host-only`（默认，会话 Cookie 主机绑定）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名>`；需要登录态的业务面绑到独立主机时必须显式启用）。
+  - 每个业务面需要且只能有一个 `canonical` 绑定；非 canonical 绑定（如 `www.example.com` 的 `public-site`）与精确绑定主机上的未归属路径都会跳转到规范入口（`aliasRedirect`：`temporary` 默认 → `302` + `Cache-Control: no-store`；`permanent` → `301`）。`primaryHost` 声明规范站点主域名（省略时取 `public-site` 的精确 canonical 绑定主机）。
+  - 未提供 `config/routes.json` 时使用内置默认绑定：`*` 主机上 `/`、`/space`、`/studio`、`/account`、`/workspace`、`/console` 各自原生挂载且为 canonical，Cookie 主机绑定——与历史纯路径模型完全一致。`HIVEPOST_BASE_DOMAIN=<主域名>` 保留为便捷写法：展开成同一张表（主域名路径绑定中 `space`/`studio` 路径转为跳转，另加 `space.<base>` / `studio.<base>` 两条精确主机绑定，会话 `shared-parent`）；它与 `config/routes.json` 互斥，同时配置在启动期 fail-closed。
+  - 分发在路由匹配之前执行：精确主机绑定覆盖该主机的 `*` 绑定；`/assets/*` 与 `/media/*` 为共享直通；接口按业务面归属（精确主机只开放其绑定业务面的接口，非规范别名主机上的写接口返回 `405 http.method-not-allowed`；未开放接口返回 `404 http.not-found`；主域名 / `*` 主机保持历史全量路由）。`space` 主机只读（`/{handle}` 改写为 `/space/{handle}`，根路径回主域名首页，其余 GET/HEAD 回主域名同路径，写请求 `405`）；`studio` 主机 `/` 改写为 `/studio`、`console` 主机 `/` 改写为 `/console`，`account` / `workspace` 主机按原生别名路径或挂载前缀解析。
+  - `canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt` 与 `sitemap.xml` 统一按绑定表的 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`；作者订阅源里的条目链接仍指向主域名内容页）；旧作者 handle 在当前主机有规范 `space` 绑定时留在当前主机相对跳转，否则跳规范绝对地址。
+  - 运行期非法更新不破坏服务：保留上一份有效表（错误输出到 stderr，`RoutingStore::last_error`）；启动期表非法直接 fail-closed（`routing.config`）；删除 `config/routes.json` 即恢复内置默认绑定。
 - 备份衔接：平台 schema v13 引入媒体（当时 30 表 = v12 + `media_assets`；当前为 v15 并新增 `agent_conversations` 归属表），新备份清单新增 `media` 组件（`{ file: "media", files, bytes, sha256 }` 闭包摘要 + `includes.mediaFiles`），备份目录携带 `media/objects/...`。校验 / 恢复逐文件校验 SHA-256 并与 `media_assets`（含 variants）集合比对，缺失、篡改或不一致 fail-closed（`server-backup.closure` / `server-backup.media`）；旧 schema ≤ 12 备份不携带媒体组件并保持兼容。回滚点文件快照包含 `data/media/`，整站备份 zip 与 `restore-site` 自动携带媒体对象。
 - 外部用户预留收口（契约 v1，不落业务表）：新增 `packages/server/src/platform/external_users.rs`，定义 `ExternalUserProvider`（`provider_id` / `authenticate`）与 `register_external_user_provider` 注入。宿主只返回 `ExternalPrincipal`（`subject` / `displayName` / `provider` / `roles` / `scope: "public"` / `operatorSessionIssued: false` / `agentRepresentable: false` / `contract: "external-user/v1"`），永不签发操作者会话、Agent 永不代表外部用户。公开端点 `GET /api/external/v1/status` 与 `POST /api/external/v1/authenticate`（`{ "credential": "..." }`）：未注入 provider 返回 `503 external-user.unavailable`，非法凭据 `401 external-user.unauthorized`，provider 异常 `502 external-user.provider`，所有响应 `Cache-Control: no-store`；不创建外部用户业务表。
 

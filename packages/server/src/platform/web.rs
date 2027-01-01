@@ -1,6 +1,6 @@
 use super::auth::{LoginOutcome, PlatformAuth, PlatformSession};
 use super::recovery_rate::RecoveryRateAttempt;
-use super::subdomain::{HostAction, HostKind};
+use super::routing::HostAction;
 const PASSWORD_RESET_TTL_SECS: u64 = 30 * 60;
 const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 use super::logging::{RequestContext, RequestLogContext};
@@ -313,17 +313,40 @@ pub struct PlatformWebState {
     pub api_tokens: Arc<std::sync::Mutex<super::api_tokens::ApiTokenStore>>,
     /// Webhook 订阅与签名投递状态（`data/ops/webhooks.json`）。
     pub webhooks: Arc<std::sync::Mutex<super::webhooks::WebhookStore>>,
-    /// 子域名路由配置（`HIVEPOST_BASE_DOMAIN`）；未配置时仅主域名路径（`None`）。
-    pub subdomain: Option<Arc<super::subdomain::SubdomainConfig>>,
+    /// 路由绑定表（`config/routes.json`，后置配置；未配置时为内置默认纯路径绑定）。
+    pub routing: Arc<super::routing::RoutingStore>,
 }
 
 impl PlatformWebState {
-    /// 会话 Cookie 的 `Domain=` 作用域：配置子域名时共享到主域名（`apex` 与
-    /// `space.`/`studio.` 子域名同站可用），未配置时保持主机绑定 Cookie。
-    fn cookie_domain(&self) -> Option<&str> {
-        self.subdomain
-            .as_deref()
-            .map(super::subdomain::SubdomainConfig::cookie_domain)
+    /// 会话 Cookie 的 `Domain=` 作用域：仅当绑定表显式启用 `sessionScope: shared-parent`
+    /// 时共享到规范主域名，否则保持主机绑定 Cookie。
+    fn cookie_domain(&self) -> Option<String> {
+        self.routing.current().cookie_domain().map(str::to_string)
+    }
+
+    /// Host 守卫：基础允许集合（回环/绑定地址/`HIVEPOST_ALLOWED_HOSTS`）∪ 绑定表的精确主机
+    /// 与规范主域名（热加载后立即生效）。
+    fn host_allowed(&self, host_header: Option<&str>) -> bool {
+        let Some(value) = host_header else {
+            return false;
+        };
+        let lower = value.trim().to_ascii_lowercase();
+        self.allowed_hosts.contains(&lower) || self.routing.current().allows_host(&lower)
+    }
+
+    /// Origin 守卫：Origin 的 authority 与 Host 使用同一允许集合（跨站写请求 fail-closed）。
+    fn origin_allowed(&self, origin: Option<&str>) -> bool {
+        let Some(origin) = origin else {
+            return true;
+        };
+        let lowered = origin.trim().trim_end_matches('/').to_ascii_lowercase();
+        let Some(authority) = lowered
+            .strip_prefix("http://")
+            .or_else(|| lowered.strip_prefix("https://"))
+        else {
+            return false;
+        };
+        self.host_allowed(Some(authority))
     }
 }
 
@@ -443,7 +466,7 @@ async fn host_dispatch(
         .headers()
         .get(header::HOST)
         .and_then(|value| value.to_str().ok());
-    if !host_allowed(host_header, &state.allowed_hosts) {
+    if !state.host_allowed(host_header) {
         return json_error(
             StatusCode::FORBIDDEN,
             "auth.host",
@@ -454,46 +477,43 @@ async fn host_dispatch(
         .headers()
         .get(header::ORIGIN)
         .and_then(|value| value.to_str().ok());
-    if !origin_allowed(origin, &state.allowed_hosts) {
+    if !state.origin_allowed(origin) {
         return json_error(
             StatusCode::FORBIDDEN,
             "auth.origin",
             "Origin 不在允许列表内",
         );
     }
-    if let Some(subdomain) = state.subdomain.as_deref() {
-        let scheme = if state.cookie_secure { "https" } else { "http" };
-        let path_and_query = request
-            .uri()
-            .path_and_query()
-            .map(|value| value.as_str())
-            .unwrap_or("/");
-        match subdomain.dispatch(scheme, host_header, request.method(), path_and_query) {
-            HostAction::Continue {
-                rewritten_path: None,
-            } => {}
-            HostAction::Continue {
-                rewritten_path: Some(rewritten),
-            } => {
-                let query = request
-                    .uri()
-                    .query()
-                    .map(|value| format!("?{value}"))
-                    .unwrap_or_default();
-                match format!("{rewritten}{query}").parse::<axum::http::Uri>() {
-                    Ok(uri) => *request.uri_mut() = uri,
-                    Err(_) => {
-                        return json_error(StatusCode::BAD_REQUEST, "http.uri", "请求路径非法")
-                    }
-                }
+    let scheme = if state.cookie_secure { "https" } else { "http" };
+    let path_and_query = request
+        .uri()
+        .path_and_query()
+        .map(|value| value.as_str())
+        .unwrap_or("/");
+    let table = state.routing.current();
+    match table.resolve(scheme, host_header, request.method(), path_and_query) {
+        HostAction::Continue {
+            rewritten_path: None,
+        } => {}
+        HostAction::Continue {
+            rewritten_path: Some(rewritten),
+        } => {
+            let query = request
+                .uri()
+                .query()
+                .map(|value| format!("?{value}"))
+                .unwrap_or_default();
+            match format!("{rewritten}{query}").parse::<axum::http::Uri>() {
+                Ok(uri) => *request.uri_mut() = uri,
+                Err(_) => return json_error(StatusCode::BAD_REQUEST, "http.uri", "请求路径非法"),
             }
-            HostAction::Redirect { location } => return redirect_no_store(&location),
-            HostAction::Reject {
-                status,
-                code,
-                message,
-            } => return json_error(status, code, message),
         }
+        HostAction::Redirect { location, status } => return redirect_response(status, &location),
+        HostAction::Reject {
+            status,
+            code,
+            message,
+        } => return json_error(status, code, message),
     }
     next.run(request).await
 }
@@ -770,58 +790,38 @@ fn unauthorized_for(
         if !is_known_page {
             return json_error(StatusCode::NOT_FOUND, "http.not-found", "未找到页面");
         }
-        // 子域名主机（如 `studio.<base>`）上的受保护页面：统一回主域名登录页，
-        // 登录后按 `next` 回到规范地址（会话 Cookie 通过 `Domain=<base>` 跨子域名共享）。
-        let login_origin = match state.subdomain.as_deref() {
-            Some(subdomain)
-                if subdomain.classify_host(
-                    headers
-                        .get(header::HOST)
-                        .and_then(|value| value.to_str().ok()),
-                ) != HostKind::Apex =>
-            {
-                let scheme = if state.cookie_secure { "https" } else { "http" };
-                format!("{scheme}://{}", subdomain.base_authority())
-            }
-            _ => String::new(),
+        // 精确绑定主机（如 `studio.<base>` / `admin.<base>`）上的受保护页面：统一回规范主域名
+        // 登录页，登录后按 `next` 回到规范地址（跨主机共享会话由 `sessionScope: shared-parent` 显式启用）。
+        let scheme = if state.cookie_secure { "https" } else { "http" };
+        let host = headers
+            .get(header::HOST)
+            .and_then(|value| value.to_str().ok());
+        let table = state.routing.current();
+        let login_origin = if table.is_secondary_host(host) {
+            table.primary_origin(scheme, host).unwrap_or_default()
+        } else {
+            String::new()
         };
         let location = format!(
             "{login_origin}/login?next={}",
             percent_encode(path.as_bytes())
         );
-        return redirect_no_store(&location);
+        return redirect_response(StatusCode::FOUND, &location);
     }
     json_error(StatusCode::UNAUTHORIZED, "auth.required", "请先登录")
 }
 
-fn redirect_no_store(location: &str) -> Response {
-    Response::builder()
-        .status(StatusCode::FOUND)
-        .header(header::LOCATION, location)
-        .header(header::CACHE_CONTROL, "no-store")
+/// 跳转响应：`302`（临时）附 `Cache-Control: no-store`，`301`（永久）允许缓存。
+fn redirect_response(status: StatusCode, location: &str) -> Response {
+    let mut builder = Response::builder()
+        .status(status)
+        .header(header::LOCATION, location);
+    if status == StatusCode::FOUND {
+        builder = builder.header(header::CACHE_CONTROL, "no-store");
+    }
+    builder
         .body(Body::empty())
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
-}
-
-fn host_allowed(host_header: Option<&str>, allowed: &BTreeSet<String>) -> bool {
-    match host_header {
-        Some(value) => allowed.contains(&value.to_ascii_lowercase()),
-        None => false,
-    }
-}
-
-fn origin_allowed(origin: Option<&str>, allowed: &BTreeSet<String>) -> bool {
-    let Some(origin) = origin else {
-        return true;
-    };
-    let lowered = origin.trim().trim_end_matches('/').to_ascii_lowercase();
-    let Some(authority) = lowered
-        .strip_prefix("http://")
-        .or_else(|| lowered.strip_prefix("https://"))
-    else {
-        return false;
-    };
-    allowed.contains(authority)
 }
 
 fn content_type_acceptable(request: &Request<Body>) -> bool {
@@ -1379,7 +1379,7 @@ async fn auth_setup(
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
                 &outcome.issued.token,
                 state.cookie_secure,
-                state.cookie_domain(),
+                state.cookie_domain().as_deref(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -1431,7 +1431,7 @@ async fn auth_login(
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
                 &issued.token,
                 state.cookie_secure,
-                state.cookie_domain(),
+                state.cookie_domain().as_deref(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -1481,7 +1481,7 @@ async fn auth_login_totp(
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
                 &issued.token,
                 state.cookie_secure,
-                state.cookie_domain(),
+                state.cookie_domain().as_deref(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -1671,7 +1671,7 @@ async fn auth_logout(
             let mut response = Json(json!({ "authenticated": false })).into_response();
             if let Ok(cookie) = header::HeaderValue::from_str(&clear_session_cookie_header(
                 state.cookie_secure,
-                state.cookie_domain(),
+                state.cookie_domain().as_deref(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }

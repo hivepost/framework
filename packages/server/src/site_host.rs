@@ -285,6 +285,7 @@ async fn assemble_installed(
         hsm_key_hex: &hsm_key_hex,
         logger: boot.logger.clone(),
         app_publisher_registry: boot.publisher_registry.clone(),
+        routes_path: layout.root().join("config").join("routes.json"),
     })
     .await
 }
@@ -694,6 +695,7 @@ async fn install_run(
         hsm_key_hex: &hsm_key_hex,
         logger: state.boot.logger.clone(),
         app_publisher_registry: state.boot.publisher_registry.clone(),
+        routes_path: state.layout.root().join("config").join("routes.json"),
     })
     .await
     {

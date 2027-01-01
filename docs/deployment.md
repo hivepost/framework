@@ -52,13 +52,15 @@ cargo build -p hivepost-server --bins
 - 所有请求都要通过 **Host 守卫**：允许的 `Host` 头默认只包含 `localhost:<port>`、`127.0.0.1:<port>`、`[::1]:<port>` 与非通配绑定地址本身。走公网域名时，把域名加入 `HIVEPOST_ALLOWED_HOSTS`（逗号分隔、小写，如 `example.com,example.com:443`）。
 - 监听非回环地址或设置 `HIVEPOST_COOKIE_SECURE=1` 时，会话 Cookie 自动附加 `Secure`（`HttpOnly; SameSite=Strict`）。Cookie 只承载 `hivepost_session`。
 
-### 3.1.1 子域名 `space.` / `studio.`（可选）
+### 3.1.1 多主机 / 子域名绑定（`config/routes.json`，可选，后置配置）
 
-- 设置 `HIVEPOST_BASE_DOMAIN=<规范站点主机>`（公网如 `example.com`，本地如 `localhost:4318`）后启用两台派生子域名主机：`space.<base>` 承载公开个人空间（`/{handle}`、`/{handle}/feed.xml`），`studio.<base>` 承载成员创作台（`/`）。未设置时只保留主域名路径路由。
-- DNS：为 `space` 与 `studio` 各建指向反向代理的 `A`/`AAAA`（或通配 `*`）记录；反向代理必须把**原始 `Host` 头**原样转发给 `hivepost-server`（不要改写成上游 `127.0.0.1:4318`），并按同一后端路由这三台主机。
-- Host/Origin 守卫：`space.<base>` 与 `studio.<base>`（含配置的端口）自动并入允许列表，主机名必须与实际请求的 `Host` 完全一致；其它未知主机仍 `403 auth.host`。
-- Cookie：启用后会话 Cookie（含退出登录的清除 Cookie）追加 `Domain=<主域名>`，主域名登录一次即可在 `studio.<base>` 使用创作台并在 `space.<base>` 以本人身份看到管理入口；HTTPS 部署同时设置 `HIVEPOST_COOKIE_SECURE=1`，HSTS 已带 `includeSubDomains`。
-- 重定向：主域名旧路径（`/space/{handle}`、`/studio`）与子域名上的非规范路径一律 `302` + `Cache-Control: no-store`（不设永久缓存，便于以后关闭或调整子域名配置）；维护模式在 `space.<base>` 返回 503 维护页，在 `studio.<base>` 对非管理员返回 503、实例管理员仍可进入。
+- **一台后端、多个入口**：安装后在站点 `config/routes.json` 写明每条 `(host, pathPrefix) → surface` 绑定（`public-site` / `space` / `studio` / `account` / `workspace` / `console`），即可让 `space.example.com` 承载公开个人空间、`studio.example.com` 承载创作台、`admin.example.com` 承载控制台，或把多个业务面挂到主域名的不同路径前缀。文件热加载：保存后下一个请求即生效，非法内容保留上一份有效表；字段表见 [configuration.md](configuration.md) §2.1、分发规则见 [api.md](api.md) §2.1。
+- **兼容写法**：`HIVEPOST_BASE_DOMAIN=<规范站点主机>`（公网如 `example.com`，本地如 `localhost:4318`）等价于内置的 `space.<base>` / `studio.<base>` 子域名绑定表（与 `routes.json` 互斥）。
+- **DNS 与反向代理**：为绑定表中的精确主机（如 `space`、`studio`、`admin`）各建指向反向代理的 `A`/`AAAA`/`CNAME` 记录；反向代理必须把**原始 `Host` 头**原样转发给 `hivepost-server`（不要改写成上游 `127.0.0.1:4318`），并把所有主机路由到同一后端。
+- **Host/Origin 守卫**：精确主机（含绑定表里的端口写法）随绑定表动态并入允许列表，移除绑定即失效；未绑定的未知主机仍 `403 auth.host`。
+- **Cookie 作用域**：默认 `host-only`（各主机各自会话、不设 `Domain`）。把需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时，必须显式设置 `sessionScope: shared-parent`（会话/清除 Cookie 追加 `Domain=<主域名>`，所有精确主机须位于该主域名之下）；自托管单主域多主机且接受共享认证边界的场景才使用它。HTTPS 部署同时设置 `HIVEPOST_COOKIE_SECURE=1`，HSTS 已带 `includeSubDomains`。
+- **跳转策略**：非 canonical 别名入口（如 `www.example.com`）与精确主机上的未归属路径跳转到规范入口；`aliasRedirect` 默认 `temporary`（`302` + `Cache-Control: no-store`，便于调整绑定），确认长期稳定后可改为 `permanent`（`301`）。
+- 维护模式在 `space` 等公开主机返回 503 维护页，在创作台/控制台主机对非管理员返回 503、实例管理员仍可进入。
 
 ### 3.2 进程守护
 
@@ -170,7 +172,7 @@ WantedBy=timers.target
 ## 8. 安全清单（公网部署）
 
 - [ ] 反向代理终止 TLS；服务本身保持回环监听；`HIVEPOST_ALLOWED_HOSTS` 只列实际域名。
-- [ ] 若启用子域名（`HIVEPOST_BASE_DOMAIN`）：`space.`/`studio.` 的 DNS 已指向反向代理，代理原样透传 `Host`；全部子域名均走 HTTPS（`Domain` 作用域 Cookie 依赖同站 HTTPS）。
+- [ ] 若启用多主机绑定（`config/routes.json` 或 `HIVEPOST_BASE_DOMAIN`）：绑定主机的 DNS 已指向反向代理，代理原样透传 `Host`；全部主机均走 HTTPS；仅在确需跨主机共享会话时使用 `sessionScope: shared-parent`，并审计该主域名下所有子域。
 - [ ] 会话 Cookie 带 `Secure`（非回环或 `HIVEPOST_COOKIE_SECURE=1`）。
 - [ ] PostgreSQL 使用非超级用户应用角色与独立数据库；连接串权限收紧（`config/hivepost.json` 0600）。
 - [ ] 妥善备份 `data/host/platform-hsm.key` 与 `data/ops/rollback-key`（丢失将无法解开对应密文/回滚点）；备份 zip、`backups/` 目录与备份口令分开存放。
