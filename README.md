@@ -7,6 +7,16 @@ and agents, and links separate deployments into one larger hive.**
 
 ---
 
+## Documentation
+
+- **[docs/README.md](docs/README.md)** — documentation index by audience
+- [Deployment & operations](docs/deployment.md) — process setup, reverse proxy/HTTPS, scheduled tasks, backup/restore, upgrades/rollback, monitoring, security checklist
+- [Configuration reference](docs/configuration.md) — site directory, `config/hivepost.json`, CLI flags, every `HIVEPOST_*` environment variable, `data/` runtime files, schema and logs
+- [Extension guide](docs/extensions.md) — theme / plugin / app manifests, actions & permissions, public pages, events, custom blocks, signing & publisher trust, lifecycle
+- [HTTP API & routes](docs/api.md) — session/CSRF conventions, error codes, page routes and API groups (console, member agent, studio, integrations, MCP, metrics)
+- [Architecture baseline](docs/architecture-baseline.md) — reference models, data planes, contracts, upgrade system, completion criteria, code map
+- [Development journal](docs/journal.md) — slice-by-slice progress log
+
 ## What it is
 
 **HivePost** is Nesee's open-source product for building agent and server
@@ -862,6 +872,16 @@ The name and logo are trademarks of Nesee and are not granted by the license.
 
 *一群独立的 Agent，而不是又一个孤岛。*
 
+### 文档
+
+- **[docs/README.md](docs/README.md)**：文档索引（按读者角色）
+- [部署与运维手册](docs/deployment.md)：部署形态、安装向导、进程守护、反向代理与 HTTPS、定时任务、备份恢复、升级回滚、监控与安全清单
+- [配置参考](docs/configuration.md)：站点目录、`config/hivepost.json` 字段、启动参数、`HIVEPOST_*` 环境变量全表、`data/` 运行时文件、平台 schema 与日志
+- [扩展开发指南](docs/extensions.md)：主题 / 插件 / 应用清单契约、能力与权限、动作与公开页、事件、自定义块、签名与发布者信任、生命周期
+- [HTTP API 与路由](docs/api.md)：会话与 CSRF 约定、错误码、页面路由、API 分组（控制台 / 成员 Agent / 创作台 / 集成 / MCP / 指标）
+- [架构基线](docs/architecture-baseline.md)：参考系、数据平面、架构契约、升级系统、完成判据与代码位置
+- [开发进度账](docs/journal.md)：切片进度记录
+
 ### 是什么
 
 HivePost 是 Nesee 开源的产品，用于构建 Agent 与服务器软件，提供四块能力：
@@ -1067,6 +1087,7 @@ packages/host              hivepost-host — site layout/config/state upgrade, a
 packages/server            hivepost-server — server host, PostgreSQL platform foundation,
                            site wizard/console, site-template/ (zip distribution samples)
 xtask                      repository tooling — template verification & zip packaging
+docs/                      documentation — index, deployment, configuration, extensions, API, architecture baseline
 docs/journal.md            development journal — one short entry per slice (what/verified/commit/next)
 ```
 

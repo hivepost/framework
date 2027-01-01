@@ -31,9 +31,11 @@ HivePost Server 发行包
   3. 浏览器打开 http://127.0.0.1:4318/ ，按安装向导填写：
        数据库连接串 → 测试连接 → 站点名称 → 用户名 → 电子邮箱 → 密码 → 确认密码
      安装完成后写入 config/hivepost.json，并立即切到已安装站点（无需重启）。
-  4. 只有一个登录页 /login：实例管理员登录后进入 /console（站点控制台：总览、外观、扩展、设置；
-     「设置 → 使用模式」可在个人/团队/空白三档间切换，带界面预览卡片）；普通成员登录后进入
-     /（工作区应用）。旧 /admin 与 /app 已移除。
+  4. 只有一个登录页 /login：实例管理员登录后进入 /console（站点控制台：总览、内容、媒体、
+     外观、扩展、设置、健康、任务、事件、审计、集成、更新；「设置 → 使用模式」可在个人/
+     团队/空白三档间切换，带界面预览卡片）；普通成员登录后进入自己的公开个人空间
+     /space/{handle}，再进入 /workspace（工作区与 Agent 工作台）、/studio（创作台）或
+     /account（账户设置与公开资料）。`/` 是公开站点首页；旧 /admin 与 /app 已移除（404）。
 
   也可以先复制一份配置再启动（不走安装向导的另一种方式）：
      cp config/hivepost.example.json config/hivepost.json
@@ -55,6 +57,12 @@ HivePost Server 发行包
   --host / --port    覆盖监听地址（缺省使用 config/hivepost.json 的 listen）
   HIVEPOST_SETUP_TOKEN  非回环地址部署的首次安装/初始化一次性令牌
   HIVEPOST_SITE_ROOT    等价于 --site-dir
+  HIVEPOST_ALLOWED_HOSTS  公网域名部署时追加允许的 Host 头（逗号分隔，小写，如 example.com）
+  HIVEPOST_COOKIE_SECURE  强制会话 Cookie 附加 Secure（非回环监听时自动附加）
+  HIVEPOST_LOG_LEVEL     日志级别（error/warn/info/debug，默认 info）
+  HIVEPOST_UPDATE_PUBLIC_KEY / HIVEPOST_UPDATE_FEED_URL  更新验签公钥与官方更新源（控制台更新页使用）
+  完整环境变量、部署、备份恢复、升级回滚与安全清单见仓库 docs/ 目录
+  （deployment.md / configuration.md / extensions.md / api.md / architecture-baseline.md）。
 
 覆盖升级（自动迁移）
 --------------------
