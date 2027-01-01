@@ -94,6 +94,9 @@
     accountProfile: null,
     accountProfileError: "",
     profileAvatarDraft: null,
+    domainRequests: null,
+    domainRequestsError: "",
+    domainRequestDns: null,
     agent: {
       loading: false,
       loaded: false,
@@ -6843,6 +6846,236 @@
     elements.securityPanel.appendChild(profileForm);
   }
 
+  async function loadDomainRequests() {
+    local.domainRequestsError = "";
+    try {
+      var data = await apiJson("GET", "/api/account/domain-requests");
+      local.domainRequests = (data && data.requests) || [];
+    } catch (error) {
+      local.domainRequests = null;
+      local.domainRequestsError = humanize(error);
+    }
+  }
+
+  function domainRequestStatusLabel(status) {
+    if (status === "pending") return "待验证";
+    if (status === "verified") return "已验证（待管理员批准）";
+    if (status === "approved") return "已批准（已生效）";
+    if (status === "rejected") return "已拒绝";
+    return String(status || "—");
+  }
+
+  function renderDomainRequestsSection() {
+    elements.securityPanel.appendChild(h("h3", { id: "domain-requests-title", text: "自定义域名" }));
+    if (local.restricted === "password") {
+      elements.securityPanel.appendChild(
+        h("p", {
+          id: "domain-requests-restricted-hint",
+          className: "hint",
+          text: "按新口令策略修改口令后可管理自定义域名。",
+        })
+      );
+      return;
+    }
+    elements.securityPanel.appendChild(
+      h("p", {
+        id: "domain-requests-hint",
+        className: "hint",
+        text: "提交申请后将生成 DNS TXT 验证记录（值仅显示一次）；验证通过后需实例管理员批准才会写入路由并生效。",
+      })
+    );
+    var hostInput = h("input", {
+      id: "domain-request-host",
+      type: "text",
+      maxlength: "253",
+      autocomplete: "off",
+      placeholder: "shop.example.com",
+    });
+    var submitBtn = h("button", {
+      type: "submit",
+      id: "domain-request-submit",
+      text: "提交申请",
+    });
+    var requestForm = h(
+      "form",
+      {
+        id: "domain-request-form",
+        className: "inline-form",
+        onsubmit: async function (event) {
+          event.preventDefault();
+          setError("");
+          var host = hostInput.value.trim();
+          if (!host) {
+            setError("请输入要绑定的域名");
+            return;
+          }
+          submitBtn.disabled = true;
+          setStatus("正在提交自定义域申请…");
+          try {
+            var result = await apiJson("POST", "/api/account/domain-requests", { host: host });
+            if (result && result.dnsRecord && result.dnsRecord.value) {
+              local.domainRequestDns = {
+                host: (result.request && result.request.host) || host.toLowerCase(),
+                name: result.dnsRecord.name || "_hivepost." + host.toLowerCase(),
+                value: String(result.dnsRecord.value || ""),
+              };
+            }
+            hostInput.value = "";
+            await loadDomainRequests();
+            setStatus("已创建自定义域申请并生成 DNS TXT 验证记录。", "ok");
+            renderSecurityPanel();
+          } catch (error) {
+            setError(humanize(error));
+            setStatus("");
+          } finally {
+            submitBtn.disabled = false;
+          }
+        },
+      },
+      h(
+        "div",
+        { className: "field" },
+        h("label", { for: "domain-request-host", text: "域名（不含协议/路径/端口）" }),
+        hostInput
+      ),
+      h("div", { className: "actions" }, submitBtn)
+    );
+    elements.securityPanel.appendChild(requestForm);
+    if (local.domainRequestDns) {
+      var dns = local.domainRequestDns;
+      elements.securityPanel.appendChild(
+        h(
+          "div",
+          { id: "domain-request-dns", className: "notice" },
+          h("p", { text: "DNS TXT 验证记录（仅显示一次，请立即复制到 DNS 服务商）" }),
+          h("p", { id: "domain-request-dns-name" },
+            h("span", { text: "记录名：" }),
+            h("code", { className: "mono", text: dns.name || "" })
+          ),
+          h("p", { id: "domain-request-dns-value" },
+            h("span", { text: "记录值：" }),
+            h("code", { className: "mono", text: dns.value || "" })
+          ),
+          h("p", {
+            className: "hint",
+            text: "仅本次显示；离开页面后不再回显，丢失可删除申请后重新创建。",
+          }),
+          h("div", { className: "actions" },
+            h("button", {
+              type: "button",
+              id: "domain-request-dns-dismiss",
+              text: "我已保存",
+              onclick: function () {
+                local.domainRequestDns = null;
+                renderSecurityPanel();
+              },
+            })
+          )
+        )
+      );
+    }
+    elements.securityPanel.appendChild(h("h3", { id: "domain-request-list-title", text: "我的自定义域申请" }));
+    if (local.domainRequestsError) {
+      elements.securityPanel.appendChild(
+        h(
+          "p",
+          { id: "domain-request-error", className: "error", role: "alert" },
+          h("span", { text: "读取自定义域申请失败：" }),
+          h("span", { text: local.domainRequestsError })
+        )
+      );
+      return;
+    }
+    if (!local.domainRequests) {
+      elements.securityPanel.appendChild(
+        h("p", { id: "domain-request-loading", className: "hint", text: "正在读取自定义域申请…" })
+      );
+      return;
+    }
+    if (!local.domainRequests.length) {
+      elements.securityPanel.appendChild(
+        h("p", { id: "domain-request-empty", className: "hint", text: "暂无自定义域申请。" })
+      );
+      return;
+    }
+    var listBox = h("div", { id: "domain-request-list" });
+    local.domainRequests.forEach(function (item) {
+      var actions = [];
+      if (item.status === "pending") {
+        actions.push(
+          h("button", {
+            type: "button",
+            id: "domain-request-verify-" + item.id,
+            className: "btn",
+            text: "验证 DNS",
+            onclick: async function (event) {
+              if (event && event.currentTarget) event.currentTarget.disabled = true;
+              setError("");
+              setStatus("正在查询 DNS TXT 记录…");
+              try {
+                await apiJson(
+                  "POST",
+                  "/api/account/domain-requests/" + encodeURIComponent(item.id) + "/verify",
+                  {}
+                );
+                await loadDomainRequests();
+                setStatus("已验证 DNS，等待实例管理员批准。", "ok");
+              } catch (error) {
+                setError(humanize(error));
+                setStatus("");
+              }
+              renderSecurityPanel();
+            },
+          })
+        );
+      }
+      if (item.status === "pending" || item.status === "verified") {
+        actions.push(
+          h("button", {
+            type: "button",
+            id: "domain-request-cancel-" + item.id,
+            className: "btn danger",
+            text: "删除",
+            onclick: async function () {
+              if (!window.confirm("确定删除该自定义域申请？")) return;
+              setError("");
+              try {
+                await apiJson("DELETE", "/api/account/domain-requests/" + encodeURIComponent(item.id));
+                if (local.domainRequestDns && local.domainRequestDns.host === item.host) {
+                  local.domainRequestDns = null;
+                }
+                await loadDomainRequests();
+                setStatus("已删除自定义域申请。", "ok");
+              } catch (error) {
+                setError(humanize(error));
+              }
+              renderSecurityPanel();
+            },
+          })
+        );
+      }
+      listBox.appendChild(
+        h(
+          "div",
+          { className: "field domain-request-row", id: "domain-request-row-" + item.id },
+          h("p", { className: "mono", text: item.host + " · " + item.handle }),
+          h("p", { className: "hint" },
+            h("span", { text: "状态：" }),
+            h("span", { text: domainRequestStatusLabel(item.status) })
+          ),
+          item.decisionReason
+            ? h("p", { className: "hint" },
+              h("span", { text: "原因：" }),
+              h("span", { text: item.decisionReason })
+            )
+            : null,
+          actions.length ? h("div", { className: "actions" }, actions) : null
+        )
+      );
+    });
+    elements.securityPanel.appendChild(listBox);
+  }
+
   function renderSecurityPanel() {
     if (!elements.securityPanel) return;
     clearNode(elements.securityPanel);
@@ -6872,6 +7105,7 @@
     }
 
     renderPublicProfileSection();
+    renderDomainRequestsSection();
 
     // 修改口令
     elements.securityPanel.appendChild(h("h3", { text: "修改口令" }));
@@ -7272,6 +7506,7 @@
         // 受限会话（需先改密）可打开本页，但其他接口仍由服务端 403 拦截。
         if (local.restricted !== "password") {
           await loadAccountProfile();
+          await loadDomainRequests();
         }
         setStatus("已登录：" + session.username + "。", "info");
         render();

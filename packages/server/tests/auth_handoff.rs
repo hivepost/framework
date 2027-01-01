@@ -895,7 +895,7 @@ async fn host_only_handoff_issue_exchange_security_and_audit() {
         .get(0);
     assert_eq!(stale_gone, 0, "机会式清理应删除超期旧记录");
 
-    // 14) 数据库 schema 为 v16，且表中所有 code_hash 均为 64 位 hex（绝无明文）。
+    // 14) 数据库 schema 为 v17，且表中所有 code_hash 均为 64 位 hex（绝无明文）。
     let schema_version: i32 = client
         .query_one(
             "SELECT COALESCE(MAX(version), 0)::int FROM hivepost_platform.schema_migrations",
@@ -904,7 +904,7 @@ async fn host_only_handoff_issue_exchange_security_and_audit() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(schema_version, 16);
+    assert_eq!(schema_version, 17);
     let hashes: Vec<String> = client
         .query(
             "SELECT code_hash FROM hivepost_platform.auth_handoff_codes",

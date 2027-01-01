@@ -62,7 +62,7 @@
 | `bindings[].sessionScope` | string | 否 | `host-only`（默认，会话 Cookie 不带 `Domain`）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名去端口>`）。需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时默认 `host-only`，跨主机登录走一次性 code 登录交接（`POST /api/auth/handoff` → 目标主机 `POST /api/auth/handoff/exchange`，详见 [api.md](api.md) §2.1）；仅当需要父域自动共享登录态时才显式启用 `shared-parent`（且精确主机须位于规范主域名之下，控制台保存需二次确认） |
 | `bindings[].handle` | string | 否 | 仅自定义域绑定：配合精确主机 + `surface=space` + `pathPrefix=/` + `canonical=true`，把该主机只映射到指定公开 handle 的只读空间；3–32 位小写字母/数字/`-`/`_`、首尾字母数字、非保留字、每表每 handle 唯一；主机不能等于 `primaryHost`、不与其它绑定共享、不为主域名下保留子域 |
 
-- 语义与分发规则见 [api.md](api.md) §2.1，租户子域/自定义域设计约定（含租户主机登录态与 `POST /_handoff` 落地）见 [tenant-hosts.md](tenant-hosts.md) §8 与示例见 API 文档该节 JSON。主机间登录交接（`POST /api/auth/handoff`、`POST /api/auth/handoff/exchange`）只需绑定表中有精确主机绑定、规范主域名或租户主机（通配派生 `{handle}.<base>` / 自定义域，且 handle 为启用账号当前公开 handle）即可使用，不要求 `shared-parent`；一次性 code 表 `auth_handoff_codes`（迁移 16）只存 SHA-256 哈希、TTL 90s、单次消费，不进平台备份清单。登录页 CSP 在存在租户绑定时仅把绑定表租户主机来源追加到 `form-action`（无租户绑定与默认一致；公共页 CSP 不变）。
+- 语义与分发规则见 [api.md](api.md) §2.1，租户子域/自定义域设计约定（含租户主机登录态与 `POST /_handoff` 落地）见 [tenant-hosts.md](tenant-hosts.md) §8、租户自定义域自助申请（申请单 + DNS TXT 验证 + 管理员审批写入 `routes.json`）见 §9 与 [api.md](api.md) §3.9。租户自定义域审批要求当前路由来源为 `routes-file` 且绑定表已声明 `primaryHost`（否则分别返回 `409 routing.env-conflict` / `routing.not-configured` / `routing.primary-required`）。主机间登录交接（`POST /api/auth/handoff`、`POST /api/auth/handoff/exchange`）只需绑定表中有精确主机绑定、规范主域名或租户主机（通配派生 `{handle}.<base>` / 自定义域，且 handle 为启用账号当前公开 handle）即可使用，不要求 `shared-parent`；一次性 code 表 `auth_handoff_codes`（迁移 16）只存 SHA-256 哈希、TTL 90s、单次消费，不进平台备份清单。登录页 CSP 在存在租户绑定时仅把绑定表租户主机来源追加到 `form-action`（无租户绑定与默认一致；公共页 CSP 不变）。
 - 控制台「系统 → 路由与域名」可查看当前生效表与来源、编辑保存写回该文件（保存前校验、临时文件原子替换、Unix `0600`、热加载立即生效）、恢复内置默认（删除文件），并做 Host + method + path 解析预览；危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`、新增/变更/删除租户通配或自定义域 `tenant-domain`）需二次确认；保存与恢复记审计 `routing.binding.update` / `routing.binding.delete`（仅元信息，字段键含 `handle`）。`HIVEPOST_BASE_DOMAIN` 生效时该页面只读（写接口返回 `409 routing.env-conflict`）。
 - 环境变量模式（未使用站点目录）下该文件路径为 `<data-dir>/config/routes.json`。
 - 与 `HIVEPOST_BASE_DOMAIN` 互斥（同时配置启动 fail-closed）。若同时存在，请删除其一（推荐 `routes.json`）。
@@ -95,6 +95,7 @@
 | `HIVEPOST_LOG_LEVEL` | `info` | 只能是 `error` / `warn` / `info` / `debug`；其他值 fail-closed |
 | `HIVEPOST_ALLOWED_HOSTS` | 无 | 逗号分隔的额外 `Host` 请求头白名单项（小写），补充 Host 守卫的派生允许项 |
 | `HIVEPOST_BASE_DOMAIN` | 无（关闭） | `config/routes.json` 的内置便捷写法：给定规范站点主机（如 `example.com` 或带端口的 `localhost:4318`）时展开为内置绑定表（`*` 主机上 `/`、`/account`、`/workspace`、`/console` canonical 直通，`/space`、`/studio` 路径非 canonical 跳转，另加 `space.<base>` / `studio.<base>` 精确主机 canonical 绑定与 `*.base` 租户通配只读空间绑定，会话 `shared-parent`）。只接受主机名（可带 `:端口`），拒绝协议前缀、路径、凭据、IP 字面量与 IPv6；非法值启动期 fail-closed（`routing.config`）；与 `config/routes.json` 互斥。`{handle}.<base>` 租户子域与精确主机优先级见 [api.md](api.md) §2.1 与 [tenant-hosts.md](tenant-hosts.md) |
+| `HIVEPOST_DNS_RESOLVER` | 无（系统解析器） | 可选：租户自定义域 DNS TXT 验证使用的 DNS 解析器覆盖（`<ip>:<port>`，IP 字面量，仅 UDP）；未设置时使用系统解析器配置（`hickory-resolver` 读取 `/etc/resolv.conf` 或 Windows DNS 设置）。仅用于自托管内网 DNS 与测试；解析失败/超时一律按验证未通过处理（fail-closed） |
 | `HIVEPOST_COOKIE_SECURE` | 关闭 | 为会话 Cookie 强制附加 `Secure`。非回环绑定或显式开启时附加 `Secure`（要求 HTTPS 反向代理） |
 | `HIVEPOST_PLATFORM_HSM_KEY` | 自动生成 | 32 字节 hex 平台密钥；与 `data/host/platform-hsm.key` 二选一（显式优先） |
 | `HIVEPOST_PUBLISHER_REGISTRY` | 无 | 发布者信任根文件路径 |
@@ -175,7 +176,7 @@
 ## 6. 平台数据库与 schema
 
 - 连接 PostgreSQL 时自动应用待执行迁移：**带校验和与数据库锁**，已应用的迁移不会被改写；连接串要求见 §2。
-- 当前平台 schema 版本：**v16**（迁移 15 新增 `agent_conversations` 对话归属表；迁移 16 新增临时认证表 `auth_handoff_codes` 存主机间登录交接一次性 code 的 SHA-256 哈希，与 `login_challenges` 同类不进备份，平台备份表清单仍为 31 表）。schema 常量位于 `packages/server/src/platform/migrations.rs`，备份表清单随迁移演进（`BACKUP_TABLES_V15` / `BACKUP_TABLES_V16` 等）。
+- 当前平台 schema 版本：**v17**（迁移 15 新增 `agent_conversations` 对话归属表；迁移 16 新增临时认证表 `auth_handoff_codes` 存主机间登录交接一次性 code 的 SHA-256 哈希；迁移 17 新增临时工作流表 `tenant_domain_requests` 存租户自定义域申请单与 token 的 SHA-256 哈希；两者均与 `login_challenges` 同类、不进备份清单，平台备份表清单仍为 31 表）。schema 常量位于 `packages/server/src/platform/migrations.rs`，备份表清单随迁移演进（`BACKUP_TABLES_V15` / `BACKUP_TABLES_V16` / `BACKUP_TABLES_V17` 等）。
 - 降级保护：站点数据 schema 或版本高于当前程序时启动 fail-closed（`site.state-ahead` / `site.version-ahead`）。
 - 应用库禁止使用 PostgreSQL 超级用户角色；迁移、备份、恢复都在非超级用户应用角色下完成。
 

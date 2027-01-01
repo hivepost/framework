@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 16;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 17;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -1045,6 +1045,33 @@ CREATE INDEX auth_handoff_codes_expires_idx
     ON hivepost_platform.auth_handoff_codes (expires_at);
 "#;
 
+/// 迁移 17：租户自定义域申请单（成员申请 + DNS TXT 验证 + 实例管理员审批后才写入 `config/routes.json`）。
+/// 只存验证 token 的 SHA-256 哈希（绝不明文）；临时工作流表不进平台备份清单（备份仍 31 表），
+/// 不启用工作区 RLS。同一 host 的非终态/已通过申请唯一（部分唯一索引）。
+const MIGRATION_0017_SQL: &str = r#"
+CREATE TABLE hivepost_platform.tenant_domain_requests (
+    id TEXT PRIMARY KEY CHECK (length(id) BETWEEN 1 AND 64),
+    account_id TEXT NOT NULL REFERENCES hivepost_platform.accounts(id) ON DELETE CASCADE,
+    handle TEXT NOT NULL CHECK (length(handle) BETWEEN 1 AND 64),
+    host TEXT NOT NULL CHECK (length(host) BETWEEN 3 AND 253),
+    status TEXT NOT NULL CHECK (status IN ('pending','verified','approved','rejected')),
+    token_hash TEXT NOT NULL CHECK (token_hash ~ '^[0-9a-f]{64}$'),
+    verified_at TIMESTAMPTZ,
+    decided_at TIMESTAMPTZ,
+    decided_by TEXT REFERENCES hivepost_platform.accounts(id),
+    decision_reason TEXT CHECK (decision_reason IS NULL OR length(decision_reason) <= 500),
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (verified_at IS NULL OR status IN ('verified','approved','rejected')),
+    CHECK (status NOT IN ('verified','approved') OR verified_at IS NOT NULL),
+    CHECK (status NOT IN ('approved','rejected') OR decided_at IS NOT NULL)
+);
+CREATE UNIQUE INDEX tenant_domain_requests_active_host_idx
+    ON hivepost_platform.tenant_domain_requests (host)
+    WHERE status IN ('pending','verified','approved');
+CREATE INDEX tenant_domain_requests_account_idx
+    ON hivepost_platform.tenant_domain_requests (account_id, created_at DESC);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1125,6 +1152,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 16,
         name: "platform_auth_handoff_codes",
         sql: MIGRATION_0016_SQL,
+    },
+    Migration {
+        version: 17,
+        name: "platform_tenant_domain_requests",
+        sql: MIGRATION_0017_SQL,
     },
 ];
 

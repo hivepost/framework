@@ -987,7 +987,7 @@ async fn sap_10_full_backup_v3_apps_verify_tamper_restore_rls_and_secret_scan() 
     ]);
     assert_eq!(report["manifest"]["format"], "hivepost-server-backup");
     assert_eq!(report["manifest"]["formatVersion"], 5);
-    assert_eq!(report["manifest"]["platform"]["schemaVersion"], 16);
+    assert_eq!(report["manifest"]["platform"]["schemaVersion"], 17);
     assert_eq!(report["manifest"]["includes"]["appData"], true);
     assert_eq!(report["manifest"]["includes"]["appPackages"], true);
     assert_eq!(report["manifest"]["appData"]["file"], "app-data.enc");
@@ -1016,7 +1016,7 @@ async fn sap_10_full_backup_v3_apps_verify_tamper_restore_rls_and_secret_scan() 
         password_file.to_str().unwrap(),
     ]);
     assert_eq!(verify["formatVersion"], 5);
-    assert_eq!(verify["platform"]["schemaVersion"], 16);
+    assert_eq!(verify["platform"]["schemaVersion"], 17);
     assert_eq!(verify["platform"]["tables"]["server_apps"], 1);
     assert_eq!(verify["platform"]["tables"]["server_apps"], 1);
     assert_eq!(verify["platform"]["includes"]["appData"], true);
@@ -1094,7 +1094,7 @@ async fn sap_10_full_backup_v3_apps_verify_tamper_restore_rls_and_secret_scan() 
         registry_out.to_str().unwrap(),
     ]);
     assert_eq!(restore["formatVersion"], 5);
-    assert_eq!(restore["platform"]["schemaVersion"], 16);
+    assert_eq!(restore["platform"]["schemaVersion"], 17);
     assert_eq!(restore["platform"]["tables"]["server_apps"], 1);
     assert_eq!(restore["platform"]["tables"]["workspace_apps"], 1);
     assert_eq!(restore["platform"]["tables"]["server_app_migrations"], 1);
@@ -1314,7 +1314,7 @@ async fn sap_10_single_workspace_restore_apps_filters_and_is_atomic() {
         target_db.app_url(),
     ]);
     assert_eq!(report["workspaceId"], ALPHA);
-    assert_eq!(report["schemaVersion"], 16);
+    assert_eq!(report["schemaVersion"], 17);
     assert_eq!(report["appsRestored"], 1);
     assert_eq!(report["tables"]["workspace_apps"], 1);
     assert_eq!(report["tables"]["server_apps"], 1);

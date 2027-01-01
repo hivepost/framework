@@ -129,3 +129,29 @@
 **测试**
 
 - `tests/tenant_handoff.rs`（真实 PostgreSQL 17 + 站点进程）：租户目标签发（端口/大小写规范化、当前 handle 校验、旧 handle/停用/保留字/未绑定/非法输入统一文案）、租户目标 `nextPath` 规则与精确主机白名单、租户主机 API 兑换与失败矩阵（过期/已用/主机不符/伪造/空/停用/受限/TOTP pending）、并发双花仅一次、`POST /_handoff`（303 + host-only Cookie + no-store；失败通用 401 不回显 code；主域名 404；GET 405）、访客登录入口与主域名登录页模板/CSP 断言、`/api/auth/me` 404 与其它写 405、维护模式 503、审计仅元信息；`routing.rs` / `web.rs` / `public_site.rs` 单测补充目标/落地路由/CSP/表单解析；`node --check` 校验 `login.js`/`i18n.js`。
+
+## 9. 租户自定义域自助申请（v1：申请单 + DNS TXT 验证 + 管理员审批）
+
+**目标**：成员可自助提交自定义域申请（受配额与 host 校验约束），通过 DNS TXT 证明域名所有权，再由实例管理员审批后由管理员侧写入 `config/routes.json` 的精确租户绑定 `{ id: "tenant-domain-<requestId>", host, pathPrefix: "/", surface: "space", canonical: true, handle }`，热加载后按既有租户只读空间主机语义生效。接口与错误码见 [api.md](api.md) §3.9。
+
+**流程**
+
+1. **申请**（成员，`/api/account/domain-requests`）：提交 `{ host }`；服务端规范化并校验纯主机名（小写、无协议/路径/端口/通配/IP/单 label，且不等于/不位于规范主域名之下、不等于任何现有精确主机绑定）；要求账号当前公开 handle 是合法非保留租户 label；每账号最多 5 条活跃（`pending/verified/approved`）申请、同一 host 活跃申请唯一；创建成功后生成随机 token，**明文只在本次 `201` 响应 `dnsRecord.value` 回显一次**，数据库仅存 `token_hash = sha256(token)`；列表/验证/审批/拒绝响应与审计均不回显 token 或哈希。
+2. **DNS TXT 验证**（成员，`POST .../{id}/verify`）：真实 DNS 查询 `_hivepost.<host>` 的 TXT 记录（5 秒超时、至少重试 1 次；多段字符字符串拼接、去空白与首尾引号；对候选值计算 SHA-256 与库中 `token_hash` 常量时间比较）；命中置 `verified` + `verified_at`，未命中/无记录/解析失败/超时一律 `409 tenant-domain.verify-pending`（不泄露记录值，fail-closed）；`verified` 重复调用幂等返回；每账号每 60 秒最多 10 次（超出 `429 tenant-domain.rate-limit`）。默认使用系统 DNS 解析器，自托管内网 DNS 可用 `HIVEPOST_DNS_RESOLVER=<ip:port>` 覆盖（仅 UDP，仍然解析不到即未通过）。
+3. **管理员审批**（实例管理员，`/api/console/routing/domain-requests/{id}/approve`）：仅 `verified` 可批准（`pending` → `409 tenant-domain.not-verified`）；前置校验 fail-closed：路由来源必须为 `routes-file`（`HIVEPOST_BASE_DOMAIN` 生效 `409 routing.env-conflict`；未落盘内置默认 `409 routing.not-configured`）、当前表有确定 `primaryHost`（否则 `409 routing.primary-required`）、申请人账号仍启用且当前公开 handle 仍为合法租户 label（否则 `409 tenant-domain.handle-invalid`，使用当前 handle 生成绑定）、host 不与现有绑定/主域名/通配 base 冲突且整表通过 `RoutingTable::from_json`（否则 `409 tenant-domain.host-conflict`，不写盘、状态不变）。批准在事务内以 `FOR UPDATE` 锁定申请行（并发审批只成功一次），复用路由控制台共享写盘入口（`write_routing_table`：原子写 + Unix `0600` + 热加载）追加精确绑定，再置 `approved`；审计 `tenant.domain.approve` 并复用 `routing.binding.update` 元信息（`via: "tenant-domain-approval"`）。
+4. **热生效**：新主机立刻按既有租户主机语义工作（`GET /` → `/space/{handle}`、`/feed.xml`、canonical/RSS/站点地图指向该自定义域、写 `405`、`/api/*` `404` 仅保留既有 handoff 最小路径、主域名 `/space/{handle}` 302 到自定义域），不新增任何解析特例。
+5. **拒绝/取消**：管理员可拒绝 `pending`/`verified` 申请并记录可选原因（≤ 500 字，去控制字符）；成员可删除自己 `pending`/`verified` 申请释放 host；`approved`/`rejected` 终态不可取消/拒绝，拒绝后同 host 可重新申请。
+
+**明确不做（v1）**
+
+- 验证通过不自动生效（必须管理员批准后才写路由）；不按需 ACME/自动签发证书；不开放租户自助直写 `routes.json`；不做租户子子域（`*.shop.example.com`）；不接受 IP 字面量/带端口域名；不做反向登录交接。
+
+**「验证即生效」留待后续的条件**
+
+- 需要配套的能力：按需 TLS/ACME 签发与续期、单域/账号配额与滥用防护、悬空域（账号停用/handle 变更）自动回收与冷却期、域名争议与人工复核流；这些落地前维持「管理员审批后才写入 `routes.json`」。
+
+**已知限制**
+
+- 已批准并写入 `routes.json` 的绑定不会随 handle 改名或账号停用自动回收或改写 `handle`；需要撤销/更换时由管理员在控制台「系统 → 路由与域名」删除或替换该绑定（删除/更换租户绑定会触发危险变更二次确认）。
+- 审批前需运维自行把该域名 DNS（`A`/`AAAA`/`CNAME`）指向反代并准备 TLS 证书；DNS 验证使用 TXT `_hivepost.<host>`；审批不校验 A/AAAA 记录是否存在。
+- 测试：`tests/tenant_domains.rs`（真实 PG 17 + 站点进程 + 本地 UDP 假 DNS 应答器）覆盖迁移 16→17、成员鉴权/CSRF、创建与哈希存储、host 校验矩阵、handle 要求、配额/冲突、DNS 匹配/错值/无记录/畸形应答/超时/重复幂等/限流、审批写盘与热加载、前置条件（env/内置默认/无 primaryHost/handle 失效/停用/等待期冲突）、拒绝/取消、并发审批仅一次与审计元信息。

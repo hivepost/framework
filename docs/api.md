@@ -144,6 +144,9 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | 方法 | 路径 | 说明 |
 |---|---|---|
 | `GET/POST` | `/api/account/profile` | 公开资料：自定义 handle（保留字/大小写不敏感唯一/旧 handle 历史 302）、显示名称、简介、头像 |
+| `GET/POST` | `/api/account/domain-requests` | 租户自定义域申请（本人）：`GET` 列出本人申请（`{ requests: [...] }`，永不回显 token/哈希）；`POST { host }` 创建申请，返回 `201 { request, dnsRecord: { type: "TXT", name: "_hivepost.<host>", value: "<token>" } }`（`value` 仅本次回显，库中只存 SHA-256 哈希） |
+| `POST` | `/api/account/domain-requests/{id}/verify` | 触发真实 DNS TXT 验证（`_hivepost.<host>`，匹配即 `verified`）；已 `verified` 重复调用幂等返回；未命中 `409 tenant-domain.verify-pending`（不泄露记录值）；每账号 60 秒最多 10 次，超出 `429 tenant-domain.rate-limit` |
+| `DELETE` | `/api/account/domain-requests/{id}` | 删除本人 `pending`/`verified` 申请并释放 host；`approved`/`rejected` 返回 `409 tenant-domain.not-cancellable`；他人/不存在统一 `404 tenant-domain.not-found` |
 | `GET` | `/api/account/privacy/export` | 自助导出 ZIP（`account.json` / `workspaces.json` / `content.json` / `media.json` / `activity.json` + 清单摘要；不含密钥与令牌） |
 | `GET/POST` | `/api/account/root`、`/api/account/devices*` | 账号根与设备（端到端工作区凭据；未登记时 `GET /api/account/root` 返回 404，是页面跳过初始化分支的正常约定） |
 
@@ -187,6 +190,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | 升级与更新 | `/api/console/updates`、`.../badge`、`.../check`、`.../settings`、`.../extensions*`、`.../upgrade/{prepare,abort,stage,unpack,apply,switch}`、`.../rollback-points*` | 更新检查、扩展更新、升级事务各阶段、回滚点创建/校验/恢复/删除 |
 | 备份与恢复 | `/api/console/backups*`（含 `{name}/download|verify`）、`/api/console/backup-retention`、`/api/console/backup-retention/{preview,cleanup}` | 备份列表/创建/下载/删除、备份校验、保留策略与清理 |
 | 任务、事件、提醒 | `/api/console/tasks`、`/api/console/events`、`/api/console/events/publish`、`/api/console/notices/{id}/read`、`/api/console/notices/read-all` | 内置任务与到期状态、事件目录/发布/最近事件、站内系统提醒 |
+| 自定义域申请 | `GET /api/console/routing/domain-requests`、`POST /api/console/routing/domain-requests/{id}/approve`、`POST /api/console/routing/domain-requests/{id}/reject` | 列出申请（默认仅 `pending`/`verified`，`?status=all` 含终态；字段不含 token/token_hash）；批准 `verified` 申请（复用路由控制台同一写盘/热加载流程，向 `config/routes.json` 追加 `{ id: "tenant-domain-<requestId>", host, pathPrefix: "/", surface: "space", canonical: true, handle }`）；拒绝（可选 `{ reason? }` ≤ 500 字去控制字符）；仅实例管理员 + CSRF；审计 `tenant.domain.approve` / `tenant.domain.reject` 仅元信息 |
 | 健康与审计 | `GET /api/console/health`、`GET /api/console/audit` | 五项站点健康检查、实例/工作区审计分页查询 |
 | 集成 | `/api/console/integrations/tokens*`、`/api/console/integrations/webhooks*` | API Token 与 Webhook 管理 |
 
@@ -211,5 +215,28 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 |---|---|---|
 | `GET /readyz` | 无 | 就绪探针：数据库与数据目录检查 |
 | `GET /metrics` | 回环免令牌，非回环 Bearer `HIVEPOST_METRICS_TOKEN` | Prometheus 文本格式低基数指标（HTTP 请求/延迟、登录失败/锁定、备份状态、构建信息等），不采集请求体、查询串、Cookie、令牌或用户/工作区标识 |
+
+### 3.9 租户自定义域申请（v1：申请单 + DNS TXT 验证 + 管理员审批）
+
+设计约定见 [tenant-hosts.md](tenant-hosts.md) §9。所有接口在 `protected_guard` 内（登录态；写请求必须带 `X-Hivepost-CSRF`），错误统一 `{ code, error }` 且 `Cache-Control: no-store`；成员接口按当前账号隔离，管理员接口仅实例管理员（`/api/console/*` 非管理员 `403 console.forbidden`）。**验证通过不会自动生效**：必须管理员批准后才写入 `config/routes.json` 并热加载；`routes.json` 仍是唯一路由真相源，不引入 DB 解析叠加层。
+
+**状态机**：`pending` →（DNS TXT 命中）`verified` →（管理员批准）`approved`；`pending`/`verified` →（管理员拒绝）`rejected`（记录 `decided_at/decided_by/decision_reason`）；`pending`/`verified` 可被本人删除（行删除、释放 host）；`approved`/`rejected` 终态不可取消/拒绝/再批准，同一 host 仅在非终态/已通过时唯一（`rejected` 后可重新申请）。
+
+**成员接口（`/api/account/domain-requests`）**
+
+- `GET /api/account/domain-requests` → `200 { requests: [{ id, host, status, handle, createdAtMs, verifiedAtMs, decidedAtMs, decisionReason, record? }] }`；`record` 仅 `pending`/`verified` 时含 `{ type: "TXT", name: "_hivepost.<host>" }`（**不含 value**）。任何列表/验证响应不回显 token 或 `token_hash`。
+- `POST /api/account/domain-requests`，请求体 `{ host }`（`deny_unknown_fields`）：host 小写规范化（纯主机名、至少两个 label、总长 ≤ 253、每 label 1–63 位 `[a-z0-9-]` 且首尾非 `-`；拒绝协议/路径/端口/空白/控制字符/`*`/尾点/IP 字面量/单 label，拒绝等于或位于规范主域名之下、拒绝等于现有精确主机绑定）；账号当前公开 handle 必须为合法非保留租户 label；每账号最多 **5** 条 `pending/verified/approved` 申请；同 host 活跃申请唯一。成功 `201 { request, dnsRecord: { type: "TXT", name: "_hivepost.<host>", value: "<token>" } }`（`token` 为 ≥ 32 字节随机 hex，仅此一次回显；DB 只存 `token_hash = sha256(token)`）。错误：`400 tenant-domain.invalid`（请求体非法）、`400 tenant-domain.host-invalid`（格式/主域名/现有绑定冲突，统一文案不细分）、`409 tenant-domain.handle-required`、`409 tenant-domain.conflict`、`429 tenant-domain.quota`。
+- `POST /api/account/domain-requests/{id}/verify`（请求体 `{}`）：仅本人 `pending`/`verified`（`verified` 幂等直接返回当前）；真实 DNS TXT 查询 `_hivepost.<host>`（5 秒超时、至少重试 1 次；多段字符字符串拼接、去空白/首尾引号；候选值 `sha256` 与库中 `token_hash` 常量时间比较；解析失败/无记录/超时一律未通过，fail-closed），未命中 `409 tenant-domain.verify-pending`（不泄露记录值或期望值）；命中置 `verified` + `verified_at=now()`；每账号 60 秒最多 10 次，超出 `429 tenant-domain.rate-limit`；他人/不存在 `404 tenant-domain.not-found`；`approved`/`rejected` `409 tenant-domain.invalid-state`。
+- `DELETE /api/account/domain-requests/{id}`：仅本人 `pending`/`verified` 可删，成功 `200 { ok: true }`；`404 tenant-domain.not-found`；终态 `409 tenant-domain.not-cancellable`。
+
+**管理员接口（`/api/console/routing/domain-requests`，实例管理员 + CSRF）**
+
+- `GET /api/console/routing/domain-requests[?status=all]` → `200 { requests: [{ id, host, handle, accountId, username, status, createdAtMs, verifiedAtMs, decidedAtMs, decisionReason }] }`（默认仅 `pending`/`verified`，`status=all` 含终态；其它值 `400 tenant-domain.query`；绝不返回 token/token_hash）。
+- `POST /api/console/routing/domain-requests/{id}/approve`（`{}`）：仅 `verified` 可批准（`pending` → `409 tenant-domain.not-verified`；其它终态 → `409 tenant-domain.invalid-state`；不存在 → `404 tenant-domain.not-found`）。前置校验（全部 fail-closed，失败不改 `routes.json` 与申请状态）：路由来源必须为 `routes-file`（`HIVEPOST_BASE_DOMAIN` → `409 routing.env-conflict`；内置默认未落盘 → `409 routing.not-configured`）、当前表必须有 `primaryHost`（否则 `409 routing.primary-required`）、申请人账号仍 `active` 且当前公开 handle 仍为合法租户 label（否则 `409 tenant-domain.handle-invalid`，绑定使用当前 handle）、host 不与现有绑定/主域名/通配 base 冲突且整表通过 `RoutingTable::from_json`（否则 `409 tenant-domain.host-conflict`）。成功时在事务内锁定申请行（`FOR UPDATE`，并发审批只成功一次），复用路由控制台共享写盘入口给 `config/routes.json` 追加 `{ id: "tenant-domain-<requestId>", host, pathPrefix: "/", surface: "space", canonical: true, handle }`（校验/原子写 Unix `0600`/热加载），再置 `status='approved'`、`decided_at`、`decided_by`，返回 `200 { request, bindingId, routing }`；审计 `tenant.domain.approve`（`accountId`、`host`、`handle`、`requestId`、`bindingId`）并复用 `routing.binding.update` 元信息（`via: "tenant-domain-approval"`、`dangerousKinds: ["tenant-domain"]`，不落整表）。
+- `POST /api/console/routing/domain-requests/{id}/reject`，请求体 `{ reason? }`（`deny_unknown_fields`，去控制字符后 ≤ 500 字，超长 `400 tenant-domain.reason`）：仅 `pending`/`verified` 可拒绝，成功 `200 { request }`（`status='rejected'`、`decision_reason` 落库）；不存在 `404 tenant-domain.not-found`；终态 `409 tenant-domain.invalid-state`；审计 `tenant.domain.reject`（含 `host`、`requestId`、`hasReason`）。
+
+**审计动作**：`tenant.domain.request`（`accountId`、`host`、`requestId`）、`tenant.domain.verify`（成功 `reason=matched` / 失败 `reason=failed|rate-limit`）、`tenant.domain.approve`、`tenant.domain.reject`、`tenant.domain.cancel`；均为实例审计元信息，绝不记录明文 token 或 `token_hash`。
+
+**已知限制**：已批准并写入 `routes.json` 的绑定不会随 handle 改名或账号停用自动回收/更新；撤销方式是由管理员在「系统 → 路由与域名」删除或替换该绑定。HivePost 不做验证即生效与自动 TLS 签发，上线前需自行配置该域名的 DNS A/AAAA/CNAME 与证书（见 [deployment.md](deployment.md) §3.1.1）。
 
 工作区端到端加密相关接口（`/api/workspaces*`、`/api/vault*`、`/api/plugins*`、`/api/facts`、`/api/actions*`、`/api/jobs*` 等）属于 `/workspace` 内的普通工作区与保险柜运行时，按工作区成员角色与设备签名校验，详见 README「工作区与保险柜」与 `packages/server/src/platform/workspace*.rs`。

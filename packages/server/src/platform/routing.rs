@@ -669,6 +669,40 @@ impl RoutingTable {
         Err("目标主机未在当前路由绑定表中绑定".to_string())
     }
 
+    /// 自定义域申请 host 是否与当前绑定表冲突：等于或位于规范主域名之下、等于任何现有精确主机绑定
+    ///（去端口比较）、或等于/位于通配租户 base 之下。纯内存判断，不查库。
+    pub fn domain_request_host_conflicts(&self, host: &str) -> bool {
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if let Some(primary_host) = self
+            .primary_authority
+            .as_deref()
+            .and_then(|authority| parse_host_authority(authority).ok())
+            .map(|(_, host)| host)
+        {
+            if host == primary_host || host.ends_with(&format!(".{primary_host}")) {
+                return true;
+            }
+        }
+        for binding in &self.bindings {
+            match &binding.host {
+                HostSpec::Exact(exact) => {
+                    let exact_host = exact.split(':').next().unwrap_or(exact);
+                    if exact_host == host {
+                        return true;
+                    }
+                }
+                HostSpec::Wildcard { base_authority, .. } => {
+                    let base_host = base_authority.split(':').next().unwrap_or(base_authority);
+                    if host == base_host || host.ends_with(&format!(".{base_host}")) {
+                        return true;
+                    }
+                }
+                HostSpec::Any => {}
+            }
+        }
+        false
+    }
+
     /// 主域名登录页跨源表单提交（`POST /_handoff`）允许的 `form-action` 来源：
     /// 仅绑定表中的租户主机（自定义域精确主机与通配 `*.base`），供登录页 CSP 精确放行。
     pub fn tenant_form_action_sources(&self, scheme: &str) -> Vec<String> {
@@ -1321,6 +1355,64 @@ fn valid_tenant_label(label: &str) -> bool {
     (MIN_HANDLE_LEN..=MAX_HANDLE_LEN).contains(&label.len())
         && valid_dns_label(label)
         && !is_reserved_tenant_label(label)
+}
+
+/// 公开只读判定：handle 是否可作为租户子域/自定义域映射的当前公开 handle
+///（3–32 位小写 DNS label、非保留字，与通配租户 label 同口径）。
+pub fn valid_tenant_handle(handle: &str) -> bool {
+    valid_tenant_label(handle)
+}
+
+/// 租户自定义域申请 host 规范化与格式校验（fail-closed）：
+/// 纯主机名（ASCII，小写化后保存）：至少两个 label、总长 ≤ 253、每 label 1–63 位 `[a-z0-9-]`
+/// 且不以 `-` 开头/结尾；拒绝协议、路径、端口、空白/控制字符、`*`、尾点/空 label、IP 字面量
+///（v4 无字母/全数字、v6 含冒号）、单 label（如 `localhost`）与下划线等非 DNS label 字符。
+pub fn normalize_domain_request_host(raw: &str) -> Result<String, String> {
+    if raw.is_empty() || raw.len() > MAX_HOST_LEN {
+        return Err("域名长度需在 1–253 个字符之间".to_string());
+    }
+    if raw.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err("域名不能包含空白或控制字符".to_string());
+    }
+    if raw.contains("://")
+        || raw.contains('/')
+        || raw.contains('\\')
+        || raw.contains('?')
+        || raw.contains('#')
+        || raw.contains('@')
+        || raw.contains('*')
+        || raw.contains(':')
+    {
+        return Err("只接受纯主机名（不含协议、端口、路径、通配符或凭据）".to_string());
+    }
+    let lower = raw.to_ascii_lowercase();
+    if lower.starts_with('.') || lower.ends_with('.') {
+        return Err("域名不能以点号开头或结尾".to_string());
+    }
+    let labels: Vec<&str> = lower.split('.').collect();
+    if labels.len() < 2 {
+        return Err("域名至少需要两个 label（如 shop.example.com）".to_string());
+    }
+    let mut has_alpha = false;
+    for label in &labels {
+        if label.is_empty() || label.len() > 63 {
+            return Err("域名 label 长度不合法".to_string());
+        }
+        if label.starts_with('-') || label.ends_with('-') {
+            return Err("域名 label 不能以连字符开头或结尾".to_string());
+        }
+        for byte in label.bytes() {
+            if byte.is_ascii_lowercase() {
+                has_alpha = true;
+            } else if !byte.is_ascii_digit() && byte != b'-' {
+                return Err("域名只允许 ASCII 字母、数字、连字符与点号".to_string());
+            }
+        }
+    }
+    if !has_alpha {
+        return Err("域名不能是 IP 地址字面量".to_string());
+    }
+    Ok(lower)
 }
 
 /// 自定义域绑定的 handle 校验：3–32 位小写公开 handle（字母/数字/`-`/`_`，首尾字母数字），非保留字。
@@ -3064,6 +3156,43 @@ mod tests {
                 "http://alice.example.org".to_string()
             ]
         );
+        // 切片 ⑤：自定义域申请 host 规范化/冲突判定与租户 handle 判定。
+        assert_eq!(
+            normalize_domain_request_host("SHOP.Example.COM"),
+            Ok("shop.example.com".to_string())
+        );
+        assert_eq!(
+            normalize_domain_request_host("shop.example.com"),
+            Ok("shop.example.com".to_string())
+        );
+        for invalid in [
+            "https://shop.example.com",
+            "shop.example.com:443",
+            "shop.example.com/path",
+            "*.example.com",
+            "127.0.0.1",
+            "localhost",
+            "single",
+            "-bad.example.com",
+            "bad-.example.com",
+            "bad_shop.example.com",
+            "shop.example.com.",
+            "shop..example.com",
+            "123.456",
+            "",
+        ] {
+            assert!(normalize_domain_request_host(invalid).is_err(), "{invalid}");
+        }
+        assert!(table.domain_request_host_conflicts("example.test"));
+        assert!(table.domain_request_host_conflicts("www.example.test"));
+        assert!(table.domain_request_host_conflicts("studio.example.test"));
+        assert!(table.domain_request_host_conflicts("bob.example.test"));
+        assert!(table.domain_request_host_conflicts("alice.example.org"));
+        assert!(!table.domain_request_host_conflicts("shop.example.org"));
+        assert!(valid_tenant_handle("alice"));
+        assert!(!valid_tenant_handle("alice_x"));
+        assert!(!valid_tenant_handle("www"));
+        assert!(!valid_tenant_handle("ab"));
         assert_eq!(
             table.with_tenant_form_action(
                 "default-src 'self'; script-src 'self'; form-action 'self'",

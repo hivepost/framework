@@ -45,6 +45,7 @@ pub mod routing_console;
 pub mod site_backup;
 pub mod smtp;
 pub mod tasks;
+pub mod tenant_domains;
 pub mod totp;
 pub mod updates;
 pub mod web;

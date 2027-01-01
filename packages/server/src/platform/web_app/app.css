@@ -701,3 +701,22 @@ button {
     max-height: 240px;
   }
 }
+
+.domain-request-row {
+  margin-top: 10px;
+  padding: 12px 14px;
+  border: 1px solid var(--border);
+  border-radius: 10px;
+}
+
+.domain-request-row:first-child {
+  margin-top: 0;
+}
+
+.domain-request-row p {
+  margin: 0 0 6px;
+}
+
+.domain-request-row .actions {
+  margin-top: 8px;
+}

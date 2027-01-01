@@ -623,7 +623,7 @@ async fn media_library_variants_content_and_backup_roundtrip() {
     );
     assert_eq!(status, 200, "校验备份失败：{body}");
     let verified = json_body(&body);
-    assert_eq!(verified["report"]["platform"]["schemaVersion"], 16);
+    assert_eq!(verified["report"]["platform"]["schemaVersion"], 17);
     assert_eq!(
         verified["report"]["platform"]["tables"]["media_assets"], 1,
         "{body}"

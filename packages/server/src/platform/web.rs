@@ -392,6 +392,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::workspace::routes())
         .merge(super::privacy::routes())
         .merge(super::profile::routes())
+        .merge(super::tenant_domains::routes())
         .merge(super::console::routes())
         .merge(super::routing_console::routes())
         .merge(super::content::console_routes())
@@ -2880,6 +2881,9 @@ mod tests {
         assert!(APP_JS.contains("profile-avatar-upload"));
         assert!(APP_JS.contains("renderPublicProfileSection"));
         assert!(APP_JS.contains("publicHandle"));
+        assert!(APP_JS.contains("/api/account/domain-requests"));
+        assert!(APP_JS.contains("domain-request-form"));
+        assert!(APP_JS.contains("domain-request-dns"));
 
         // 创作台页面壳与资源分离：登录后成员/管理员共用，含严格 CSP 外置资源。
         let studio = assets.render_studio_page("我的站点", "member", false);
@@ -3242,6 +3246,11 @@ mod tests {
             "routingPreviewHost",
             "routing-preview-result",
             "routing-binding-row",
+            "/api/console/routing/domain-requests",
+            "viewRoutingDomainRequests",
+            "approveRoutingDomainRequest",
+            "rejectRoutingDomainRequest",
+            "routing-domain-requests-card",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -3344,6 +3353,9 @@ mod tests {
             "'预览解析': 'Preview resolution'",
             "'路由绑定已保存并热加载生效': 'Route bindings saved and hot-reloaded'",
             "'删除或更换 canonical 绑定（该业务面规范入口会改变）': 'Remove or replace a canonical binding (the surface canonical entry changes)'",
+            "'自定义域名': 'Custom domain'",
+            "'批准自定义域申请': 'Approve custom domain request'",
+            "'拒绝自定义域申请': 'Reject custom domain request'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

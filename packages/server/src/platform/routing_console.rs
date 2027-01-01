@@ -9,7 +9,7 @@
 
 use super::auth::PlatformSession;
 use super::logging::RequestContext;
-use super::routing::{HostAction, RoutingSource, RoutingTableView, BASE_DOMAIN_ENV};
+use super::routing::{HostAction, RoutingSource, RoutingTable, RoutingTableView, BASE_DOMAIN_ENV};
 use super::web::PlatformWebState;
 use super::workspace::json_error;
 use axum::extract::State;
@@ -52,7 +52,7 @@ fn env_lock_error() -> Response {
     )
 }
 
-fn routing_view(state: &PlatformWebState) -> Value {
+pub(crate) fn routing_view(state: &PlatformWebState) -> Value {
     // 先取当前表触发热加载检查，确保 last_error 反映最新文件状态。
     let table = state.routing.current();
     let source = state.routing.source();
@@ -118,7 +118,7 @@ fn table_input_text(request: &RoutingSaveRequest) -> String {
 }
 
 /// 绑定表变更元信息（只记数量与字段键，不记整表）：控制台保存与恢复默认共用。
-fn diff_metadata(old: &RoutingTableView, next: &RoutingTableView) -> Value {
+pub(crate) fn diff_metadata(old: &RoutingTableView, next: &RoutingTableView) -> Value {
     let mut changed_fields: Vec<&'static str> = Vec::new();
     if old.primary_host != next.primary_host {
         changed_fields.push("primaryHost");
@@ -244,20 +244,56 @@ async fn routing_save(
         )
             .into_response();
     }
-    let raw_output = match next_table.to_json_text() {
-        Ok(text) => text,
-        Err(message) => {
-            return json_error(StatusCode::INTERNAL_SERVER_ERROR, "routing.io", message)
-        }
-    };
-    if let Err(message) = state.routing.write_table(&next_table, &raw_output) {
+    if let Err(message) = write_routing_table(&state, &next_table) {
         return json_error(StatusCode::INTERNAL_SERVER_ERROR, "routing.io", message);
     }
     let old_view = old_table.to_view();
     let new_view = next_table.to_view();
-    let mut metadata = diff_metadata(&old_view, &new_view);
+    record_routing_change_audit(
+        &state,
+        &session,
+        &request_ctx,
+        &old_view,
+        &new_view,
+        &dangers,
+        request.confirm_dangerous,
+        None,
+    )
+    .await;
+    Json(routing_view(&state)).into_response()
+}
+
+/// 共享写盘入口：序列化绑定表并原子写入 `config/routes.json` + 更新缓存热加载。
+/// 控制台保存与租户自定义域审批共同调用（审批在事务内完成校验后写入同一文件）。
+pub(crate) fn write_routing_table(
+    state: &PlatformWebState,
+    table: &RoutingTable,
+) -> Result<(), String> {
+    let raw_output = table.to_json_text()?;
+    state.routing.write_table(table, &raw_output)
+}
+
+/// 共享审计入口：`routing.binding.update`（元信息 diff）+ 有删除时 `routing.binding.delete`。
+/// 控制台保存、恢复默认与租户自定义域审批共用；`extra` 仅允许合并额外元信息字段（不落整表）。
+#[allow(clippy::too_many_arguments)]
+pub(crate) async fn record_routing_change_audit(
+    state: &PlatformWebState,
+    session: &PlatformSession,
+    request_ctx: &RequestContext,
+    old_view: &RoutingTableView,
+    new_view: &RoutingTableView,
+    dangers: &[&'static str],
+    confirm_dangerous: bool,
+    extra: Option<Map<String, Value>>,
+) -> Value {
+    let mut metadata = diff_metadata(old_view, new_view);
     metadata["dangerousKinds"] = json!(dangers);
-    metadata["confirmDangerous"] = json!(request.confirm_dangerous);
+    metadata["confirmDangerous"] = json!(confirm_dangerous);
+    if let (Some(extra), Some(object)) = (extra, metadata.as_object_mut()) {
+        for (key, value) in extra {
+            object.insert(key, value);
+        }
+    }
     let removed = metadata["removedCount"].as_u64().unwrap_or(0);
     state
         .auth
@@ -294,7 +330,7 @@ async fn routing_save(
             )
             .await;
     }
-    Json(routing_view(&state)).into_response()
+    metadata
 }
 
 async fn routing_reset(

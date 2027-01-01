@@ -124,6 +124,8 @@
     integrationReveal: null,
     routing: null,
     routingError: '',
+    routingDomainRequests: null,
+    routingDomainRequestsError: '',
     routingDraft: null,
     routingPreviewHost: '',
     routingPreviewMethod: 'GET',
@@ -481,7 +483,15 @@
     ]);
     state.integrations = { tokens: results[0], webhooks: results[1] };
   }
-  async function loadRouting() { state.routing = await api('GET', '/api/console/routing'); }
+  async function loadRouting() {
+    var results = await Promise.all([
+      api('GET', '/api/console/routing'),
+      api('GET', '/api/console/routing/domain-requests')
+    ]);
+    state.routing = results[0];
+    state.routingDomainRequests = (results[1] && results[1].requests) || [];
+    state.routingDomainRequestsError = '';
+  }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
     params.set('limit', '50');
@@ -3135,6 +3145,153 @@
     render();
   }
 
+  function routingDomainStatusLabel(status) {
+    if (status === 'pending') return '待验证';
+    if (status === 'verified') return '已验证待审批';
+    if (status === 'approved') return '已批准';
+    if (status === 'rejected') return '已拒绝';
+    return String(status || '—');
+  }
+
+  function routingDomainStatusTone(status) {
+    if (status === 'pending') return 'warn';
+    if (status === 'verified') return 'accent';
+    if (status === 'approved') return 'ok';
+    if (status === 'rejected') return 'err';
+    return 'muted';
+  }
+
+  async function approveRoutingDomainRequest(req, button) {
+    var confirmed = await showConfirmDialog({
+      title: '批准自定义域申请',
+      desc: '批准后将把精确绑定写入 config/routes.json 并立即热加载生效，影响该域名的规范地址与对外入口；请确认已为该域名配置 DNS 与 TLS 证书。',
+      rows: [
+        ['域名', req.host || '—'],
+        ['租户 handle', req.handle || '—'],
+        ['申请账号', (req.username || '') + (req.accountId ? ' · ' + req.accountId : '')]
+      ],
+      confirmText: '批准并写入路由',
+      danger: true
+    });
+    if (!confirmed) return;
+    if (button) button.disabled = true;
+    try {
+      await api('POST', '/api/console/routing/domain-requests/' + encodeURIComponent(req.id) + '/approve', {});
+      state.routingError = '';
+      state.routingPreview = null;
+      await loadRouting();
+      state.routingDraft = routingDraftFrom(state.routing);
+      toast('已批准自定义域申请并热加载生效', 'success');
+    } catch (err) {
+      state.routingError = (err && err.message) || String(err);
+      toast(state.routingError, 'error');
+    }
+    render();
+  }
+
+  async function rejectRoutingDomainRequest(req, button) {
+    var raw = window.prompt('拒绝原因（可选，最多 500 个字符）', '');
+    if (raw === null) return;
+    var reason = String(raw || '').replace(/[\u0000-\u001f\u007f]/g, '').trim();
+    if (reason.length > 500) {
+      toast('拒绝原因不能超过 500 个字符', 'error');
+      return;
+    }
+    var confirmed = await showConfirmDialog({
+      title: '拒绝自定义域申请',
+      rows: [
+        ['域名', req.host || '—'],
+        ['申请账号', (req.username || '') + (req.accountId ? ' · ' + req.accountId : '')],
+        ['拒绝原因', reason || '（不填）']
+      ],
+      confirmText: '确认拒绝',
+      danger: true
+    });
+    if (!confirmed) return;
+    if (button) button.disabled = true;
+    try {
+      var payload = reason ? { reason: reason } : {};
+      await api('POST', '/api/console/routing/domain-requests/' + encodeURIComponent(req.id) + '/reject', payload);
+      state.routingError = '';
+      await loadRouting();
+      toast('已拒绝自定义域申请', 'success');
+    } catch (err) {
+      state.routingError = (err && err.message) || String(err);
+      toast(state.routingError, 'error');
+    }
+    render();
+  }
+
+  function viewRoutingDomainRequests() {
+    var requests = state.routingDomainRequests || [];
+    var card = h('section', { class: 'card', id: 'routing-domain-requests-card' },
+      h('h2', { class: 'card-title', text: '自定义域申请' }),
+      h('p', { class: 'card-desc', text: '成员提交的自定义域申请：DNS TXT 验证通过后由管理员批准，才会写入 config/routes.json 并热加载生效；已验证不等于自动生效。' })
+    );
+    if (state.routingDomainRequestsError) {
+      card.appendChild(h('div', { class: 'notice error', role: 'alert', text: state.routingDomainRequestsError }));
+      return card;
+    }
+    if (!requests.length) {
+      card.appendChild(h('div', { class: 'empty', text: '暂无自定义域申请。' }));
+      return card;
+    }
+    var tbody = h('tbody');
+    requests.forEach(function (req) {
+      var actions = h('div', { class: 'row-actions' });
+      if (req.status === 'verified') {
+        var approveBtn = h('button', {
+          class: 'btn primary btn-sm',
+          type: 'button',
+          text: '批准',
+          onclick: function () { approveRoutingDomainRequest(req, approveBtn); }
+        });
+        actions.appendChild(approveBtn);
+      } else if (req.status === 'pending') {
+        actions.appendChild(h('button', {
+          class: 'btn btn-sm',
+          type: 'button',
+          text: '批准',
+          disabled: true,
+          title: '需先完成 DNS TXT 验证'
+        }));
+        actions.appendChild(h('span', { class: 'item-meta', text: '先完成 DNS 验证' }));
+      }
+      if (req.status === 'pending' || req.status === 'verified') {
+        var rejectBtn = h('button', {
+          class: 'btn ghost btn-sm danger',
+          type: 'button',
+          text: '拒绝',
+          onclick: function () { rejectRoutingDomainRequest(req, rejectBtn); }
+        });
+        actions.appendChild(rejectBtn);
+      }
+      if (!actions.firstChild) actions.appendChild(h('span', { class: 'item-meta', text: '—' }));
+      tbody.appendChild(h('tr', null,
+        h('td', null, h('span', { class: 'mono', text: req.host })),
+        h('td', null, h('span', { class: 'mono', text: req.handle })),
+        h('td', null, h('span', { text: (req.username || '—') + (req.accountId ? ' · ' + req.accountId : '') })),
+        h('td', null, h('span', { class: 'badge ' + routingDomainStatusTone(req.status), text: routingDomainStatusLabel(req.status) })),
+        h('td', null, h('span', { class: 'mono', text: formatTimestamp(req.createdAtMs) })),
+        h('td', null, actions)
+      ));
+    });
+    card.appendChild(h('div', { class: 'table-wrap' },
+      h('table', { class: 'facts routing-table' },
+        h('thead', null, h('tr', null,
+          h('th', { text: '域名' }),
+          h('th', { text: '租户 handle' }),
+          h('th', { text: '账号' }),
+          h('th', { text: '状态' }),
+          h('th', { text: '申请时间' }),
+          h('th', { text: '操作' })
+        )),
+        tbody
+      )
+    ));
+    return card;
+  }
+
   function routingBindingRow(binding, index, draft, editable) {
     var idInput = h('input', { class: 'input', type: 'text', maxlength: 64, placeholder: '例如 site', autocomplete: 'off', disabled: editable ? null : true });
     idInput.value = binding.id || '';
@@ -3341,6 +3498,8 @@
         editorForm
       ));
     }
+
+    wrap.appendChild(viewRoutingDomainRequests());
 
     var hostInput = h('input', { class: 'input', id: 'routing-preview-host', type: 'text', maxlength: 300, placeholder: '例如 space.example.com 或 127.0.0.1:4318', autocomplete: 'off' });
     hostInput.value = state.routingPreviewHost || '';
