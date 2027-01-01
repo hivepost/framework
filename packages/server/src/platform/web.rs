@@ -2694,6 +2694,13 @@ mod tests {
             "'公开资料': 'Public profile'",
             "'保存公开资料': 'Save public profile'",
             "'查看公开主页': 'View public page'",
+            "'模型网关：{gateway} · 工具策略：{policy} · 上下文来源：{sources} · 定时任务：{tasks} 个 · 桌面桥节点：{nodes} 个（只读）':",
+            "'工具结果 · {tool}': 'Tool result · {tool}'",
+            "'调用工具 {tool}': 'Tool call: {tool}'",
+            "'等待工具审批（{count} 个待处理调用）': 'Waiting for tool approval ({count} pending calls)'",
+            "'你 · {time}': 'You · {time}",
+            "'Agent · 正在回复…': 'Agent · replying…'",
+            "'Agent · 正在取消…': 'Agent · cancelling…'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

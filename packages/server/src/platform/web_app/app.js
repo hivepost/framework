@@ -2356,6 +2356,21 @@
     }
   }
 
+  function agentJoin(items) {
+    var list = Array.isArray(items) ? items : [];
+    var sep = "、";
+    try {
+      if (
+        window.HivePostI18n &&
+        typeof window.HivePostI18n.getLang === "function" &&
+        window.HivePostI18n.getLang() === "en"
+      ) {
+        sep = ", ";
+      }
+    } catch (_) {}
+    return list.join(sep);
+  }
+
   function agentStatusLabel(status) {
     var map = {
       idle: "空闲",
@@ -2542,7 +2557,7 @@
     renderAgentPanel();
   }
 
-  async function streamAgentRun(path, conversationId) {
+  async function streamAgentRun(path, conversationId, body) {
     local.agent.busy = true;
     local.agent.error = "";
     local.agent.notice = "";
@@ -2555,7 +2570,7 @@
     var streamState = local.agent.streaming;
     renderAgentPanel();
     try {
-      await agentNdjsonFetch(path, {}, function (event) {
+      await agentNdjsonFetch(path, body || {}, function (event) {
         if (!event || !event.type) return;
         if (event.type === "start") {
           streamState.runId = event.runId || "";
@@ -2599,32 +2614,56 @@
     local.agent.error = "";
     streamAgentRun(
       "/api/agent/conversations/" + encodeURIComponent(conversationId) + "/messages?stream=1",
-      conversationId
+      conversationId,
+      { text: text }
     ).catch(function () {});
   }
 
+  async function cancelAgentStream(conversationId) {
+    var streamState = local.agent.streaming;
+    if (!streamState || !streamState.runId || streamState.cancelled) return;
+    streamState.cancelled = true;
+    local.agent.error = "";
+    renderAgentPanel();
+    try {
+      await apiJson(
+        "POST",
+        "/api/agent/conversations/" +
+          encodeURIComponent(conversationId) +
+          "/runs/" +
+          encodeURIComponent(streamState.runId) +
+          "/cancel",
+        {}
+      );
+    } catch (error) {
+      streamState.cancelled = false;
+      local.agent.error = humanize(error);
+      renderAgentPanel();
+    }
+  }
+
   function continueAgentRun(conversationId, runId) {
-    if (local.agent.busy) return;
-    streamAgentRun(
+    if (local.agent.busy) return Promise.resolve();
+    return streamAgentRun(
       "/api/agent/conversations/" +
         encodeURIComponent(conversationId) +
         "/runs/" +
         encodeURIComponent(runId) +
         "/continue?stream=1",
       conversationId
-    ).catch(function () {});
+    );
   }
 
   function retryAgentRun(conversationId, runId) {
-    if (local.agent.busy) return;
-    streamAgentRun(
+    if (local.agent.busy) return Promise.resolve();
+    return streamAgentRun(
       "/api/agent/conversations/" +
         encodeURIComponent(conversationId) +
         "/runs/" +
         encodeURIComponent(runId) +
         "/retry?stream=1",
       conversationId
-    ).catch(function () {});
+    );
   }
 
   async function cancelAgentRun(conversationId, runId) {
@@ -2734,7 +2773,7 @@
           " · 工具策略：" +
           (policy.mode || "manual") +
           " · 上下文来源：" +
-          ((context.sources || []).join("、") || "未启用") +
+          (agentJoin(context.sources) || "未启用") +
           " · 定时任务：" +
           scheduledTasks.length +
           " 个 · 桌面桥节点：" +
@@ -2940,15 +2979,37 @@
           );
         }
       });
-      if (streaming && streaming.text) {
-        messagesBox.appendChild(
-          h(
-            "div",
-            { className: "agent-msg assistant streaming" },
-            h("div", { className: "agent-msg-meta", text: "Agent · 正在回复…" }),
-            h("div", { className: "agent-msg-text", text: streaming.text })
-          )
+      if (streaming && (streaming.text || streaming.runId || streaming.cancelled)) {
+        var streamBox = h(
+          "div",
+          { className: "agent-msg assistant streaming" },
+          h("div", {
+            className: "agent-msg-meta",
+            text: streaming.cancelled ? "Agent · 正在取消…" : "Agent · 正在回复…",
+          }),
+          h("div", {
+            className: "agent-msg-text",
+            text: streaming.text || (streaming.cancelled ? "" : "等待模型响应…"),
+          })
         );
+        if (streaming.runId && !streaming.cancelled) {
+          streamBox.appendChild(
+            h(
+              "div",
+              { className: "agent-msg-actions" },
+              h("button", {
+                type: "button",
+                id: "agent-cancel-stream",
+                className: "danger",
+                text: "取消生成",
+                onclick: function () {
+                  cancelAgentStream(active.id).catch(function () {});
+                },
+              })
+            )
+          );
+        }
+        messagesBox.appendChild(streamBox);
       }
       main.appendChild(messagesBox);
 
@@ -2963,7 +3024,7 @@
               className: "hint agent-context-meta",
               text:
                 "上下文引用：" +
-                ((ctx.sources || []).join("、") || "无") +
+                (agentJoin(ctx.sources) || "无") +
                 " · 引用 " +
                 ((ctx.items || []).length) +
                 " 条 · " +
@@ -3102,10 +3163,6 @@
           );
         }
       }
-      if (streaming && local.agent.busy && !streaming.text) {
-        main.appendChild(h("p", { className: "hint", text: "正在生成回复…" }));
-      }
-
       var input = h("textarea", {
         id: "agent-message-input",
         rows: "3",
@@ -3145,6 +3202,8 @@
         main
       )
     );
+    var messagesNow = document.getElementById("agent-messages");
+    if (messagesNow) messagesNow.scrollTop = messagesNow.scrollHeight;
   }
 
   function render() {

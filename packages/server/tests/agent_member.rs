@@ -518,6 +518,11 @@ async fn member_agent_workbench_isolation_audit_and_readonly_config() {
         "nav-agent-view",
         "nav-agent-link",
         "agentNdjsonFetch",
+        "agentNdjsonFetch(path, body || {}",
+        "{ text: text }",
+        "agent-cancel-stream",
+        "agent-msg-actions",
+        "agentJoin",
     ] {
         assert!(app_js.contains(marker), "app.js 缺少 {marker}");
     }

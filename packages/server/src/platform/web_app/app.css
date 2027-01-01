@@ -588,6 +588,18 @@ button {
   margin-bottom: 4px;
 }
 
+.agent-msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 8px;
+}
+
+.agent-msg-actions button {
+  padding: 4px 10px;
+  font-size: 12px;
+}
+
 .agent-msg-text {
   font-size: 14px;
   line-height: 1.6;

@@ -2355,6 +2355,38 @@
     '重命名对话': 'Rename conversation',
     '删除': 'Delete',
     '重命名': 'Rename',
+    '新对话标题': 'New conversation title',
+    '运行中': 'Running',
+    'Agent · 正在回复…': 'Agent · replying…',
+    'Agent · 正在取消…': 'Agent · cancelling…',
+    /* 成员 Agent 工作台动态文案模板与错误提示 */
+    '模型网关：{gateway} · 工具策略：{policy} · 上下文来源：{sources} · 定时任务：{tasks} 个 · 桌面桥节点：{nodes} 个（只读）':
+      'Model gateway: {gateway} · Tool policy: {policy} · Context sources: {sources} · Scheduled tasks: {tasks} · Desktop bridge nodes: {nodes} (read-only)',
+    '{status} · {count} 条消息 · {time}': '{status} · {count} messages · {time}',
+    '· {count} 条消息 · 更新于 {time}': '· {count} messages · updated {time}',
+    '你 · {time}': 'You · {time}',
+    '工具结果 · {tool}': 'Tool result · {tool}',
+    '调用工具 {tool}': 'Tool call: {tool}',
+    '上下文引用：{sources} · 引用 {items} 条 · {chars} 字符 · 已截断 · digest {digest}':
+      'Context citations: {sources} · {items} citations · {chars} chars · truncated · digest {digest}',
+    '上下文引用：{sources} · 引用 {items} 条 · {chars} 字符 · digest {digest}':
+      'Context citations: {sources} · {items} citations · {chars} chars · digest {digest}',
+    '等待工具审批（{count} 个待处理调用）': 'Waiting for tool approval ({count} pending calls)',
+    '已取消 · {code}：{message}': 'Cancelled · {code}: {message}',
+    '已取消 · {code}': 'Cancelled · {code}',
+    '运行失败 · {code}：{message}': 'Run failed · {code}: {message}',
+    '运行失败 · {code}': 'Run failed · {code}',
+    '{body}…（已截断显示）': '{body}… (output truncated)',
+    '对话或运行不存在（或无权访问）': 'Conversation or run not found (or access denied)',
+    '模型网关尚未由实例管理员配置': 'Model gateway has not been configured by an instance admin yet',
+    'Agent 配置由实例管理员维护，成员只读': 'Agent configuration is managed by instance admins and is read-only for members',
+    '对话有进行中或待审批的运行，请先处理': 'This conversation has an active or pending-approval run; resolve it first',
+    '上一次运行仍在进行中，请稍候': 'The previous run is still in progress; please wait',
+    '消息内容不能为空或超过长度/字符限制': 'Message cannot be empty or exceed the length/character limit',
+    '对话标题需为 1–40 个字符且不含控制字符': 'Conversation title must be 1–40 characters and contain no control characters',
+    '对话消息已达上限，请新建对话': 'This conversation has reached its message limit; start a new conversation',
+    '对话数量已达上限，请先删除旧对话': 'Conversation limit reached; delete an old conversation first',
+    'Agent 请求失败，请稍后重试': 'Agent request failed; please try again later',
   };
 
   var lang = 'zh';
@@ -2505,7 +2537,7 @@
   function localizeDialogs() {
     if (window.__hivepostDialogsLocalized) return;
     window.__hivepostDialogsLocalized = true;
-    ['confirm', 'alert'].forEach(function (name) {
+    ['confirm', 'alert', 'prompt'].forEach(function (name) {
       var original = window[name];
       if (typeof original !== 'function') return;
       window[name] = function (message) {
