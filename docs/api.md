@@ -125,7 +125,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 |---|---|---|
 | 总览 / 区块 | `GET /api/console/overview`、`GET /api/console/sections` | 总览（含 `updateBadge`、待切换提示）；插件控制台槽位 |
 | 站点设置 | `GET/POST /api/console/maintenance`、`GET/POST /api/console/smtp`、`POST /api/console/smtp/test`、`GET/POST /api/console/updates/settings` | 维护模式、SMTP 配置与测试发信（口令只写不回显）、更新通道/自动安全更新/维护窗口 |
-| 用户与账号安全 | `GET/POST /api/console/users/manage`、`POST /api/console/privacy/export`、插件 `user-admin` 的 `users.manage` | 账号管理、按用户名代导出隐私归档、初始邀请/口令重置 |
+| 用户与账号安全 | `POST /api/console/users/manage`、`POST /api/console/privacy/export`、插件 `user-admin` 的 `users.manage` | 账号管理（创建/重置/停用等，见 `console.rs`）、按用户名代导出隐私归档、初始邀请/口令重置 |
 | 内容与媒体 | `/api/console/content`、`/api/console/content/entries*`、`/api/console/content/preview`、`/api/console/content/types*`、`/api/console/content/terms*`、`/api/console/content/media*` | 类型化内容、字段契约、分类标签、媒体库、结构化块预览校验 |
 | 主题与扩展 | `/api/themes*`、`/api/themes/{id}/preview|screenshot`、`/api/platform/admin/plugins*`、`/api/platform/admin/apps*`、`/api/console/capabilities*` | 主题列表/设置/预览/缩略图；插件与应用安装、启用、授权/拒绝/撤销、卸载；能力动作目录与待确认调用批准/执行/拒绝 |
 | Agent 管理 | `/api/console/agent`、`/api/console/agent/gateway|gateway/test|policy|context`、`/api/console/agent/conversations*`（含 `rename`、`messages?stream=1`、`runs/{runId}/continue|cancel|retry`）、`/api/console/agent/scheduled*`、`/api/console/agent/bridge/{nodes,jobs}` | 模型网关（保存/测试）、工具策略、上下文来源、会话与运行、定时任务、桌面桥节点配对与任务决定 |
