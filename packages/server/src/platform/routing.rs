@@ -130,14 +130,6 @@ impl Surface {
         matches!(self, Surface::Space)
     }
 
-    /// 需要登录态的业务面（跨主机绑定时必须共享会话作用域，否则会陷入登录跳转环）。
-    fn needs_login_session(&self) -> bool {
-        matches!(
-            self,
-            Surface::Studio | Surface::Account | Surface::Workspace | Surface::Console
-        )
-    }
-
     /// 原生路径是否属于该业务面的「别名直通」（`/studio`、`/console/*`、`/account`、`/workspace`）。
     fn owns_native_alias(&self, path: &str) -> bool {
         match self {
@@ -499,6 +491,21 @@ impl RoutingTable {
         self.cookie_domain.as_deref()
     }
 
+    /// 主机间登录交接的目标主机校验与规范化（大小写/非法字符/协议/路径/IP 字面量拒绝）：
+    /// 目标必须是当前生效绑定表的精确主机绑定，或生效的规范主域名；其它主机一律拒绝。
+    pub fn handoff_target(&self, raw: &str) -> Result<String, String> {
+        let (authority, _) = parse_host_authority(raw)?;
+        let exact = self
+            .bindings
+            .iter()
+            .any(|b| matches!(&b.host, HostSpec::Exact(value) if value == &authority));
+        if self.primary_authority.as_deref() == Some(authority.as_str()) || exact {
+            Ok(authority)
+        } else {
+            Err("目标主机未在当前路由绑定表中绑定".to_string())
+        }
+    }
+
     /// 请求主机是否被精确绑定（受限主机：只提供其绑定业务面与共享静态/媒体资源）。
     pub fn is_secondary_host(&self, host_header: Option<&str>) -> bool {
         let Some(host) = host_header.map(|value| value.trim().to_ascii_lowercase()) else {
@@ -592,6 +599,20 @@ impl RoutingTable {
             .as_deref()
             .is_some_and(|value| self.is_secondary_host(Some(value)));
         let read_only = matches!(*method, Method::GET | Method::HEAD);
+        // 主机间登录交接的显式最小路径（仅两条精确 API 路径的 POST）：所有绑定主机都开放，
+        // 作为主机级认证设施不归属某个业务面，也不放宽其它 `/api/*`；别名主机（无 canonical 绑定）仍拒绝写入。
+        if is_handoff_api_path(path) && *method == Method::POST {
+            if secondary && !host_bindings.iter().any(|b| b.canonical) {
+                return HostAction::Reject {
+                    status: StatusCode::METHOD_NOT_ALLOWED,
+                    code: "http.method-not-allowed",
+                    message: "该主机不是规范入口，不接受写请求",
+                };
+            }
+            return HostAction::Continue {
+                rewritten_path: None,
+            };
+        }
         // 只读业务面主机（如公开空间子域名）上的任何写请求直接拒绝。
         if secondary && !read_only && host_bindings.iter().all(|b| b.surface.read_only()) {
             return HostAction::Reject {
@@ -861,6 +882,11 @@ fn split_query(path_and_query: &str) -> (&str, String) {
 
 fn is_api_path(path: &str) -> bool {
     path.starts_with("/api/") || matches!(path, "/mcp" | "/metrics")
+}
+
+/// 主机间登录交接的显式最小 API 路径（全绑定主机开放，不归属业务面的 `owns_api`）。
+pub(crate) fn is_handoff_api_path(path: &str) -> bool {
+    matches!(path, "/api/auth/handoff" | "/api/auth/handoff/exchange")
 }
 
 /// 绑定 `(host, pathPrefix) -> surface` 是否命中外部路径 `x`；命中时返回内部原生路径。
@@ -1270,19 +1296,6 @@ impl RoutesFile {
             }
             Some(primary_host)
         } else {
-            for binding in &bindings {
-                if binding.surface.needs_login_session() {
-                    if let HostSpec::Exact(host) = &binding.host {
-                        if Some(host) != primary_authority.as_ref() {
-                            return Err(format!(
-                                "绑定「{}」把需要登录态的业务面 {} 绑到独立主机 {host}：必须显式启用 sessionScope=shared-parent（跨主机共享会话），或把它放到规范主域名的路径前缀下",
-                                binding.id,
-                                binding.surface.as_str()
-                            ));
-                        }
-                    }
-                }
-            }
             None
         };
         Ok(RoutingTable {
@@ -2203,7 +2216,9 @@ mod tests {
     }
 
     #[test]
-    fn exact_host_without_shared_parent_rejects_cross_host_login_surfaces() {
+    fn exact_host_without_shared_parent_uses_host_only_with_handoff() {
+        // host-only 跨主机登录由一次性 handoff code 完成（不依赖 shared-parent），
+        // 需要登录态的业务面可以绑定到独立精确主机而无需共享父域 Cookie。
         let raw = r#"{
           "primaryHost": "example.test",
           "bindings": [
@@ -2215,10 +2230,53 @@ mod tests {
             { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" }
           ]
         }"#;
-        let err = RoutingTable::from_json(raw).unwrap_err();
-        assert!(err.contains("sessionScope=shared-parent"), "{err}");
+        let table = table_from(raw);
+        assert_eq!(table.cookie_domain(), None);
+        let studio = Some("studio.example.test");
+        assert_eq!(
+            table.resolve("https", studio, &Method::GET, "/"),
+            rewrite("/studio")
+        );
+        assert_eq!(
+            table.resolve("https", studio, &Method::GET, "/api/auth/me"),
+            pass()
+        );
+        assert_eq!(
+            table.resolve("https", studio, &Method::GET, "/api/studio/content"),
+            pass()
+        );
+        // 仅显式开放两条 handoff 路径，其它未归属接口仍 404；别名主机仍拒绝写。
+        assert_eq!(
+            table.resolve("https", studio, &Method::POST, "/api/auth/handoff"),
+            pass()
+        );
+        assert_eq!(
+            table.resolve("https", studio, &Method::POST, "/api/auth/handoff/exchange"),
+            pass()
+        );
+        assert!(reject(StatusCode::NOT_FOUND, "http.not-found")(
+            table.resolve("https", studio, &Method::GET, "/api/auth/login")
+        ));
+        assert!(reject(StatusCode::NOT_FOUND, "http.not-found")(
+            table.resolve("https", studio, &Method::GET, "/api/auth/handoff")
+        ));
+        assert!(reject(StatusCode::NOT_FOUND, "http.not-found")(
+            table.resolve("https", studio, &Method::GET, "/api/console/overview")
+        ));
+        // 目标主机校验：精确绑定与规范主域名可作目标；未绑定/协议/IP 拒绝。
+        assert_eq!(
+            table.handoff_target("Studio.Example.Test").unwrap(),
+            "studio.example.test"
+        );
+        assert_eq!(
+            table.handoff_target("EXAMPLE.TEST").unwrap(),
+            "example.test"
+        );
+        assert!(table.handoff_target("other.test").is_err());
+        assert!(table.handoff_target("https://studio.example.test").is_err());
+        assert!(table.handoff_target("127.0.0.1").is_err());
 
-        // 只把只读空间业务面放到独立主机时，host-only 会话即可（无需共享父域）。
+        // 只把只读空间业务面放到独立主机时，host-only 会话同样可用（无需共享父域）。
         let ok = r#"{
           "bindings": [
             { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
@@ -2235,6 +2293,48 @@ mod tests {
             table.resolve("https", Some("space.example.test"), &Method::GET, "/alice"),
             rewrite("/space/alice")
         );
+        // 只读空间主机也显式开放 handoff 最小路径的 POST；别名主机仍拒绝写入。
+        assert_eq!(
+            table.resolve(
+                "https",
+                Some("space.example.test"),
+                &Method::POST,
+                "/api/auth/handoff/exchange"
+            ),
+            pass()
+        );
+        assert!(reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "http.method-not-allowed"
+        )(table.resolve(
+            "https",
+            Some("space.example.test"),
+            &Method::POST,
+            "/api/auth/login"
+        )));
+        let alias = table_from(
+            r#"{
+              "primaryHost": "example.test",
+              "bindings": [
+                { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
+                { "id": "alias", "host": "www.example.test", "pathPrefix": "/", "surface": "public-site", "canonical": false },
+                { "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" },
+                { "id": "studio", "host": "example.test", "pathPrefix": "/studio", "surface": "studio" },
+                { "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" },
+                { "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" },
+                { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" }
+              ]
+            }"#,
+        );
+        assert!(reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "http.method-not-allowed"
+        )(alias.resolve(
+            "https",
+            Some("www.example.test"),
+            &Method::POST,
+            "/api/auth/handoff"
+        )));
     }
 
     #[test]

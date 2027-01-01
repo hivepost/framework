@@ -654,7 +654,9 @@ non-instance-admins.
     `account`, `workspace`, `console`; `frontend` is reserved for per-surface frontends (currently
     only the surface default is accepted); `sessionScope` is `host-only` (default; session cookie
     stays host-bound) or `shared-parent` (adds `Domain=<primary domain>` to the session and
-    clear-cookie headers; required when a login-requiring surface is bound to a separate host).
+    clear-cookie headers). Login-requiring surfaces bound to a separate exact host work with
+    `host-only` too via the one-time cross-host login handoff; `shared-parent` is optional and only
+    for deployments that explicitly want parent-domain cookie sharing.
   - Every surface needs exactly one `canonical` binding; non-canonical bindings (for example
     `www.example.com` for `public-site`) and unowned paths on exact-bound hosts redirect to the
     canonical entry (`aliasRedirect`: `temporary` → `302` + `Cache-Control: no-store` (default),
@@ -695,7 +697,26 @@ non-instance-admins.
     as `routing.binding.update` / `routing.binding.delete` with metadata only (binding counts,
     changed field keys, primary host, alias redirect policy — never the whole table). Dispatch
     rules and API ownership are unchanged; the console is only an editor and previewer.
-- Backup integration: platform schema v13 introduced media (30 tables = v12 + `media_assets`; current schema is v15 with `agent_conversations`); new backup
+  - Cross-host login handoff (host-only + one-time code): `POST /api/auth/handoff` (signed-in host +
+    `X-Hivepost-CSRF`, body `{ targetHost, nextPath? }`) issues a 64-hex high-entropy code valid for
+    90 seconds; `targetHost` must be an exact host binding in the active table or the canonical
+    primary host (case-normalized; current host, unbound hosts, protocol/path/IP input rejected with
+    `400 auth.handoff-target`), and `nextPath` must be one of the existing login `next` paths
+    (`/workspace`, `/console`, `/account`, `/studio`; `//`, `scheme://`, backslash, control chars
+    and other paths rejected with `400 auth.handoff-next`). `POST /api/auth/handoff/exchange` is a
+    public route (outside `protected_guard`, still behind the Host/Origin guard; body
+    `{ code, nextPath? }`); migration 16's `auth_handoff_codes` table stores only the code's SHA-256
+    hash plus account, target host, optional next path, expiry and consumption time. Consumption is
+    an atomic `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host`
+    (single use, concurrent replay safe); expired/used/host-mismatched/forged/empty codes all return
+    the same `401 auth.handoff-invalid`. On success it mints a target-host session with a host-only
+    cookie (`Set-Cookie` never contains `Domain`), `Cache-Control: no-store`, login-equivalent session
+    semantics (disabled accounts rejected, password-change-required/restricted state preserved,
+    TOTP accounts must already have completed MFA on the original host) and a safe `redirectTo`.
+    Audit actions `auth.handoff.issue` / `auth.handoff.exchange` (success and failure) record only
+    metadata (`accountId`, `targetHost`, `reason`, `ttlSecs`, `requestId`) — never the plaintext
+    code or next-path values; expired/consumed rows are opportunistically cleaned up.
+- Backup integration: platform schema v13 introduced media (30 tables = v12 + `media_assets`; current schema is v16 with `agent_conversations`; v16 adds only the ephemeral `auth_handoff_codes` table, which is excluded from backups so the backup table list stays at 31); new backup
   manifests add a `media` component (`{ file: "media", files, bytes, sha256 }` closure digest +
   `includes.mediaFiles`) and backup directories carry `media/objects/...`. Verify / restore
   check every file's SHA-256 and compare the set with `media_assets` (including variants);
@@ -1062,14 +1083,15 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 - 公开媒体：`GET /media/{sha256}`（原始或任一变体摘要）返回原始字节与 `Cache-Control: public, max-age=31536000, immutable`、`ETag` / 条件请求 304、`X-Content-Type-Options: nosniff`、`Content-Security-Policy: default-src 'none'; sandbox`；图片 `inline`，非图片附件强制 `Content-Disposition: attachment`（含 UTF-8 文件名）。条目支持封面图 `featuredMediaId` 与正文图片块 `![alt](/media/<sha256>)`（保存时校验图片存在且为图片类型），详情页渲染 `<figure class="hp-figure">` 图片（含 `srcset` / `sizes`、`loading="lazy"`、`decoding="async"`、宽高），封面同时用于 `og:image`。
 - 缓存与 SEO：内容公开页输出 `canonical`、`meta robots`（正常 `index,follow`，错误页 `noindex,nofollow`）、Open Graph（`og:title` / `og:description` / `og:type` / `og:url` / `og:site_name` / `og:image`）与 Twitter 卡片；响应带 `ETag`（渲染 HTML 的 SHA-256）与 `Cache-Control: public, max-age=0, must-revalidate`，`If-None-Match` 命中返回 304（无正文，保留 ETag / Cache-Control / CSP）。`GET /robots.txt` 输出 Sitemap 绝对地址；`GET /sitemap.xml` 列出已发布条目的 `/c/{type}/{slug}` 与 `lastmod`（最多 5000 条）；维护模式下两者返回 503。`/p/*` 插件公开页保持原 `Cache-Control: no-store`。公开订阅源（RSS 2.0）：`GET /feed.xml`（全站）、`GET /c/{type}/feed.xml`（按类型）、`GET /space/{handle}/feed.xml`（按作者，旧 handle 302 到当前 handle 的订阅源）各输出最近 30 条已发布内容（绝对链接、`guid`、`pubDate`、`<category>` 与全部转义的标题/摘要），响应 `application/rss+xml; charset=utf-8`、`ETag` + `Cache-Control: public, max-age=0, must-revalidate` 并支持 `If-None-Match` 返回 304；未知类型/账号 404、维护模式 503。公开页（首页、个人空间、类型列表、内容详情）`<head>` 输出 `<link rel="alternate" type="application/rss+xml">` 自动发现链接。
 - 路由绑定表（后置配置 `config/routes.json`，热加载）：一台后端服务多个主机或路径前缀，每个入口绑定一个业务面与前端。文件与 `config/hivepost.json` 同放站点 `config/`（安装后由运维或控制台创建/修改，安装向导不碰它）。每条绑定为 `{ id, host, pathPrefix, surface, canonical?, frontend?, sessionScope? }`：
-  - `host` 取 `*`（任意经基础 Host 守卫放行的主机）或精确主机（如 `example.com` / `example.com:4318`）；精确主机会按绑定表动态加入 Host/Origin 白名单，绑定移除后立即失效。`pathPrefix` 是该业务面的对外挂载前缀（默认 `/`）；`surface` 为 `public-site`、`space`、`studio`、`account`、`workspace`、`console` 之一；`frontend` 预留给业务面自定义前端（当前只接受各业务面默认前端）；`sessionScope` 取 `host-only`（默认，会话 Cookie 主机绑定）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名>`；需要登录态的业务面绑到独立主机时必须显式启用）。
+  - `host` 取 `*`（任意经基础 Host 守卫放行的主机）或精确主机（如 `example.com` / `example.com:4318`）；精确主机会按绑定表动态加入 Host/Origin 白名单，绑定移除后立即失效。`pathPrefix` 是该业务面的对外挂载前缀（默认 `/`）；`surface` 为 `public-site`、`space`、`studio`、`account`、`workspace`、`console` 之一；`frontend` 预留给业务面自定义前端（当前只接受各业务面默认前端）；`sessionScope` 取 `host-only`（默认，会话 Cookie 主机绑定）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名>`）。需要登录态的业务面绑到独立精确主机时默认同样使用 `host-only`，跨主机登录由一次性 code 登录交接完成；`shared-parent` 仅在确需父域 Cookie 共享时显式启用。
   - 每个业务面需要且只能有一个 `canonical` 绑定；非 canonical 绑定（如 `www.example.com` 的 `public-site`）与精确绑定主机上的未归属路径都会跳转到规范入口（`aliasRedirect`：`temporary` 默认 → `302` + `Cache-Control: no-store`；`permanent` → `301`）。`primaryHost` 声明规范站点主域名（省略时取 `public-site` 的精确 canonical 绑定主机）。
   - 未提供 `config/routes.json` 时使用内置默认绑定：`*` 主机上 `/`、`/space`、`/studio`、`/account`、`/workspace`、`/console` 各自原生挂载且为 canonical，Cookie 主机绑定——与历史纯路径模型完全一致。`HIVEPOST_BASE_DOMAIN=<主域名>` 保留为便捷写法：展开成同一张表（主域名路径绑定中 `space`/`studio` 路径转为跳转，另加 `space.<base>` / `studio.<base>` 两条精确主机绑定，会话 `shared-parent`）；它与 `config/routes.json` 互斥，同时配置在启动期 fail-closed。
   - 分发在路由匹配之前执行：精确主机绑定覆盖该主机的 `*` 绑定；`/assets/*` 与 `/media/*` 为共享直通；接口按业务面归属（精确主机只开放其绑定业务面的接口，非规范别名主机上的写接口返回 `405 http.method-not-allowed`；未开放接口返回 `404 http.not-found`；主域名 / `*` 主机保持历史全量路由）。`space` 主机只读（`/{handle}` 改写为 `/space/{handle}`，根路径回主域名首页，其余 GET/HEAD 回主域名同路径，写请求 `405`）；`studio` 主机 `/` 改写为 `/studio`、`console` 主机 `/` 改写为 `/console`，`account` / `workspace` 主机按原生别名路径或挂载前缀解析。
   - `canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt` 与 `sitemap.xml` 统一按绑定表的 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`；作者订阅源里的条目链接仍指向主域名内容页）；旧作者 handle 在当前主机有规范 `space` 绑定时留在当前主机相对跳转，否则跳规范绝对地址。
   - 运行期非法更新不破坏服务：保留上一份有效表（错误输出到 stderr，`RoutingStore::last_error`）；启动期表非法直接 fail-closed（`routing.config`）；删除 `config/routes.json` 即恢复内置默认绑定。
   - 控制台「系统 → 路由与域名」（`GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`，实例管理员 + CSRF）：展示当前生效绑定表与来源（`config/routes.json` / `HIVEPOST_BASE_DOMAIN` / 内置默认）及最近一次热加载错误；可编辑绑定并保存写回 `config/routes.json`（保存前 `RoutingTable::from_json` 校验，临时文件 + 原子替换、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时只读）；支持任意 Host + method + path 解析预览（直通 / 内部改写 / 跳转 / 拒绝，含 Host 守卫 `403 auth.host`）；危险变更（删除或更换 canonical 绑定、修改 `primaryHost`、开启 `sessionScope: shared-parent`）需二次确认；保存与恢复默认记审计 `routing.binding.update` / `routing.binding.delete`，仅记录元信息（绑定数量、变更字段键、主域名、别名跳转策略），不落整张绑定表。分发规则与接口归属不变，控制台只是表的编辑器与预览器。
-- 备份衔接：平台 schema v13 引入媒体（当时 30 表 = v12 + `media_assets`；当前为 v15 并新增 `agent_conversations` 归属表），新备份清单新增 `media` 组件（`{ file: "media", files, bytes, sha256 }` 闭包摘要 + `includes.mediaFiles`），备份目录携带 `media/objects/...`。校验 / 恢复逐文件校验 SHA-256 并与 `media_assets`（含 variants）集合比对，缺失、篡改或不一致 fail-closed（`server-backup.closure` / `server-backup.media`）；旧 schema ≤ 12 备份不携带媒体组件并保持兼容。回滚点文件快照包含 `data/media/`，整站备份 zip 与 `restore-site` 自动携带媒体对象。
+  - 主机间登录交接（host-only + 一次性 code）：`POST /api/auth/handoff`（登录态 + `X-Hivepost-CSRF`，请求体 `{ targetHost, nextPath? }`）由已登录主机签发 64 位 hex 高熵一次性 code（TTL 90 秒）；`targetHost` 必须是当前生效绑定表的精确主机绑定或规范主域名（大小写规范化；拒绝当前主机、未绑定主机、协议/路径/IP 等非法输入 `400 auth.handoff-target`），`nextPath` 仅接受既有登录 next 白名单（`/workspace`、`/console`、`/account`、`/studio`；拒绝 `//`、`scheme://`、反斜杠、控制字符与白名单外路径 `400 auth.handoff-next`）。`POST /api/auth/handoff/exchange` 为公开路由（`protected_guard` 之外，仍经 Host/Origin 守卫；请求体 `{ code, nextPath? }`）；迁移 16 的 `auth_handoff_codes` 表只存 code 的 SHA-256 哈希、账号、目标主机、可选 next、过期与消费时间，以原子 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host` 单次消费防并发重放，过期/已用/主机不符/伪造/空 code 统一 `401 auth.handoff-invalid`；成功后签发目标主机 host-only 会话（`Set-Cookie` 永不带 `Domain`）、`Cache-Control: no-store`，会话语义与正常登录一致（停用账号拒绝、强制改密/受限状态保持、TOTP 账号必须已在原主机完成 MFA），并返回安全 `redirectTo`。审计 `auth.handoff.issue` / `auth.handoff.exchange`（成功与失败）仅记录元信息（`accountId`、`targetHost`、`reason`、`ttlSecs`、`requestId`），不落明文 code 或 next 路径值；过期/已消费记录机会式清理。
+- 备份衔接：平台 schema v13 引入媒体（当时 30 表 = v12 + `media_assets`；当前为 v16 并含 `agent_conversations` 归属表，v16 仅新增临时认证表 `auth_handoff_codes` 不进备份，备份表清单仍为 31 表），新备份清单新增 `media` 组件（`{ file: "media", files, bytes, sha256 }` 闭包摘要 + `includes.mediaFiles`），备份目录携带 `media/objects/...`。校验 / 恢复逐文件校验 SHA-256 并与 `media_assets`（含 variants）集合比对，缺失、篡改或不一致 fail-closed（`server-backup.closure` / `server-backup.media`）；旧 schema ≤ 12 备份不携带媒体组件并保持兼容。回滚点文件快照包含 `data/media/`，整站备份 zip 与 `restore-site` 自动携带媒体对象。
 - 外部用户预留收口（契约 v1，不落业务表）：新增 `packages/server/src/platform/external_users.rs`，定义 `ExternalUserProvider`（`provider_id` / `authenticate`）与 `register_external_user_provider` 注入。宿主只返回 `ExternalPrincipal`（`subject` / `displayName` / `provider` / `roles` / `scope: "public"` / `operatorSessionIssued: false` / `agentRepresentable: false` / `contract: "external-user/v1"`），永不签发操作者会话、Agent 永不代表外部用户。公开端点 `GET /api/external/v1/status` 与 `POST /api/external/v1/authenticate`（`{ "credential": "..." }`）：未注入 provider 返回 `503 external-user.unavailable`，非法凭据 `401 external-user.unauthorized`，provider 异常 `502 external-user.provider`，所有响应 `Cache-Control: no-store`；不创建外部用户业务表。
 
 ### 计划任务与事件

@@ -499,8 +499,8 @@ async fn install_wizard_runs_against_real_postgres_and_switches_to_installed_sit
         .expect("query schema version")
         .get(0);
     assert_eq!(
-        schema_version, 15,
-        "安装应迁移到最新平台 schema（v15 含成员 Agent 对话归属表）"
+        schema_version, 16,
+        "安装应迁移到最新平台 schema（v16 含登录交接一次性 code 哈希表）"
     );
 
     // 5) 用同一个（已初始化的）数据库重新安装会被拒绝，且不会覆盖站点配置。

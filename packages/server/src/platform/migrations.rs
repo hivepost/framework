@@ -4,7 +4,7 @@ use std::time::Instant;
 use tokio_postgres::Client;
 
 /// 当前程序期望的平台 schema 版本（最后一个迁移的版本号）。
-pub const PLATFORM_SCHEMA_VERSION: i32 = 15;
+pub const PLATFORM_SCHEMA_VERSION: i32 = 16;
 
 /// 固定会话级 advisory lock 键，避免并发迁移进程互相踩踏。
 pub(crate) const MIGRATION_LOCK_KEY: i64 = 0x544C_5030_0001;
@@ -1024,6 +1024,27 @@ CREATE INDEX agent_conversations_account_idx
     ON hivepost_platform.agent_conversations (account_id, created_at DESC);
 "#;
 
+/// 迁移 16：主机间登录交接一次性 code（host-only 跨主机登录）。
+/// 只存 code 的 SHA-256 哈希（绝不明文）、账号、目标主机、可选安全站内 next、过期与消费时间；
+/// 短 TTL、单次消费（`consumed_at` 原子条件更新）。临时认证表不启用工作区 RLS，
+/// 不进平台备份清单（与 `login_challenges` / `account_action_tokens` 同类）。
+const MIGRATION_0016_SQL: &str = r#"
+CREATE TABLE hivepost_platform.auth_handoff_codes (
+    code_hash TEXT PRIMARY KEY CHECK (code_hash ~ '^[0-9a-f]{64}$'),
+    account_id TEXT NOT NULL REFERENCES hivepost_platform.accounts(id) ON DELETE CASCADE,
+    target_host TEXT NOT NULL CHECK (length(target_host) BETWEEN 1 AND 255),
+    next_path TEXT CHECK (next_path IS NULL OR (length(next_path) BETWEEN 1 AND 512 AND left(next_path, 1) = '/')),
+    expires_at TIMESTAMPTZ NOT NULL,
+    consumed_at TIMESTAMPTZ,
+    created_at TIMESTAMPTZ NOT NULL DEFAULT now(),
+    CHECK (expires_at > created_at)
+);
+CREATE INDEX auth_handoff_codes_account_idx
+    ON hivepost_platform.auth_handoff_codes (account_id);
+CREATE INDEX auth_handoff_codes_expires_idx
+    ON hivepost_platform.auth_handoff_codes (expires_at);
+"#;
+
 pub const PLATFORM_MIGRATIONS: &[Migration] = &[
     Migration {
         version: 1,
@@ -1099,6 +1120,11 @@ pub const PLATFORM_MIGRATIONS: &[Migration] = &[
         version: 15,
         name: "platform_agent_conversations",
         sql: MIGRATION_0015_SQL,
+    },
+    Migration {
+        version: 16,
+        name: "platform_auth_handoff_codes",
+        sql: MIGRATION_0016_SQL,
     },
 ];
 

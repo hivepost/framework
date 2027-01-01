@@ -371,7 +371,7 @@ async fn restore_site_cli_reverts_data_and_database_with_safety_backup() {
     assert!(ok, "restore-site 失败：{stderr}\n{stdout}");
     let report: Value = serde_json::from_str(&stdout).unwrap();
     assert_eq!(report["format"], "hivepost-server-backup");
-    assert_eq!(report["schemaVersion"], 15);
+    assert_eq!(report["schemaVersion"], 16);
     assert_eq!(report["previousDataRemoved"], true);
     assert_eq!(report["restorePlanCleared"], true);
     let safety_name = report["safetyBackup"].as_str().unwrap().to_string();
@@ -442,7 +442,7 @@ async fn restore_site_cli_reverts_data_and_database_with_safety_backup() {
         .await
         .unwrap()
         .get(0);
-    assert_eq!(schema_version, 15);
+    assert_eq!(schema_version, 16);
     drop(client);
 
     // 12) 重启恢复后的站点：readyz 200；备份前账号可登录，备份后账号认证失败。

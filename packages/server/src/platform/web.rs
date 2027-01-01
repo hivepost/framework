@@ -364,6 +364,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .route("/account", get(account_page))
         .route("/console", get(super::console::console_page))
         .route("/api/auth/logout", post(auth_logout))
+        .route("/api/auth/handoff", post(auth_handoff_issue))
         .route("/api/auth/password", post(auth_password))
         .route("/api/auth/totp/setup", post(auth_totp_setup))
         .route("/api/auth/totp/confirm", post(auth_totp_confirm))
@@ -425,6 +426,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .route("/api/auth/setup", post(auth_setup))
         .route("/api/auth/login", post(auth_login))
         .route("/api/auth/login/totp", post(auth_login_totp))
+        .route("/api/auth/handoff/exchange", post(auth_handoff_exchange))
         .route(
             "/api/auth/password-reset/request",
             post(password_reset_request),
@@ -981,6 +983,102 @@ fn allowed_login_next_paths() -> Vec<String> {
         "/account".to_string(),
         "/studio".to_string(),
     ]
+}
+
+/// 主机间登录交接的 next 校验：只允许安全站内相对路径并命中既有登录 next 白名单
+/// （拒绝 `//`、`scheme://`、反斜杠、控制字符/空白、查询片段与白名单外路径）。
+fn validate_handoff_next_path(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err("nextPath 需为白名单内的站内相对路径");
+    }
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return Err("nextPath 不能包含控制字符、空白或反斜杠");
+    }
+    if raw.starts_with("//") || raw.contains("://") {
+        return Err("nextPath 必须是站内相对路径，不能是协议地址或协议相对地址");
+    }
+    if !raw.starts_with('/') || raw.contains('?') || raw.contains('#') {
+        return Err("nextPath 需为白名单内的站内相对路径（不含查询串或片段）");
+    }
+    if !allowed_login_next_paths()
+        .iter()
+        .any(|allowed| allowed == raw)
+    {
+        return Err("nextPath 不在允许的登录后落点白名单内");
+    }
+    Ok(raw.to_string())
+}
+
+fn with_no_store(mut response: Response) -> Response {
+    response.headers_mut().insert(
+        header::CACHE_CONTROL,
+        header::HeaderValue::from_static("no-store"),
+    );
+    response
+}
+
+fn sanitize_audit_host(raw: &str) -> String {
+    let cleaned: String = raw
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(255)
+        .collect();
+    let trimmed = cleaned.trim();
+    if trimmed.is_empty() {
+        "unknown".to_string()
+    } else {
+        trimmed.to_string()
+    }
+}
+
+/// 登录交接审计：仅记元信息（accountId / targetHost / reason / TTL / requestId），
+/// 绝不落明文 code 或 next 路径内容。
+#[allow(clippy::too_many_arguments)]
+async fn record_handoff_audit(
+    state: &PlatformWebState,
+    actor_id: Option<&str>,
+    action: &'static str,
+    outcome: &'static str,
+    reason: &str,
+    target_host: &str,
+    request_id: &str,
+    extra: Value,
+) {
+    let target = sanitize_audit_host(target_host);
+    let mut detail = json!({
+        "accountId": actor_id,
+        "targetHost": target,
+        "reason": reason,
+        "requestId": request_id,
+    });
+    if action == "auth.handoff.issue" {
+        detail["ttlSecs"] = json!(super::auth::HANDOFF_CODE_TTL_SECS);
+    }
+    if let (Some(detail_map), Some(extra_map)) = (detail.as_object_mut(), extra.as_object()) {
+        for (key, value) in extra_map {
+            detail_map.insert(key.clone(), value.clone());
+        }
+    }
+    state
+        .auth
+        .record_instance_audit(
+            actor_id,
+            if actor_id.is_some() {
+                "account"
+            } else {
+                "system"
+            },
+            action,
+            outcome,
+            Some(request_id),
+            Some("host"),
+            Some(&target),
+            detail,
+        )
+        .await;
 }
 
 fn escape_html(raw: &str) -> String {
@@ -1679,6 +1777,268 @@ async fn auth_logout(
             response
         }
         Err(error) => error.into_response(),
+    }
+}
+
+// -------------------- 主机间登录交接（host-only + 一次性 code） --------------------
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HandoffIssueRequest {
+    target_host: String,
+    #[serde(default)]
+    next_path: Option<String>,
+}
+
+/// 发起主机间登录交接：登录态 + CSRF；目标主机必须是当前生效绑定表的精确主机绑定或规范主域名，
+/// 拒绝当前主机/未绑定主机/非法输入；返回一次性 code（仅本次响应回显，库中只存哈希）。
+async fn auth_handoff_issue(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let request_id = request_ctx.request_id.clone();
+    let account_id = session.account_id.clone();
+    let request: HandoffIssueRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            record_handoff_audit(
+                &state,
+                Some(&account_id),
+                "auth.handoff.issue",
+                "failure",
+                "validation",
+                "",
+                &request_id,
+                json!({}),
+            )
+            .await;
+            return with_no_store(json_error(
+                StatusCode::BAD_REQUEST,
+                "auth.validation",
+                "请求体必须包含 targetHost（可选 nextPath）且不得含未知字段",
+            ));
+        }
+    };
+    let table = state.routing.current();
+    let target_host = match table.handoff_target(&request.target_host) {
+        Ok(target) => target,
+        Err(message) => {
+            record_handoff_audit(
+                &state,
+                Some(&account_id),
+                "auth.handoff.issue",
+                "failure",
+                "auth.handoff-target",
+                &request.target_host,
+                &request_id,
+                json!({}),
+            )
+            .await;
+            return with_no_store(json_error(
+                StatusCode::BAD_REQUEST,
+                "auth.handoff-target",
+                &message,
+            ));
+        }
+    };
+    let current_host = super::routing::request_host_lower(&headers).unwrap_or_default();
+    if current_host == target_host {
+        record_handoff_audit(
+            &state,
+            Some(&account_id),
+            "auth.handoff.issue",
+            "failure",
+            "current-host",
+            &target_host,
+            &request_id,
+            json!({}),
+        )
+        .await;
+        return with_no_store(json_error(
+            StatusCode::BAD_REQUEST,
+            "auth.handoff-target",
+            "目标主机不能是当前主机",
+        ));
+    }
+    let next_path = match request.next_path.as_deref() {
+        None => None,
+        Some(raw) => match validate_handoff_next_path(raw) {
+            Ok(path) => Some(path),
+            Err(message) => {
+                record_handoff_audit(
+                    &state,
+                    Some(&account_id),
+                    "auth.handoff.issue",
+                    "failure",
+                    "auth.handoff-next",
+                    &target_host,
+                    &request_id,
+                    json!({}),
+                )
+                .await;
+                return with_no_store(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "auth.handoff-next",
+                    message,
+                ));
+            }
+        },
+    };
+    match state
+        .auth
+        .issue_handoff(&session, &target_host, next_path.as_deref(), &request_id)
+        .await
+    {
+        Ok(ticket) => {
+            record_handoff_audit(
+                &state,
+                Some(&account_id),
+                "auth.handoff.issue",
+                "success",
+                "issued",
+                &ticket.target_host,
+                &request_id,
+                json!({ "hasNextPath": ticket.next_path.is_some() }),
+            )
+            .await;
+            with_no_store(
+                Json(json!({
+                    "code": ticket.code,
+                    "targetHost": ticket.target_host,
+                    "expiresInSec": ticket.expires_in_secs,
+                    "expiresAtMs": ticket.expires_at_ms,
+                    "nextPath": ticket.next_path,
+                }))
+                .into_response(),
+            )
+        }
+        Err(error) => {
+            record_handoff_audit(
+                &state,
+                Some(&account_id),
+                "auth.handoff.issue",
+                "failure",
+                error.code,
+                &target_host,
+                &request_id,
+                json!({}),
+            )
+            .await;
+            with_no_store(error.into_response())
+        }
+    }
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct HandoffExchangeRequest {
+    code: String,
+    #[serde(default)]
+    next_path: Option<String>,
+}
+
+/// 兑换主机间登录交接 code：公开路由（protected_guard 之外，经 Host/Origin 守卫）；
+/// 原子单次消费后签发目标主机 host-only 会话（Set-Cookie 永不带 Domain，no-store）；
+/// 错误统一 `auth.handoff-invalid`，不泄露码存在性/状态细节。
+async fn auth_handoff_exchange(
+    State(state): State<PlatformWebState>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Extension(log_ctx): Extension<RequestLogContext>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    let request_id = request_ctx.request_id.clone();
+    let target_host = super::routing::request_host_lower(&headers).unwrap_or_default();
+    let request: HandoffExchangeRequest = match serde_json::from_slice(&body) {
+        Ok(request) => request,
+        Err(_) => {
+            record_handoff_audit(
+                &state,
+                None,
+                "auth.handoff.exchange",
+                "failure",
+                "validation",
+                &target_host,
+                &request_id,
+                json!({}),
+            )
+            .await;
+            return with_no_store(json_error(
+                StatusCode::BAD_REQUEST,
+                "auth.validation",
+                "请求体必须包含 code（可选 nextPath）且不得含未知字段",
+            ));
+        }
+    };
+    let requested_next = match request.next_path.as_deref() {
+        None => None,
+        Some(raw) => match validate_handoff_next_path(raw) {
+            Ok(path) => Some(path),
+            Err(message) => {
+                record_handoff_audit(
+                    &state,
+                    None,
+                    "auth.handoff.exchange",
+                    "failure",
+                    "auth.handoff-next",
+                    &target_host,
+                    &request_id,
+                    json!({}),
+                )
+                .await;
+                return with_no_store(json_error(
+                    StatusCode::BAD_REQUEST,
+                    "auth.handoff-next",
+                    message,
+                ));
+            }
+        },
+    };
+    if target_host.is_empty() {
+        return with_no_store(json_error(
+            StatusCode::UNAUTHORIZED,
+            "auth.handoff-invalid",
+            "登录交接码无效、已过期或不属于此主机",
+        ));
+    }
+    let presented = cookie_session_token(&headers);
+    match state
+        .auth
+        .exchange_handoff(
+            &request.code,
+            &target_host,
+            presented.as_deref(),
+            &request_id,
+        )
+        .await
+    {
+        Ok((issued, stored_next)) => {
+            log_ctx.set_actor(&issued.session.username);
+            log_ctx.set_workspace(issued.session.workspace_id.as_deref().unwrap_or("none"));
+            let mut body = session_json(&issued);
+            if let Some(path) = requested_next.or(stored_next) {
+                body["redirectTo"] = json!(path);
+            }
+            let fields = match instance_public_fields(&state, Some(&issued.session)).await {
+                Ok(value) => value,
+                Err(response) => return with_no_store(response),
+            };
+            merge_public_fields(&mut body, fields);
+            let mut response = Json(body).into_response();
+            // host-only：签发目标主机主机绑定会话，Set-Cookie 永不带 Domain。
+            if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
+                &issued.token,
+                state.cookie_secure,
+                None,
+            )) {
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+            }
+            with_no_store(response)
+        }
+        Err(error) => with_no_store(error.into_response()),
     }
 }
 

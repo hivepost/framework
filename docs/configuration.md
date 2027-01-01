@@ -59,9 +59,9 @@
 | `bindings[].surface` | string | 是 | `public-site` / `space` / `studio` / `account` / `workspace` / `console` |
 | `bindings[].canonical` | bool | 否 | 默认 `true`；每个业务面**恰好一个** canonical 绑定；`false` 为别名入口（跳转到该业务面 canonical 地址） |
 | `bindings[].frontend` | string | 否 | 预留给业务面自定义前端；当前必须省略或等于该业务面默认前端（`theme` / `public` / `studio` / `account` / `workspace` / `console`） |
-| `bindings[].sessionScope` | string | 否 | `host-only`（默认，会话 Cookie 不带 `Domain`）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名去端口>`）；需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时必须显式启用，且精确主机须位于规范主域名之下 |
+| `bindings[].sessionScope` | string | 否 | `host-only`（默认，会话 Cookie 不带 `Domain`）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名去端口>`）。需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时默认 `host-only`，跨主机登录走一次性 code 登录交接（`POST /api/auth/handoff` → 目标主机 `POST /api/auth/handoff/exchange`，详见 [api.md](api.md) §2.1）；仅当需要父域自动共享登录态时才显式启用 `shared-parent`（且精确主机须位于规范主域名之下，控制台保存需二次确认） |
 
-- 语义与分发规则见 [api.md](api.md) §2.1；示例见该节 JSON。
+- 语义与分发规则见 [api.md](api.md) §2.1；示例见该节 JSON。主机间登录交接（`POST /api/auth/handoff`、`POST /api/auth/handoff/exchange`）只需绑定表中有精确主机绑定或规范主域名即可使用，不要求 `shared-parent`；一次性 code 表 `auth_handoff_codes`（迁移 16）只存 SHA-256 哈希、TTL 90s、单次消费，不进平台备份清单。
 - 控制台「系统 → 路由与域名」可查看当前生效表与来源、编辑保存写回该文件（保存前校验、临时文件原子替换、Unix `0600`、热加载立即生效）、恢复内置默认（删除文件），并做 Host + method + path 解析预览；危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`）需二次确认；保存与恢复记审计 `routing.binding.update` / `routing.binding.delete`（仅元信息）。`HIVEPOST_BASE_DOMAIN` 生效时该页面只读（写接口返回 `409 routing.env-conflict`）。
 - 环境变量模式（未使用站点目录）下该文件路径为 `<data-dir>/config/routes.json`。
 - 与 `HIVEPOST_BASE_DOMAIN` 互斥（同时配置启动 fail-closed）。若同时存在，请删除其一（推荐 `routes.json`）。
@@ -174,7 +174,7 @@
 ## 6. 平台数据库与 schema
 
 - 连接 PostgreSQL 时自动应用待执行迁移：**带校验和与数据库锁**，已应用的迁移不会被改写；连接串要求见 §2。
-- 当前平台 schema 版本：**v15**（迁移 15 新增 `agent_conversations` 对话归属表；平台备份表清单为 31 表）。schema 常量位于 `packages/server/src/platform/migrations.rs`，备份表清单随迁移演进（`BACKUP_TABLES_V15` 等）。
+- 当前平台 schema 版本：**v16**（迁移 15 新增 `agent_conversations` 对话归属表；迁移 16 新增临时认证表 `auth_handoff_codes` 存主机间登录交接一次性 code 的 SHA-256 哈希，与 `login_challenges` 同类不进备份，平台备份表清单仍为 31 表）。schema 常量位于 `packages/server/src/platform/migrations.rs`，备份表清单随迁移演进（`BACKUP_TABLES_V15` / `BACKUP_TABLES_V16` 等）。
 - 降级保护：站点数据 schema 或版本高于当前程序时启动 fail-closed（`site.state-ahead` / `site.version-ahead`）。
 - 应用库禁止使用 PostgreSQL 超级用户角色；迁移、备份、恢复都在非超级用户应用角色下完成。
 

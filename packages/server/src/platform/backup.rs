@@ -269,6 +269,8 @@ const BACKUP_TABLES_V13: &[&str] = &[
 
 /// schema v15 平台表清单（31 表 = v13 30 表 + `agent_conversations`；v14 只加账号公开资料列，
 /// v15 新增成员 Agent 对话归属表；对话正文仍在本机 `data/ops/agent.json`）。
+/// schema v16 只新增临时认证表 `auth_handoff_codes`（与 `login_challenges` 同类，不进备份清单），
+/// 平台备份表清单仍为 31 表（`BACKUP_TABLES_V16` 与 v15 相同）。
 const BACKUP_TABLES_V15: &[&str] = &[
     "roles",
     "accounts",
@@ -303,6 +305,8 @@ const BACKUP_TABLES_V15: &[&str] = &[
     "schema_migrations",
 ];
 
+const BACKUP_TABLES_V16: &[&str] = BACKUP_TABLES_V15;
+
 fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
     if schema_version <= 2 {
         BACKUP_TABLES_V2
@@ -318,8 +322,10 @@ fn backup_tables_for_schema(schema_version: i32) -> &'static [&'static str] {
         BACKUP_TABLES_V12
     } else if schema_version <= 14 {
         BACKUP_TABLES_V13
-    } else {
+    } else if schema_version == 15 {
         BACKUP_TABLES_V15
+    } else {
+        BACKUP_TABLES_V16
     }
 }
 
@@ -5952,6 +5958,8 @@ mod tests {
         assert_eq!(backup_tables_for_schema(13), BACKUP_TABLES_V13);
         assert_eq!(backup_tables_for_schema(14), BACKUP_TABLES_V13);
         assert_eq!(backup_tables_for_schema(15), BACKUP_TABLES_V15);
+        assert_eq!(backup_tables_for_schema(16), BACKUP_TABLES_V16);
+        assert_eq!(BACKUP_TABLES_V16.len(), 31);
         // v3 旧备份：19 表集合可读取/校验（不含 workspace_recovery_claims）。
         assert!(!BACKUP_TABLES_V3.contains(&"workspace_recovery_claims"));
         assert!(BACKUP_TABLES.contains(&"workspace_recovery_claims"));

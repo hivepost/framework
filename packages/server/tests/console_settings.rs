@@ -1033,7 +1033,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     let verified = json_body(&body);
     assert_eq!(verified["ok"], true);
     assert_eq!(verified["report"]["format"], "hivepost-server-backup");
-    assert_eq!(verified["report"]["platform"]["schemaVersion"], 15);
+    assert_eq!(verified["report"]["platform"]["schemaVersion"], 16);
     assert!(
         verified["report"]["platform"]["tables"]["accounts"]
             .as_u64()
@@ -1152,7 +1152,7 @@ async fn console_maintenance_backup_status_and_totp_state() {
     // 备份版本高于当前程序：校验返回精确 reason（平台 schema 超前 / 备份格式超前）并提示升级。
     let manifest_raw = fs::read_to_string(backup_dir.join("manifest.json")).unwrap();
     for (dir_name, key, value, reason) in [
-        ("future-schema", "schema", 16u64, "platform.schema-ahead"),
+        ("future-schema", "schema", 17u64, "platform.schema-ahead"),
         (
             "future-format",
             "format",

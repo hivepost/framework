@@ -8,6 +8,7 @@
 ### 1.1 会话与 CSRF
 
 - 登录成功后服务端下发 Cookie `hivepost_session=<token>`：`Path=/; HttpOnly; SameSite=Strict`；非回环绑定或显式 `HIVEPOST_COOKIE_SECURE` 时附加 `Secure`。默认是主机绑定 Cookie（不带 `Domain`）；仅当路由绑定表显式启用 `sessionScope: shared-parent` 时追加 `Domain=<规范主域名>`（退出登录的清除 Cookie 使用同一作用域）。
+- 主机间登录交接坚持 host-only：`POST /api/auth/handoff` 签发一次性 code（TTL 90s，库中只存 SHA-256 哈希），目标主机 `POST /api/auth/handoff/exchange` 原子单次消费后签发**目标主机 host-only 会话**（`Set-Cookie` 无 `Domain`），不依赖 `shared-parent`。详见 §2.1。
 - 会话是平台会话（PostgreSQL 存储），与工作区端到端密钥、集成 API Token、`HIVEPOST_MCP_TOKEN` 完全隔离。
 - **所有会改变状态的会话接口**（`POST` / `PUT` / `DELETE` / `PATCH`）都要求请求头 `X-Hivepost-CSRF: <session.csrfToken>`；令牌由 `GET /api/auth/me` 返回。缺失或不匹配返回 `403 auth.csrf`。
 - 强制改密（口令策略版本过期）的受限会话只允许打开 `/account` 等页面壳与改密接口，其他接口返回 `403 auth.password-change-required`。
@@ -27,7 +28,7 @@
 | HTTP | 含义 | 典型 `code` |
 |---|---|---|
 | 400 | 字段校验失败 / 非法配置 | `agent.message`、`update.window`、`content.body`、`agent.policy` |
-| 401 | 未登录 / 会话失效 | `auth.required` |
+| 401 | 未登录 / 会话失效 / 登录交接码无效 | `auth.required`、`auth.handoff-invalid` |
 | 403 | 权限、CSRF、受限会话、只读配置、Host/Origin 守卫 | `auth.csrf`、`auth.host`、`auth.origin`、`console.forbidden`、`auth.password-change-required`、`workspace.forbidden`、`agent.read-only`、`agent.tool-forbidden` |
 | 404 | 不存在或无权访问（成员跨账号访问统一 404，不泄露存在性）；精确绑定主机未开放的业务接口或未绑定主机 | `agent.not-found`、`content.not-found`、`http.not-found` |
 | 405 | 主机/业务面不接受该方法或该写入（只读的公开空间主机、精确主机上的未归属写入、非规范别名主机写入） | `http.method-not-allowed` |
@@ -84,7 +85,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
   "bindings": [
     { "id": "site",    "host": "example.com",       "pathPrefix": "/",         "surface": "public-site" },
     { "id": "space",   "host": "space.example.com", "pathPrefix": "/",         "surface": "space" },
-    { "id": "studio",  "host": "studio.example.com","pathPrefix": "/",         "surface": "studio", "sessionScope": "shared-parent" },
+    { "id": "studio",  "host": "studio.example.com","pathPrefix": "/",         "surface": "studio" },
     { "id": "account", "host": "example.com",       "pathPrefix": "/account",  "surface": "account" },
     { "id": "workspace","host": "example.com",      "pathPrefix": "/workspace","surface": "workspace" },
     { "id": "console", "host": "example.com",       "pathPrefix": "/console",  "surface": "console" }
@@ -101,16 +102,18 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | 精确主机（`studio.example.com` / `admin.example.com`） | `GET/HEAD /`（及原生 `/studio`、`/console`） | 改写为 `/studio` 或 `/console` |
 | 任意绑定主机 | `GET /assets/*`、`/media/*` | 直通（共享静态资源/媒体） |
 | 精确主机 | `/api/studio/*`、`/api/console/*`、`/api/auth/me` 等该主机绑定业务面的接口 | 直通（写请求仍须同站 `Origin` + CSRF；非 canonical 别名主机拒绝写入 `405`） |
+| 任意绑定主机 | `POST /api/auth/handoff`、`POST /api/auth/handoff/exchange` | 显式直通（主机间登录交接的最小路径，不归属业务面；只读 `space` 主机也只额外放行这两条 POST；非规范别名主机写仍 `405`） |
 | 精确主机 | 其它 `/api/*` | `404` `http.not-found` |
 | 精确主机 | 其它页面 GET/HEAD | `302` → 主域名同路径与查询串；其余写请求 `405` |
 | 别名绑定（`canonical: false`，如 `www.example.com` → `public-site`） | GET/HEAD | 跳转（302/301）到该业务面 canonical 绑定的规范地址 |
 | 未绑定任何主机 | 任意 | Host 守卫 `403 auth.host`（精确主机绑定会动态加入允许集合）；若因精确绑定存在而该主机无可用绑定 → `404 http.not-found` |
 
 - **Host/Origin 守卫**：允许集合 = 基础集合（回环、绑定地址、`HIVEPOST_ALLOWED_HOSTS`）∪ 绑定表精确主机 ∪ `primaryHost`，热加载即时生效。`Origin` 与 `Host` 使用同一集合。
-- **Cookie 作用域**：`sessionScope: shared-parent` 才在会话/清除 Cookie 上追加 `Domain=<primaryHost 去掉端口>`（要求所有精确主机都在该主域名之下）；需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时**必须**启用，否则启动校验失败。默认 `host-only`。
+- **Cookie 作用域**：`sessionScope: shared-parent` 才在会话/清除 Cookie 上追加 `Domain=<primaryHost 去掉端口>`（要求所有精确主机都在该主域名之下）；默认 `host-only`。需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时可直接使用 `host-only`，由下方的主机间登录交接（一次性 code）完成跨主机登录，无需共享父域 Cookie；仅在需要父域自动共享登录态时显式启用 `shared-parent`（控制台保存视为危险变更）。
 - **校验（fail-closed）**：每业务面恰好一个 canonical 绑定；`(host, pathPrefix)` 唯一；`host` 只能 `*` 或 `主机[:端口]`（通配 `*.domain` 暂不支持）；`pathPrefix` 不能与 `/api`、`/assets`、`/media` 冲突；`frontend` 目前只接受业务面默认前端；存在精确主机绑定时必须能确定规范主域名；启动期非法拒绝启动（`routing.config`）；运行期非法更新保留上一份有效表并在 stderr 报告，删除文件恢复内置默认。
 - **对外链接**：`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml` 全部按绑定表 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`）；维护模式在公开空间主机返回 503 维护页、在创作台/控制台主机对非管理员返回 503。
 - **兼容写法**：`HIVEPOST_BASE_DOMAIN=<主域名>` 展开为内置绑定表（`*` 路径绑定中 `space`/`studio` 为非 canonical 跳转 + `space.<base>`、`studio.<base>` 精确主机绑定 + `shared-parent`）；与 `config/routes.json` 互斥。
+- **主机间登录交接（host-only + 一次性 code）**：`POST /api/auth/handoff`（登录态 + `X-Hivepost-CSRF`，请求体 `{ targetHost, nextPath? }`）在当前主机为目标主机签发一次性 code：`targetHost` 必须是当前生效绑定表的精确主机绑定或规范主域名（大小写规范化、拒绝协议/路径/IP/当前主机/未绑定主机，失败 `400 auth.handoff-target`）；`nextPath` 仅接受既有登录 next 白名单（`/workspace`、`/console`、`/account`、`/studio`），拒绝 `//`、`scheme://`、反斜杠、控制字符与白名单外路径（`400 auth.handoff-next`）；响应 `{ code, targetHost, expiresInSec: 90, expiresAtMs, nextPath }` 且 `Cache-Control: no-store`，明文 code 仅本次回显。`POST /api/auth/handoff/exchange` 为公开路由（`protected_guard` 之外，仍经 Host/Origin 守卫；请求体 `{ code, nextPath? }`）：迁移 16 的 `auth_handoff_codes` 表只存 code 的 SHA-256 哈希、`account_id`、`target_host`、可选 `next_path`、`expires_at` 与 `consumed_at`，以 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host` 原子单次消费（防并发重放），过期/已用/主机不符/伪造/空 code 统一 `401 auth.handoff-invalid`；消费成功后签发目标主机 host-only 会话（`Set-Cookie` 永不带 `Domain`，`Cache-Control: no-store`，响应会话 JSON 与登录一致并带 `redirectTo`），会话语义与正常登录一致（停用账号拒绝、受限会话/强制改密保持、TOTP 账号必须已在原主机完成 MFA）；`next` 仍仅允许上述白名单（`400 auth.handoff-next`）。审计 `auth.handoff.issue` / `auth.handoff.exchange`（成功与失败）只记 `accountId`、`targetHost`、`reason`、`ttlSecs`（签发）与 `requestId`，不落明文 code 或 next 路径值；过期/已消费记录在后续签发/兑换时机会式清理；账号停用时兑换拒绝，改密/重置口令/确认 TOTP 时未消费交接码同步失效。
 - **控制台编辑与预览**：控制台「系统 → 路由与域名」接口 `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`（实例管理员 + CSRF）只读写 `config/routes.json`：`GET` 返回来源（`routes-file` / `base-domain-env` / `builtin-default`）、`canEdit`、`envLocked`、`lastError` 与当前绑定表；`POST` 先按 `RoutingTable::from_json` 校验，危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`）返回 `409 routing.confirm-required` 与 `dangers[]`，携带 `confirmDangerous: true` 才落盘（原子写、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时 `409 routing.env-conflict`）；`DELETE` 删除 `config/routes.json` 恢复内置默认（未使用文件时 `409 routing.not-configured`）；`preview` 接收 `{ host, method?, path }`，先判 Host 守卫（`403 auth.host`），再返回 `continue`（含 `rewrittenPath`）/ `redirect`（`status`/`location`/`cacheControl`）/ `reject`（`status`/`code`/`message`）。审计 `routing.binding.update` / `routing.binding.delete` 仅记元信息（绑定数量、增删改计数、变更字段键、主域名、别名重定向、危险类型），不落整表。
 
 ## 3. API 分组
@@ -123,6 +126,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 |---|---|---|
 | `GET` | `/api/auth/me` | 当前会话、CSRF 令牌、用户公开字段、角色、安装档位、`redirectTo`、受限状态 |
 | `POST` | `/api/auth/login`、`/api/auth/login/totp`、`/api/auth/logout` | 登录 / TOTP 挑战 / 退出 |
+| `POST` | `/api/auth/handoff`、`/api/auth/handoff/exchange` | 主机间登录交接：已登录主机 + CSRF 签发一次性 code（`{ targetHost, nextPath? }`，TTL 90s）；目标主机公开兑换并签发 host-only 会话（`{ code, nextPath? }`；失败统一 `401 auth.handoff-invalid`）；审计 `auth.handoff.issue` / `auth.handoff.exchange` 仅元信息 |
 | `POST` | `/api/auth/setup` | 首次初始化实例管理员（远程需一次性令牌） |
 | `POST` | `/api/auth/password`、`/api/auth/password-reset/request`、`/api/auth/password-reset/confirm` | 改密 / 忘记口令申请 / 令牌重置 |
 | `POST` | `/api/auth/totp/setup`、`/api/auth/totp/confirm`、`/api/auth/totp/disable` | TOTP 绑定 / 确认 / 停用 |

@@ -36,6 +36,9 @@ pub const TOTP_CHALLENGE_MAX_ATTEMPTS: i32 = 5;
 /// 未确认 TOTP 绑定超时（毫秒），超时可覆盖重来。
 pub const TOTP_PENDING_TTL_MS: i64 = 10 * 60 * 1000;
 
+/// 主机间登录交接一次性 code 的生存期（秒，60–120）。
+pub const HANDOFF_CODE_TTL_SECS: u64 = 90;
+
 const SETUP_LOCK_KEY: i64 = 0x544C_5030_0002;
 const PASSWORD_SCHEME: &str = "argon2id";
 const DUMMY_PASSWORD: &str = "hivepost-dummy-password-for-timing";
@@ -176,6 +179,31 @@ pub struct IssuedSession {
     pub expires_at_ms: u64,
     pub session: PlatformSession,
     pub workspaces: Vec<WorkspaceView>,
+}
+
+/// 主机间登录交接签发结果（明文 code 只在本次响应回显一次，库中只存 SHA-256 哈希）。
+#[derive(Clone, Debug)]
+pub struct HandoffTicket {
+    pub code: String,
+    pub target_host: String,
+    pub next_path: Option<String>,
+    pub expires_in_secs: u64,
+    pub expires_at_ms: u64,
+}
+
+#[allow(clippy::large_enum_variant)]
+enum HandoffExchangeOutcome {
+    Success {
+        issued: IssuedSession,
+        next_path: Option<String>,
+    },
+    Invalid {
+        reason: &'static str,
+        account_id: Option<String>,
+    },
+    Disabled {
+        account_id: String,
+    },
 }
 
 /// setup 可选安装档位/首次体验参数（ADR 0110 §4.2，D2/D3/D4）。
@@ -509,6 +537,184 @@ impl PlatformAuth {
         )
         .await;
         Ok(())
+    }
+
+    /// 签发主机间登录交接一次性 code（host-only 跨主机登录第一步）：只存 SHA-256 哈希，
+    /// 绑定账号、目标主机与可选安全站内 next，短 TTL；目标主机校验由调用方按生效绑定表完成。
+    pub async fn issue_handoff(
+        &self,
+        session: &PlatformSession,
+        target_host: &str,
+        next_path: Option<&str>,
+        request_id: &str,
+    ) -> Result<HandoffTicket, AuthError> {
+        let _ = request_id;
+        let account_id = session.account_id.clone();
+        let code = random_hex(32);
+        let code_hash = hash_handoff_code(&code);
+        let target_host = target_host.to_string();
+        let next_path = next_path.map(str::to_string);
+        let target_for_db = target_host.clone();
+        let next_for_db = next_path.clone();
+        let expires_at_ms: Option<i64> = self
+            .db
+            .run(move |client| {
+                let account_id = account_id.clone();
+                let code_hash = code_hash.clone();
+                let target_host = target_for_db.clone();
+                let next_path = next_for_db.clone();
+                Box::pin(async move {
+                    let tx = begin_scoped_tx(client, &DbScope::Instance).await?;
+                    let next_bind: Option<&str> = next_path.as_deref();
+                    let row = tx
+                        .query_opt(
+                            "INSERT INTO hivepost_platform.auth_handoff_codes
+                               (code_hash, account_id, target_host, next_path, expires_at)
+                             SELECT $1, a.id, $2, $3, now() + make_interval(secs => $4)
+                             FROM hivepost_platform.accounts a
+                             WHERE a.id = $5 AND a.status = 'active'
+                             RETURNING (EXTRACT(EPOCH FROM expires_at) * 1000)::bigint",
+                            &[
+                                &code_hash,
+                                &target_host,
+                                &next_bind,
+                                &(HANDOFF_CODE_TTL_SECS as f64),
+                                &account_id,
+                            ],
+                        )
+                        .await?;
+                    // 机会式清理过期/已消费记录（保留 1 天便于审计诊断）。
+                    tx.execute(
+                        "DELETE FROM hivepost_platform.auth_handoff_codes
+                         WHERE expires_at < now() - interval '1 day' OR consumed_at < now() - interval '1 day'",
+                        &[],
+                    )
+                    .await?;
+                    tx.commit().await?;
+                    Ok(row.map(|row| row.get::<_, i64>(0)))
+                })
+            })
+            .await?;
+        let Some(expires_at_ms) = expires_at_ms else {
+            return Err(AuthError::forbidden("账号不可用，无法签发登录交接码"));
+        };
+        Ok(HandoffTicket {
+            code,
+            target_host,
+            next_path,
+            expires_in_secs: HANDOFF_CODE_TTL_SECS,
+            expires_at_ms: expires_at_ms.max(0) as u64,
+        })
+    }
+
+    /// 兑换主机间登录交接 code（host-only 跨主机登录第二步）：原子单次消费（过期/已用/主机不符
+    /// 统一 `auth.handoff-invalid`），消费与签发目标主机会话在同一事务内完成；
+    /// 会话语义与正常登录一致（停用账号拒绝、强制改密/受限状态保持、TOTP 账号必须已在原主机完成 MFA）。
+    pub async fn exchange_handoff(
+        &self,
+        code: &str,
+        target_host: &str,
+        presented_token: Option<&str>,
+        request_id: &str,
+    ) -> Result<(IssuedSession, Option<String>), AuthError> {
+        let code = code.trim().to_string();
+        let target_host = target_host.to_string();
+        let request_id = request_id.to_string();
+        let outcome = if code.is_empty() {
+            HandoffExchangeOutcome::Invalid {
+                reason: "empty-code",
+                account_id: None,
+            }
+        } else {
+            let code_hash = hash_handoff_code(&code);
+            let presented_hash = presented_token.map(hash_session_token);
+            let target_for_db = target_host.clone();
+            self.db
+                .run(move |client| {
+                    let code_hash = code_hash.clone();
+                    let presented_hash = presented_hash.clone();
+                    let target_for_db = target_for_db.clone();
+                    Box::pin(async move {
+                        exchange_handoff_transaction(
+                            client,
+                            code_hash,
+                            target_for_db,
+                            presented_hash,
+                        )
+                        .await
+                    })
+                })
+                .await?
+        };
+        match outcome {
+            HandoffExchangeOutcome::Success { issued, next_path } => {
+                self.audit_best_effort(
+                    "instance",
+                    None,
+                    "account",
+                    Some(&issued.session.account_id),
+                    "auth.handoff.exchange",
+                    "success",
+                    Some(&request_id),
+                    Some("host"),
+                    Some(&target_host),
+                    json!({
+                        "accountId": &issued.session.account_id,
+                        "targetHost": &target_host,
+                        "reason": "exchanged",
+                        "requestId": &request_id,
+                    }),
+                )
+                .await;
+                Ok((issued, next_path))
+            }
+            HandoffExchangeOutcome::Invalid { reason, account_id } => {
+                self.audit_best_effort(
+                    "instance",
+                    None,
+                    if account_id.is_some() {
+                        "account"
+                    } else {
+                        "system"
+                    },
+                    account_id.as_deref(),
+                    "auth.handoff.exchange",
+                    "failure",
+                    Some(&request_id),
+                    Some("host"),
+                    Some(&target_host),
+                    json!({
+                        "accountId": &account_id,
+                        "targetHost": &target_host,
+                        "reason": reason,
+                        "requestId": &request_id,
+                    }),
+                )
+                .await;
+                Err(handoff_invalid_error())
+            }
+            HandoffExchangeOutcome::Disabled { account_id } => {
+                self.audit_best_effort(
+                    "instance",
+                    None,
+                    "account",
+                    Some(&account_id),
+                    "auth.handoff.exchange",
+                    "failure",
+                    Some(&request_id),
+                    Some("host"),
+                    Some(&target_host),
+                    json!({
+                        "accountId": &account_id,
+                        "targetHost": &target_host,
+                        "reason": "account-disabled",
+                        "requestId": &request_id,
+                    }),
+                )
+                .await;
+                Err(handoff_invalid_error())
+            }
+        }
     }
 
     pub async fn authenticate(&self, token: &str) -> Result<Option<PlatformSession>, AuthError> {
@@ -1259,6 +1465,12 @@ impl PlatformAuth {
                         &[&target.id],
                     )
                     .await?;
+                    tx.execute(
+                        "UPDATE hivepost_platform.auth_handoff_codes SET consumed_at = now()
+                         WHERE account_id = $1 AND consumed_at IS NULL",
+                        &[&target.id],
+                    )
+                    .await?;
                     insert_audit(
                         &tx,
                         "instance",
@@ -1467,6 +1679,12 @@ impl PlatformAuth {
                         "UPDATE hivepost_platform.sessions
                          SET revoked_at = now()
                          WHERE account_id = $1 AND revoked_at IS NULL",
+                        &[&account_id],
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE hivepost_platform.auth_handoff_codes SET consumed_at = now()
+                         WHERE account_id = $1 AND consumed_at IS NULL",
                         &[&account_id],
                     )
                     .await?;
@@ -1752,6 +1970,12 @@ impl PlatformAuth {
                     )
                     .await?;
                     tx.execute(
+                        "UPDATE hivepost_platform.auth_handoff_codes SET consumed_at = now()
+                         WHERE account_id = $1 AND consumed_at IS NULL",
+                        &[&account_id],
+                    )
+                    .await?;
+                    tx.execute(
                         "DELETE FROM hivepost_platform.login_throttle WHERE bucket_key = $1",
                         &[&bucket_key],
                     )
@@ -1970,6 +2194,12 @@ impl PlatformAuth {
                         "UPDATE hivepost_platform.sessions SET revoked_at = now()
                          WHERE account_id = $1 AND revoked_at IS NULL AND id <> $2",
                         &[&account_id, &session_id],
+                    )
+                    .await?;
+                    tx.execute(
+                        "UPDATE hivepost_platform.auth_handoff_codes SET consumed_at = now()
+                         WHERE account_id = $1 AND consumed_at IS NULL",
+                        &[&account_id],
                     )
                     .await?;
                     insert_audit(
@@ -2509,6 +2739,161 @@ fn hash_challenge_id(challenge_id: &str) -> String {
     let mut hasher = Sha256::new();
     hasher.update(challenge_id.as_bytes());
     hex::encode(hasher.finalize())
+}
+
+/// 登录交接一次性 code 的 SHA-256 哈希（库中只存哈希，绝不明文）。
+fn hash_handoff_code(code: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(code.as_bytes());
+    hex::encode(hasher.finalize())
+}
+
+fn handoff_invalid_error() -> AuthError {
+    AuthError::new(
+        StatusCode::UNAUTHORIZED,
+        "auth.handoff-invalid",
+        "登录交接码无效、已过期或不属于此主机",
+    )
+}
+
+/// 在单事务内消费一次性 code 并签发目标主机会话；UPDATE ... WHERE consumed_at IS NULL
+/// 原子抢占消费权，并发重放至多一个成功。
+async fn exchange_handoff_transaction(
+    client: &mut Client,
+    code_hash: String,
+    target_host: String,
+    presented_hash: Option<String>,
+) -> Result<HandoffExchangeOutcome, tokio_postgres::Error> {
+    let tx = begin_scoped_tx(client, &DbScope::Instance).await?;
+    let row = tx
+        .query_opt(
+            "UPDATE hivepost_platform.auth_handoff_codes
+             SET consumed_at = now()
+             WHERE code_hash = $1 AND consumed_at IS NULL
+               AND expires_at > now() AND target_host = $2
+             RETURNING account_id, next_path",
+            &[&code_hash, &target_host],
+        )
+        .await?;
+    let Some(row) = row else {
+        // 诊断失败原因仅用于审计元信息（对外统一 auth.handoff-invalid，不泄露码存在性细节）。
+        let diagnostic = tx
+            .query_opt(
+                "SELECT account_id, (consumed_at IS NOT NULL), (expires_at <= now()), target_host
+                 FROM hivepost_platform.auth_handoff_codes WHERE code_hash = $1",
+                &[&code_hash],
+            )
+            .await?;
+        let (account_id, reason) = match diagnostic {
+            None => (None, "not-found"),
+            Some(row) => {
+                let account_id: String = row.get(0);
+                let consumed: bool = row.get(1);
+                let expired: bool = row.get(2);
+                let stored_target: String = row.get(3);
+                if consumed {
+                    (Some(account_id), "consumed")
+                } else if expired {
+                    (Some(account_id), "expired")
+                } else if stored_target != target_host {
+                    (Some(account_id), "host-mismatch")
+                } else {
+                    (Some(account_id), "invalid")
+                }
+            }
+        };
+        tx.commit().await?;
+        return Ok(HandoffExchangeOutcome::Invalid { reason, account_id });
+    };
+    let account_id: String = row.get(0);
+    let next_path: Option<String> = row.get(1);
+    let account = tx
+        .query_opt(
+            "SELECT a.username, a.display_name, a.status, a.password_policy_version,
+                    COALESCE(a.public_handle, a.username),
+                    EXISTS(SELECT 1 FROM hivepost_platform.instance_role_grants g
+                           WHERE g.account_id = a.id AND g.role_id = 'instance_admin'),
+                    EXISTS(SELECT 1 FROM hivepost_platform.account_totp t
+                           WHERE t.account_id = a.id AND t.confirmed_at IS NOT NULL)
+             FROM hivepost_platform.accounts a WHERE a.id = $1",
+            &[&account_id],
+        )
+        .await?;
+    let Some(account) = account else {
+        tx.commit().await?;
+        return Ok(HandoffExchangeOutcome::Invalid {
+            reason: "account-missing",
+            account_id: Some(account_id),
+        });
+    };
+    let username: String = account.get(0);
+    let display_name: String = account.get(1);
+    let status: String = account.get(2);
+    let password_policy_version: i32 = account.get(3);
+    let public_handle: String = account.get(4);
+    let instance_admin: bool = account.get(5);
+    let totp_enabled: bool = account.get(6);
+    if status != "active" {
+        tx.commit().await?;
+        return Ok(HandoffExchangeOutcome::Disabled { account_id });
+    }
+    if let Some(presented_hash) = presented_hash.as_deref() {
+        tx.execute(
+            "UPDATE hivepost_platform.sessions SET revoked_at = now()
+             WHERE token_hash = $1 AND account_id = $2 AND revoked_at IS NULL",
+            &[&presented_hash, &account_id],
+        )
+        .await?;
+    }
+    let workspaces = list_workspaces_generic(&tx, &account_id).await?;
+    let selected = workspaces.first();
+    let token = random_hex(32);
+    let csrf_token = random_hex(32);
+    let expires_at_ms = insert_session(
+        &tx,
+        &account_id,
+        selected.map(|workspace| workspace.id.as_str()),
+        &hash_session_token(&token),
+        &csrf_token,
+    )
+    .await?;
+    // 机会式清理过期/已消费记录（保留 1 天便于审计诊断）。
+    tx.execute(
+        "DELETE FROM hivepost_platform.auth_handoff_codes
+         WHERE expires_at < now() - interval '1 day' OR consumed_at < now() - interval '1 day'",
+        &[],
+    )
+    .await?;
+    tx.commit().await?;
+    let expires_at_ms = expires_at_ms.max(0) as u64;
+    let session = PlatformSession {
+        session_id: String::new(),
+        account_id,
+        username,
+        public_handle,
+        display_name,
+        status,
+        workspace_id: selected.map(|workspace| workspace.id.clone()),
+        workspace_role: selected.map(|workspace| workspace.role.clone()),
+        workspace_slug: selected.map(|workspace| workspace.slug.clone()),
+        workspace_name: selected.map(|workspace| workspace.name.clone()),
+        instance_admin,
+        csrf_token: csrf_token.clone(),
+        expires_at_ms,
+        password_change_required: instance_admin
+            && password_policy_version < PASSWORD_POLICY_VERSION,
+        totp_enabled,
+    };
+    Ok(HandoffExchangeOutcome::Success {
+        issued: IssuedSession {
+            token,
+            csrf_token,
+            expires_at_ms,
+            session,
+            workspaces,
+        },
+        next_path,
+    })
 }
 
 fn hivepost_server_base32(secret: &[u8]) -> String {

@@ -58,7 +58,7 @@ cargo build -p hivepost-server --bins
 - **兼容写法**：`HIVEPOST_BASE_DOMAIN=<规范站点主机>`（公网如 `example.com`，本地如 `localhost:4318`）等价于内置的 `space.<base>` / `studio.<base>` 子域名绑定表（与 `routes.json` 互斥）。
 - **DNS 与反向代理**：为绑定表中的精确主机（如 `space`、`studio`、`admin`）各建指向反向代理的 `A`/`AAAA`/`CNAME` 记录；反向代理必须把**原始 `Host` 头**原样转发给 `hivepost-server`（不要改写成上游 `127.0.0.1:4318`），并把所有主机路由到同一后端。
 - **Host/Origin 守卫**：精确主机（含绑定表里的端口写法）随绑定表动态并入允许列表，移除绑定即失效；未绑定的未知主机仍 `403 auth.host`。
-- **Cookie 作用域**：默认 `host-only`（各主机各自会话、不设 `Domain`）。把需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时，必须显式设置 `sessionScope: shared-parent`（会话/清除 Cookie 追加 `Domain=<主域名>`，所有精确主机须位于该主域名之下）；自托管单主域多主机且接受共享认证边界的场景才使用它。HTTPS 部署同时设置 `HIVEPOST_COOKIE_SECURE=1`，HSTS 已带 `includeSubDomains`。
+- **Cookie 作用域与主机间登录交接（host-only）**：默认 `host-only`（各主机各自会话、不设 `Domain`）。把需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时可直接使用 `host-only`：已登录主机调用 `POST /api/auth/handoff`（同站 `Origin` + CSRF，目标为绑定表精确主机或规范主域名）签发 90s 一次性 code，浏览器在目标主机 `POST /api/auth/handoff/exchange` 兑换并得到目标主机 host-only 会话（`Set-Cookie` 无 `Domain`、`Cache-Control: no-store`；库中只存 code 的 SHA-256 哈希、消费后标记、过期/已用/主机不符统一 `401 auth.handoff-invalid`）。code 只出现在 POST JSON 请求体，不进入 URL/查询串/日志/审计/Referrer；反向代理不要记录请求体或查询串，并保证两台主机均走 HTTPS、原样透传 `Host` 与 `Origin`（`Origin` 守卫按同一允许主机集合校验）。仅当需要父域自动共享登录态时才显式设置 `sessionScope: shared-parent`（会话/清除 Cookie 追加 `Domain=<主域名>`，所有精确主机须位于该主域名之下）；自托管单主域多主机且接受共享认证边界的场景才使用它。HTTPS 部署同时设置 `HIVEPOST_COOKIE_SECURE=1`，HSTS 已带 `includeSubDomains`。
 - **跳转策略**：非 canonical 别名入口（如 `www.example.com`）与精确主机上的未归属路径跳转到规范入口；`aliasRedirect` 默认 `temporary`（`302` + `Cache-Control: no-store`，便于调整绑定），确认长期稳定后可改为 `permanent`（`301`）。
 - 维护模式在 `space` 等公开主机返回 503 维护页，在创作台/控制台主机对非管理员返回 503、实例管理员仍可进入。
 
@@ -172,7 +172,7 @@ WantedBy=timers.target
 ## 8. 安全清单（公网部署）
 
 - [ ] 反向代理终止 TLS；服务本身保持回环监听；`HIVEPOST_ALLOWED_HOSTS` 只列实际域名。
-- [ ] 若启用多主机绑定（`config/routes.json` 或 `HIVEPOST_BASE_DOMAIN`）：绑定主机的 DNS 已指向反向代理，代理原样透传 `Host`；全部主机均走 HTTPS；仅在确需跨主机共享会话时使用 `sessionScope: shared-parent`，并审计该主域名下所有子域。
+- [ ] 若启用多主机绑定（`config/routes.json` 或 `HIVEPOST_BASE_DOMAIN`）：绑定主机的 DNS 已指向反向代理，代理原样透传 `Host`/`Origin` 且不记录请求体/查询串；全部主机均走 HTTPS。跨主机登录默认使用 host-only + 一次性 code 交接（`/api/auth/handoff*`，TTL 90s、单次消费、库中只存哈希）；仅在确需父域自动共享会话时使用 `sessionScope: shared-parent`，并审计该主域名下所有子域。
 - [ ] 会话 Cookie 带 `Secure`（非回环或 `HIVEPOST_COOKIE_SECURE=1`）。
 - [ ] PostgreSQL 使用非超级用户应用角色与独立数据库；连接串权限收紧（`config/hivepost.json` 0600）。
 - [ ] 妥善备份 `data/host/platform-hsm.key` 与 `data/ops/rollback-key`（丢失将无法解开对应密文/回滚点）；备份 zip、`backups/` 目录与备份口令分开存放。
