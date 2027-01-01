@@ -54,7 +54,7 @@ cargo build -p hivepost-server --bins
 
 ### 3.1.1 多主机 / 子域名绑定（`config/routes.json`，可选，后置配置）
 
-- **一台后端、多个入口**：安装后在站点 `config/routes.json` 写明每条 `(host, pathPrefix) → surface` 绑定（`public-site` / `space` / `studio` / `account` / `workspace` / `console`），即可让 `space.example.com` 承载公开个人空间、`studio.example.com` 承载创作台、`admin.example.com` 承载控制台，或把多个业务面挂到主域名的不同路径前缀。文件热加载：保存后下一个请求即生效，非法内容保留上一份有效表；字段表见 [configuration.md](configuration.md) §2.1、分发规则见 [api.md](api.md) §2.1。
+- **一台后端、多个入口**：安装后在站点 `config/routes.json` 写明每条 `(host, pathPrefix) → surface` 绑定（`public-site` / `space` / `studio` / `account` / `workspace` / `console`），即可让 `space.example.com` 承载公开个人空间、`studio.example.com` 承载创作台、`admin.example.com` 承载控制台，或把多个业务面挂到主域名的不同路径前缀。也可在控制台「系统 → 路由与域名」查看/编辑该文件（校验后原子写回、Unix `0600`）、恢复内置默认并预览 Host + method + path 解析结果（危险变更二次确认，审计仅记元信息）。文件热加载：保存后下一个请求即生效，非法内容保留上一份有效表；字段表见 [configuration.md](configuration.md) §2.1、分发规则见 [api.md](api.md) §2.1。
 - **兼容写法**：`HIVEPOST_BASE_DOMAIN=<规范站点主机>`（公网如 `example.com`，本地如 `localhost:4318`）等价于内置的 `space.<base>` / `studio.<base>` 子域名绑定表（与 `routes.json` 互斥）。
 - **DNS 与反向代理**：为绑定表中的精确主机（如 `space`、`studio`、`admin`）各建指向反向代理的 `A`/`AAAA`/`CNAME` 记录；反向代理必须把**原始 `Host` 头**原样转发给 `hivepost-server`（不要改写成上游 `127.0.0.1:4318`），并把所有主机路由到同一后端。
 - **Host/Origin 守卫**：精确主机（含绑定表里的端口写法）随绑定表动态并入允许列表，移除绑定即失效；未绑定的未知主机仍 `403 auth.host`。

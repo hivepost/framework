@@ -683,6 +683,18 @@ non-instance-admins.
   - Invalid updates are ignored at runtime: the last valid table keeps serving while the error is
     reported on stderr (`RoutingStore::last_error`); an invalid table present at startup fails the
     process (`routing.config`). Deleting `config/routes.json` falls back to the built-in defaults.
+  - Console editor: **System → Routing & domains** (`GET/POST/DELETE /api/console/routing`,
+    `POST /api/console/routing/preview`; instance admin + CSRF) shows the active table with its
+    source (`config/routes.json`, `HIVEPOST_BASE_DOMAIN` or built-in defaults) and the latest
+    hot-reload error, edits bindings and saves back to `config/routes.json` after
+    `RoutingTable::from_json` validation (atomic write, `0600`, hot-reloaded immediately; read-only
+    while `HIVEPOST_BASE_DOMAIN` is active), previews any Host + method + path resolution
+    (pass-through / internal rewrite / redirect / reject, including the Host guard `403 auth.host`),
+    and requires explicit confirmation for dangerous changes (removing/replacing a canonical binding,
+    changing `primaryHost`, enabling `sessionScope: shared-parent`). Saves and resets are audited
+    as `routing.binding.update` / `routing.binding.delete` with metadata only (binding counts,
+    changed field keys, primary host, alias redirect policy — never the whole table). Dispatch
+    rules and API ownership are unchanged; the console is only an editor and previewer.
 - Backup integration: platform schema v13 introduced media (30 tables = v12 + `media_assets`; current schema is v15 with `agent_conversations`); new backup
   manifests add a `media` component (`{ file: "media", files, bytes, sha256 }` closure digest +
   `includes.mediaFiles`) and backup directories carry `media/objects/...`. Verify / restore
@@ -1056,6 +1068,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
   - 分发在路由匹配之前执行：精确主机绑定覆盖该主机的 `*` 绑定；`/assets/*` 与 `/media/*` 为共享直通；接口按业务面归属（精确主机只开放其绑定业务面的接口，非规范别名主机上的写接口返回 `405 http.method-not-allowed`；未开放接口返回 `404 http.not-found`；主域名 / `*` 主机保持历史全量路由）。`space` 主机只读（`/{handle}` 改写为 `/space/{handle}`，根路径回主域名首页，其余 GET/HEAD 回主域名同路径，写请求 `405`）；`studio` 主机 `/` 改写为 `/studio`、`console` 主机 `/` 改写为 `/console`，`account` / `workspace` 主机按原生别名路径或挂载前缀解析。
   - `canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt` 与 `sitemap.xml` 统一按绑定表的 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`；作者订阅源里的条目链接仍指向主域名内容页）；旧作者 handle 在当前主机有规范 `space` 绑定时留在当前主机相对跳转，否则跳规范绝对地址。
   - 运行期非法更新不破坏服务：保留上一份有效表（错误输出到 stderr，`RoutingStore::last_error`）；启动期表非法直接 fail-closed（`routing.config`）；删除 `config/routes.json` 即恢复内置默认绑定。
+  - 控制台「系统 → 路由与域名」（`GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`，实例管理员 + CSRF）：展示当前生效绑定表与来源（`config/routes.json` / `HIVEPOST_BASE_DOMAIN` / 内置默认）及最近一次热加载错误；可编辑绑定并保存写回 `config/routes.json`（保存前 `RoutingTable::from_json` 校验，临时文件 + 原子替换、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时只读）；支持任意 Host + method + path 解析预览（直通 / 内部改写 / 跳转 / 拒绝，含 Host 守卫 `403 auth.host`）；危险变更（删除或更换 canonical 绑定、修改 `primaryHost`、开启 `sessionScope: shared-parent`）需二次确认；保存与恢复默认记审计 `routing.binding.update` / `routing.binding.delete`，仅记录元信息（绑定数量、变更字段键、主域名、别名跳转策略），不落整张绑定表。分发规则与接口归属不变，控制台只是表的编辑器与预览器。
 - 备份衔接：平台 schema v13 引入媒体（当时 30 表 = v12 + `media_assets`；当前为 v15 并新增 `agent_conversations` 归属表），新备份清单新增 `media` 组件（`{ file: "media", files, bytes, sha256 }` 闭包摘要 + `includes.mediaFiles`），备份目录携带 `media/objects/...`。校验 / 恢复逐文件校验 SHA-256 并与 `media_assets`（含 variants）集合比对，缺失、篡改或不一致 fail-closed（`server-backup.closure` / `server-backup.media`）；旧 schema ≤ 12 备份不携带媒体组件并保持兼容。回滚点文件快照包含 `data/media/`，整站备份 zip 与 `restore-site` 自动携带媒体对象。
 - 外部用户预留收口（契约 v1，不落业务表）：新增 `packages/server/src/platform/external_users.rs`，定义 `ExternalUserProvider`（`provider_id` / `authenticate`）与 `register_external_user_provider` 注入。宿主只返回 `ExternalPrincipal`（`subject` / `displayName` / `provider` / `roles` / `scope: "public"` / `operatorSessionIssued: false` / `agentRepresentable: false` / `contract: "external-user/v1"`），永不签发操作者会话、Agent 永不代表外部用户。公开端点 `GET /api/external/v1/status` 与 `POST /api/external/v1/authenticate`（`{ "credential": "..." }`）：未注入 provider 返回 `503 external-user.unavailable`，非法凭据 `401 external-user.unauthorized`，provider 异常 `502 external-user.provider`，所有响应 `Cache-Control: no-store`；不创建外部用户业务表。
 

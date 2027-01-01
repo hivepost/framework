@@ -111,6 +111,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 - **校验（fail-closed）**：每业务面恰好一个 canonical 绑定；`(host, pathPrefix)` 唯一；`host` 只能 `*` 或 `主机[:端口]`（通配 `*.domain` 暂不支持）；`pathPrefix` 不能与 `/api`、`/assets`、`/media` 冲突；`frontend` 目前只接受业务面默认前端；存在精确主机绑定时必须能确定规范主域名；启动期非法拒绝启动（`routing.config`）；运行期非法更新保留上一份有效表并在 stderr 报告，删除文件恢复内置默认。
 - **对外链接**：`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml` 全部按绑定表 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`）；维护模式在公开空间主机返回 503 维护页、在创作台/控制台主机对非管理员返回 503。
 - **兼容写法**：`HIVEPOST_BASE_DOMAIN=<主域名>` 展开为内置绑定表（`*` 路径绑定中 `space`/`studio` 为非 canonical 跳转 + `space.<base>`、`studio.<base>` 精确主机绑定 + `shared-parent`）；与 `config/routes.json` 互斥。
+- **控制台编辑与预览**：控制台「系统 → 路由与域名」接口 `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`（实例管理员 + CSRF）只读写 `config/routes.json`：`GET` 返回来源（`routes-file` / `base-domain-env` / `builtin-default`）、`canEdit`、`envLocked`、`lastError` 与当前绑定表；`POST` 先按 `RoutingTable::from_json` 校验，危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`）返回 `409 routing.confirm-required` 与 `dangers[]`，携带 `confirmDangerous: true` 才落盘（原子写、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时 `409 routing.env-conflict`）；`DELETE` 删除 `config/routes.json` 恢复内置默认（未使用文件时 `409 routing.not-configured`）；`preview` 接收 `{ host, method?, path }`，先判 Host 守卫（`403 auth.host`），再返回 `continue`（含 `rewrittenPath`）/ `redirect`（`status`/`location`/`cacheControl`）/ `reject`（`status`/`code`/`message`）。审计 `routing.binding.update` / `routing.binding.delete` 仅记元信息（绑定数量、增删改计数、变更字段键、主域名、别名重定向、危险类型），不落整表。
 
 ## 3. API 分组
 
@@ -167,6 +168,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 |---|---|---|
 | 总览 / 区块 | `GET /api/console/overview`、`GET /api/console/sections` | 总览（含 `updateBadge`、待切换提示）；插件控制台槽位 |
 | 站点设置 | `GET/POST /api/console/maintenance`、`GET/POST /api/console/smtp`、`POST /api/console/smtp/test`、`GET/POST /api/console/updates/settings` | 维护模式、SMTP 配置与测试发信（口令只写不回显）、更新通道/自动安全更新/维护窗口 |
+| 路由与域名 | `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview` | 路由绑定表只读视图（来源/热加载错误）、编辑保存写回 `config/routes.json`（校验 + 原子写 0600 + 危险变更二次确认）、恢复内置默认、Host+method+path 解析预览；审计 `routing.binding.update`/`routing.binding.delete` 仅元信息 |
 | 用户与账号安全 | `POST /api/console/users/manage`、`POST /api/console/privacy/export`、插件 `user-admin` 的 `users.manage` | 账号管理（创建/重置/停用等，见 `console.rs`）、按用户名代导出隐私归档、初始邀请/口令重置 |
 | 内容与媒体 | `/api/console/content`、`/api/console/content/entries*`、`/api/console/content/preview`、`/api/console/content/types*`、`/api/console/content/terms*`、`/api/console/content/media*` | 类型化内容、字段契约、分类标签、媒体库、结构化块预览校验 |
 | 主题与扩展 | `/api/themes*`、`/api/themes/{id}/preview|screenshot`、`/api/platform/admin/plugins*`、`/api/platform/admin/apps*`、`/api/console/capabilities*` | 主题列表/设置/预览/缩略图；插件与应用安装、启用、授权/拒绝/撤销、卸载；能力动作目录与待确认调用批准/执行/拒绝 |

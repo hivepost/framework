@@ -41,6 +41,7 @@ pub mod quota;
 pub mod recovery_rate;
 pub mod rollback_points;
 pub mod routing;
+pub mod routing_console;
 pub mod site_backup;
 pub mod smtp;
 pub mod tasks;

@@ -53,8 +53,13 @@ fn wait_tcp(port: u16, timeout: Duration, label: &str) {
 }
 
 fn spawn_site(site: &Path) -> (ServerGuard, u16) {
+    spawn_site_with_env(site, &[])
+}
+
+fn spawn_site_with_env(site: &Path, envs: &[(&str, &str)]) -> (ServerGuard, u16) {
     let port = free_port();
-    let child = Command::new(env!("CARGO_BIN_EXE_hivepost-server"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_hivepost-server"));
+    command
         .arg("--site-dir")
         .arg(site)
         .arg("--host")
@@ -70,7 +75,11 @@ fn spawn_site(site: &Path) -> (ServerGuard, u16) {
         .env_remove("HIVEPOST_MCP_TOKEN")
         .env_remove("HIVEPOST_PUBLISHER_REGISTRY")
         .env_remove("HIVEPOST_ALLOWED_HOSTS")
-        .env_remove("HIVEPOST_COOKIE_SECURE")
+        .env_remove("HIVEPOST_COOKIE_SECURE");
+    for (key, value) in envs {
+        command.env(key, value);
+    }
+    let child = command
         .stdout(Stdio::null())
         .stderr(Stdio::null())
         .spawn()
@@ -898,4 +907,497 @@ async fn route_bindings_config_hot_reload_and_multi_host_surfaces() {
         !cleared.to_ascii_lowercase().contains("domain="),
         "清除 Cookie 同样不带 Domain：{cleared}"
     );
+}
+
+fn admin_routing_audit_events(port: u16, host: &str, headers: &[(&str, &str)]) -> Vec<Value> {
+    let (status, _, body) = get(
+        port,
+        host,
+        "/api/console/audit?action=routing.binding.&limit=50",
+        headers,
+    );
+    assert_eq!(status, 200, "读取审计失败：{body}");
+    json_body(&body)["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default()
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_routing_editor_preview_confirm_and_audit() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!(
+                "跳过 console_routing_editor_preview_confirm_and_audit：未配置 PostgreSQL 测试环境"
+            );
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+    let loopback = format!("127.0.0.1:{port}");
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": SITE_NAME,
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": "routes_owner@example.com",
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = json_request(
+        port,
+        &loopback,
+        "POST",
+        "/api/install/run",
+        Some(&install),
+        &[],
+    );
+    assert_eq!(status, 200, "安装失败：{body}");
+    let (admin_cookie, admin_csrf, _, _) = login(port, &loopback, ADMIN_USERNAME, ADMIN_PASSWORD);
+    let admin_loopback = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+    let admin_exact = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+
+    // 1) 只读视图：未配置 routes.json 时为内置默认纯路径表；未登录/缺 CSRF 被拒。
+    let (status, _, body) = get(port, &loopback, "/api/console/routing", &[]);
+    assert_eq!(status, 401, "{body}");
+    let (status, _, body) = json_request(
+        port,
+        &loopback,
+        "POST",
+        "/api/console/routing",
+        Some(r#"{"bindings":[]}"#),
+        &[("Cookie", admin_cookie.as_str())],
+    );
+    assert_eq!(status, 403, "缺 CSRF 应失败：{body}");
+    assert_eq!(json_body(&body)["code"], "auth.csrf");
+    let (status, _, body) = get(port, &loopback, "/api/console/routing", &admin_loopback);
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    assert_eq!(view["source"], "builtin-default");
+    assert_eq!(view["envLocked"], false);
+    assert_eq!(view["envVariable"], "HIVEPOST_BASE_DOMAIN");
+    assert_eq!(view["canEdit"], true);
+    assert!(view["lastError"].is_null(), "{view}");
+    assert_eq!(view["table"]["schema"], 1);
+    assert!(view["table"]["primaryHost"].is_null(), "{view}");
+    assert_eq!(view["table"]["aliasRedirect"], "temporary");
+    let default_bindings = view["table"]["bindings"].as_array().unwrap();
+    assert_eq!(default_bindings.len(), 6);
+    for binding in default_bindings {
+        assert_eq!(binding["host"], "*");
+        assert_eq!(binding["canonical"], true);
+        assert_eq!(binding["sessionScope"], "host-only");
+    }
+
+    // 2) 解析预览（当前生效表）：直通、Host 守卫拒绝、非法输入。
+    let preview = |host: &str, method: &str, path: &str| {
+        json_request(
+            port,
+            &loopback,
+            "POST",
+            "/api/console/routing/preview",
+            Some(&json!({ "host": host, "method": method, "path": path }).to_string()),
+            &admin_loopback,
+        )
+    };
+    let (status, _, body) = preview(&loopback, "GET", "/space/alice?page=2");
+    assert_eq!(status, 200, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "continue");
+    assert_eq!(parsed["status"], 200);
+    assert!(parsed["rewrittenPath"].is_null(), "{parsed}");
+    assert_eq!(parsed["scheme"], "http");
+    let (status, _, body) = preview("other.test", "GET", "/");
+    assert_eq!(status, 200, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "reject");
+    assert_eq!(parsed["status"], 403);
+    assert_eq!(parsed["code"], "auth.host");
+    let (status, _, body) = preview(&loopback, "GET", "space/alice");
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.preview");
+    let (status, _, body) = preview(&loopback, "G E T", "/");
+    assert_eq!(status, 400, "{body}");
+
+    // 3) 危险变更需二次确认：内置 host-only `*` 表 → 精确主机 + shared-parent。
+    let mut next_table: Value =
+        serde_json::from_str(&exact_shared_routes("temporary", "")).unwrap();
+    let confirm_required = json_request(
+        port,
+        &loopback,
+        "POST",
+        "/api/console/routing",
+        Some(&next_table.to_string()),
+        &admin_loopback,
+    );
+    assert_eq!(confirm_required.0, 409, "{}", confirm_required.2);
+    let danger_body = json_body(&confirm_required.2);
+    assert_eq!(danger_body["code"], "routing.confirm-required");
+    let dangers = danger_body["dangers"].as_array().unwrap();
+    for expected in ["canonical-removed", "primary-host", "shared-parent"] {
+        assert!(
+            dangers.iter().any(|value| value == expected),
+            "缺少危险类型 {expected}: {danger_body}"
+        );
+    }
+    // 未确认时不写入文件：仍为内置默认。
+    assert!(!site.join("config").join("routes.json").exists());
+    next_table["confirmDangerous"] = json!(true);
+    let (status, _, body) = json_request(
+        port,
+        &loopback,
+        "POST",
+        "/api/console/routing",
+        Some(&next_table.to_string()),
+        &admin_loopback,
+    );
+    assert_eq!(status, 200, "确认后保存失败：{body}");
+    let saved = json_body(&body);
+    assert_eq!(saved["source"], "routes-file");
+    assert_eq!(saved["canEdit"], true);
+    assert!(saved["lastError"].is_null(), "{saved}");
+    assert_eq!(saved["table"]["primaryHost"], "example.test");
+    assert_eq!(saved["table"]["bindings"].as_array().unwrap().len(), 6);
+    let routes_file = site.join("config").join("routes.json");
+    let on_disk = fs::read_to_string(&routes_file).unwrap();
+    assert!(
+        on_disk.contains("\"primaryHost\": \"example.test\""),
+        "{on_disk}"
+    );
+    assert!(
+        on_disk.contains("\"sessionScope\": \"shared-parent\""),
+        "{on_disk}"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = fs::metadata(&routes_file).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o600, "routes.json 应为 0600");
+    }
+    // 热加载立即生效：主域名 `/space/x` → 302 空间主机；旧回环主机不再提供入口。
+    let (status, head, body) = get(port, "example.test", "/space/alice", &[]);
+    assert_eq!(status, 302, "{body}");
+    assert_eq!(
+        header_line(&head, "location"),
+        "http://space.example.test/alice"
+    );
+    assert_eq!(header_line(&head, "cache-control"), "no-store");
+    let (status, _, body) = get(port, &loopback, "/", &[]);
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["code"], "http.not-found");
+
+    // 4) 审计仅记录元信息（绑定数量/字段键/主域名/别名重定向），不落整表。
+    let events = admin_routing_audit_events(port, "admin.example.test", &admin_exact);
+    let update = events
+        .iter()
+        .find(|event| event["action"] == "routing.binding.update")
+        .unwrap_or_else(|| panic!("缺少 routing.binding.update 审计：{events:?}"));
+    assert_eq!(update["outcome"], "success");
+    assert_eq!(update["targetType"], "routing");
+    assert_eq!(update["detail"]["bindingCount"], 6);
+    assert_eq!(update["detail"]["addedCount"], 6);
+    assert_eq!(update["detail"]["removedCount"], 6);
+    assert_eq!(update["detail"]["primaryHost"], "example.test");
+    assert_eq!(update["detail"]["aliasRedirect"], "temporary");
+    assert_eq!(update["detail"]["confirmDangerous"], true);
+    assert_eq!(
+        update["detail"]["dangerousKinds"].as_array().unwrap().len(),
+        3
+    );
+    let update_detail = update["detail"].to_string();
+    assert!(
+        !update_detail.contains("space.example.test"),
+        "审计不应落整张绑定表：{update_detail}"
+    );
+    assert!(
+        update["detail"].get("bindings").is_none(),
+        "{update_detail}"
+    );
+    let delete = events
+        .iter()
+        .find(|event| event["action"] == "routing.binding.delete")
+        .unwrap_or_else(|| panic!("删除旧绑定应记 routing.binding.delete：{events:?}"));
+    assert_eq!(delete["detail"]["removedCount"], 6);
+    assert_eq!(delete["detail"]["bindingCount"], 6);
+    assert_eq!(delete["detail"]["primaryHost"], "example.test");
+    assert_eq!(delete["detail"]["aliasRedirect"], "temporary");
+    assert!(
+        !delete["detail"].to_string().contains("space.example.test"),
+        "删除审计不应落整张绑定表：{delete}"
+    );
+
+    // 5) 新表上的解析预览（控制台主机）：跳转、405、改写、接口归属、拒绝。
+    let preview_exact = |host: &str, method: &str, path: &str| {
+        json_request(
+            port,
+            "admin.example.test",
+            "POST",
+            "/api/console/routing/preview",
+            Some(&json!({ "host": host, "method": method, "path": path }).to_string()),
+            &admin_exact,
+        )
+    };
+    let (status, _, body) = preview_exact("example.test", "GET", "/space/alice?page=2");
+    assert_eq!(status, 200, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "redirect");
+    assert_eq!(parsed["status"], 302);
+    assert_eq!(parsed["location"], "http://space.example.test/alice?page=2");
+    assert_eq!(parsed["cacheControl"], "no-store");
+    let (_, _, body) = preview_exact("space.example.test", "POST", "/alice");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "reject");
+    assert_eq!(parsed["status"], 405);
+    assert_eq!(parsed["code"], "http.method-not-allowed");
+    let (_, _, body) = preview_exact("admin.example.test", "GET", "/");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "continue");
+    assert_eq!(parsed["rewrittenPath"], "/console");
+    let (_, _, body) = preview_exact("admin.example.test", "GET", "/api/studio/content");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "reject");
+    assert_eq!(parsed["status"], 404);
+    assert_eq!(parsed["code"], "http.not-found");
+    let (_, _, body) = preview_exact("admin.example.test", "GET", "/workspace");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "redirect");
+    assert_eq!(parsed["location"], "http://example.test/workspace");
+
+    // 6) 非法表保存被拒且不覆盖文件；外部写入非法内容触发 lastError 且保留上一份有效表。
+    let mut bad_table = saved["table"].clone();
+    bad_table["confirmDangerous"] = json!(true);
+    bad_table["bindings"][0]["host"] = json!("*.example.test");
+    let (status, _, body) = json_request(
+        port,
+        "admin.example.test",
+        "POST",
+        "/api/console/routing",
+        Some(&bad_table.to_string()),
+        &admin_exact,
+    );
+    assert_eq!(status, 400, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.config");
+    assert_eq!(fs::read_to_string(&routes_file).unwrap(), on_disk);
+    let mut unknown_field = saved["table"].clone();
+    unknown_field["confirmDangerous"] = json!(true);
+    unknown_field["extra"] = json!(true);
+    let (status, _, body) = json_request(
+        port,
+        "admin.example.test",
+        "POST",
+        "/api/console/routing",
+        Some(&unknown_field.to_string()),
+        &admin_exact,
+    );
+    assert_eq!(status, 400, "{body}");
+    write_routes(&site, "{ this is not valid json");
+    let (status, _, body) = get(
+        port,
+        "admin.example.test",
+        "/api/console/routing",
+        &admin_exact,
+    );
+    assert_eq!(status, 200, "{body}");
+    let broken = json_body(&body);
+    assert_eq!(broken["source"], "routes-file");
+    assert!(
+        broken["lastError"]
+            .as_str()
+            .unwrap_or("")
+            .contains("校验失败"),
+        "应展示热加载错误：{broken}"
+    );
+    assert_eq!(broken["table"]["primaryHost"], "example.test");
+    assert_eq!(broken["table"]["bindings"].as_array().unwrap().len(), 6);
+    // 恢复合法文件后 lastError 清空。
+    write_routes(&site, &exact_shared_routes("temporary", ""));
+    let (status, _, body) = get(
+        port,
+        "admin.example.test",
+        "/api/console/routing",
+        &admin_exact,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert!(json_body(&body)["lastError"].is_null());
+
+    // 7) 非危险改写（仅改 aliasRedirect）：无需确认，热加载为 301，审计新增 update 但不新增 delete。
+    let mut permanent = json_body(&body)["table"].clone();
+    permanent["aliasRedirect"] = json!("permanent");
+    let (status, _, body) = json_request(
+        port,
+        "admin.example.test",
+        "POST",
+        "/api/console/routing",
+        Some(&permanent.to_string()),
+        &admin_exact,
+    );
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(json_body(&body)["table"]["aliasRedirect"], "permanent");
+    let (status, head, _) = get(port, "example.test", "/space/alice", &[]);
+    assert_eq!(status, 301);
+    assert_eq!(
+        header_line(&head, "location"),
+        "http://space.example.test/alice"
+    );
+    let events = admin_routing_audit_events(port, "admin.example.test", &admin_exact);
+    let updates = events
+        .iter()
+        .filter(|event| event["action"] == "routing.binding.update")
+        .collect::<Vec<_>>();
+    assert_eq!(updates.len(), 2, "{events:?}");
+    let latest_update = updates[0];
+    assert!(
+        latest_update["detail"]["changedFields"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|key| key == "aliasRedirect"),
+        "{latest_update}"
+    );
+    assert_eq!(latest_update["detail"]["confirmDangerous"], false);
+    let deletes = events
+        .iter()
+        .filter(|event| event["action"] == "routing.binding.delete")
+        .count();
+    assert_eq!(deletes, 1, "无绑定删除时不应新增 delete 审计：{events:?}");
+
+    // 8) 恢复内置默认：删除 routes.json、立即回退默认表并记 delete 审计（元信息）。
+    let (status, _, body) = json_request(
+        port,
+        "admin.example.test",
+        "DELETE",
+        "/api/console/routing",
+        Some("{}"),
+        &admin_exact,
+    );
+    assert_eq!(status, 200, "{body}");
+    let reset = json_body(&body);
+    assert_eq!(reset["source"], "builtin-default");
+    assert_eq!(reset["table"]["primaryHost"], Value::Null);
+    assert_eq!(reset["table"]["bindings"].as_array().unwrap().len(), 6);
+    assert!(!routes_file.exists());
+    let (status, _, body) = get(port, &loopback, "/", &[]);
+    assert_eq!(status, 200, "恢复默认后回环主机应重新可用：{body}");
+    let (status, _, body) = json_request(
+        port,
+        &loopback,
+        "DELETE",
+        "/api/console/routing",
+        Some("{}"),
+        &admin_loopback,
+    );
+    assert_eq!(status, 409, "已是默认时无需恢复：{body}");
+    assert_eq!(json_body(&body)["code"], "routing.not-configured");
+    let events = admin_routing_audit_events(port, &loopback, &admin_loopback);
+    let reset_delete = events
+        .iter()
+        .find(|event| {
+            event["action"] == "routing.binding.delete" && event["detail"]["resetToDefault"] == true
+        })
+        .unwrap_or_else(|| panic!("恢复默认应记 routing.binding.delete：{events:?}"));
+    assert_eq!(reset_delete["detail"]["removedCount"], 6);
+    assert_eq!(reset_delete["detail"]["bindingCount"], 6);
+    assert!(reset_delete["detail"]["primaryHost"].is_null());
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn console_routing_readonly_when_base_domain_env_active() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("跳过 console_routing_readonly_when_base_domain_env_active：未配置 PostgreSQL 测试环境");
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site_with_env(&site, &[("HIVEPOST_BASE_DOMAIN", "example.test")]);
+    let loopback = format!("127.0.0.1:{port}");
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": SITE_NAME,
+        "adminUsername": ADMIN_USERNAME,
+        "adminEmail": "routes_owner@example.com",
+        "adminPassword": ADMIN_PASSWORD,
+    })
+    .to_string();
+    let (status, _, body) = json_request(
+        port,
+        &loopback,
+        "POST",
+        "/api/install/run",
+        Some(&install),
+        &[],
+    );
+    assert_eq!(status, 200, "安装失败：{body}");
+    let (admin_cookie, admin_csrf, set_cookie, _) =
+        login(port, "example.test", ADMIN_USERNAME, ADMIN_PASSWORD);
+    assert!(
+        set_cookie.contains("Domain=example.test"),
+        "BASE_DOMAIN 展开应启用 shared-parent：{set_cookie}"
+    );
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+    let (status, _, body) = get(port, "example.test", "/api/console/routing", &admin_headers);
+    assert_eq!(status, 200, "{body}");
+    let view = json_body(&body);
+    assert_eq!(view["source"], "base-domain-env");
+    assert_eq!(view["envLocked"], true);
+    assert_eq!(view["canEdit"], false);
+    assert_eq!(view["table"]["primaryHost"], "example.test");
+    let bindings = view["table"]["bindings"].as_array().unwrap();
+    assert_eq!(bindings.len(), 8);
+    assert!(bindings
+        .iter()
+        .all(|binding| binding["sessionScope"] == "shared-parent"));
+    // 环境变量模式下保存与恢复默认均被拒绝，且不会创建 routes.json。
+    let save_body = view["table"].to_string();
+    let (status, _, body) = json_request(
+        port,
+        "example.test",
+        "POST",
+        "/api/console/routing",
+        Some(&save_body),
+        &admin_headers,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.env-conflict");
+    let (status, _, body) = json_request(
+        port,
+        "example.test",
+        "DELETE",
+        "/api/console/routing",
+        Some("{}"),
+        &admin_headers,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.env-conflict");
+    assert!(!site.join("config").join("routes.json").exists());
+    // 只读模式仍可解析预览（使用环境变量展开的绑定表）。
+    let (status, _, body) = json_request(
+        port,
+        "example.test",
+        "POST",
+        "/api/console/routing/preview",
+        Some(
+            &json!({ "host": "example.test", "method": "GET", "path": "/space/alice" }).to_string(),
+        ),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["action"], "redirect");
+    assert_eq!(parsed["location"], "http://space.example.test/alice");
 }

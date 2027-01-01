@@ -326,7 +326,7 @@ impl PlatformWebState {
 
     /// Host 守卫：基础允许集合（回环/绑定地址/`HIVEPOST_ALLOWED_HOSTS`）∪ 绑定表的精确主机
     /// 与规范主域名（热加载后立即生效）。
-    fn host_allowed(&self, host_header: Option<&str>) -> bool {
+    pub(crate) fn host_allowed(&self, host_header: Option<&str>) -> bool {
         let Some(value) = host_header else {
             return false;
         };
@@ -392,6 +392,7 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::privacy::routes())
         .merge(super::profile::routes())
         .merge(super::console::routes())
+        .merge(super::routing_console::routes())
         .merge(super::content::console_routes())
         .merge(super::content::studio_routes())
         .merge(super::media::studio_routes())
@@ -2715,6 +2716,19 @@ mod tests {
             "content-preview-doc",
             "content-block-add",
             "pluginBlocks",
+            "routing",
+            "viewRouting",
+            "/api/console/routing",
+            "/api/console/routing/preview",
+            "saveRoutingDraft",
+            "routing.confirm-required",
+            "routingDraftFrom",
+            "routingBindingRow",
+            "resetRoutingDefaults",
+            "runRoutingPreview",
+            "routingPreviewHost",
+            "routing-preview-result",
+            "routing-binding-row",
         ] {
             assert!(CONSOLE_JS.contains(marker), "console.js 缺少 {marker}");
         }
@@ -2741,6 +2755,7 @@ mod tests {
             "skeletonInline('正在读取定时备份计划…')",
             "skeletonInline('正在读取保留策略…')",
             "loadingCard('正在读取集成配置…', 'cards')",
+            "loadingCard('正在读取路由绑定…', 'cards')",
         ] {
             assert!(
                 CONSOLE_JS.contains(call),
@@ -2805,6 +2820,17 @@ mod tests {
             "'你 · {time}': 'You · {time}",
             "'Agent · 正在回复…': 'Agent · replying…'",
             "'Agent · 正在取消…': 'Agent · cancelling…'",
+            "'路由与域名': 'Routing & domains'",
+            "'编辑路由绑定表并预览 Host + method + path 的解析结果；控制台只做表的编辑器，分发规则不变。':",
+            "'环境变量 {name}': 'Environment variable {name}'",
+            "'内置默认（纯路径模型）': 'Built-in defaults (path-only model)'",
+            "'当前生效绑定（只读）': 'Active bindings (read-only)'",
+            "'确认危险的路由变更': 'Confirm dangerous routing changes'",
+            "'恢复内置默认路由': 'Restore built-in default routing'",
+            "'解析预览': 'Resolution preview'",
+            "'预览解析': 'Preview resolution'",
+            "'路由绑定已保存并热加载生效': 'Route bindings saved and hot-reloaded'",
+            "'删除或更换 canonical 绑定（该业务面规范入口会改变）': 'Remove or replace a canonical binding (the surface canonical entry changes)'",
         ] {
             assert!(I18N_JS.contains(entry), "i18n.js 缺少词条 {entry}");
         }

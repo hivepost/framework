@@ -19,6 +19,7 @@
     extensions: { title: '扩展', section: '管理' },
     tools: { title: '工具', section: '管理' },
     settings: { title: '设置', section: '系统' },
+    routing: { title: '路由与域名', section: '系统' },
     tasks: { title: '任务', section: '系统' },
     events: { title: '事件', section: '系统' },
     health: { title: '站点健康', section: '系统' },
@@ -46,6 +47,7 @@
     updates: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 4v11"/><path d="m7.5 10.5 4.5 4.5 4.5-4.5"/><path d="M4 19h16"/></svg>',
     events: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 11a8 8 0 0 1 16 0"/><path d="M7.5 11a4.5 4.5 0 0 1 9 0"/><circle cx="12" cy="11" r="1.4"/><path d="M12 13v7"/></svg>',
     integrations: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M10 14a4 4 0 0 0 5.7 0l3-3a4 4 0 0 0-5.7-5.7l-1 1"/><path d="M14 10a4 4 0 0 0-5.7 0l-3 3a4 4 0 0 0 5.7 5.7l1-1"/></svg>',
+    routing: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="6" cy="6" r="2.5"/><circle cx="18" cy="18" r="2.5"/><path d="M8.5 6H14a2 2 0 0 1 2 2v2"/><path d="M18 15.5V11a2 2 0 0 0-2-2h-2"/><path d="M6 8.5V14a2 2 0 0 0 2 2h7.5"/></svg>',
     tools: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M14.7 6.3a4 4 0 0 0-5.4 5.4L4 17l3 3 5.3-5.3a4 4 0 0 0 5.4-5.4l-2.6 2.6-2.4-.6-.6-2.4z"/></svg>',
     agent: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><rect x="4" y="7" width="16" height="12" rx="3"/><path d="M12 3v4"/><circle cx="12" cy="3" r="1"/><path d="M9 12.5h.01M15 12.5h.01"/><path d="M9.5 16h5"/></svg>',
     sun: '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>',
@@ -120,6 +122,14 @@
     integrationTokenForm: { name: '', scopes: ['events.read'], expiresInSecs: 86400 },
     integrationWebhookForm: null,
     integrationReveal: null,
+    routing: null,
+    routingError: '',
+    routingDraft: null,
+    routingPreviewHost: '',
+    routingPreviewMethod: 'GET',
+    routingPreviewPath: '/',
+    routingPreview: null,
+    routingPreviewError: '',
     audit: null,
     auditAction: '',
     auditError: '',
@@ -223,6 +233,7 @@
       var err = new Error((data && (data.error || data.message)) || ('请求失败（' + res.status + '）'));
       if (data && data.code) err.code = data.code;
       if (data && data.reason) err.reason = data.reason;
+      if (data) err.data = data;
       throw err;
     }
     return data;
@@ -470,6 +481,7 @@
     ]);
     state.integrations = { tokens: results[0], webhooks: results[1] };
   }
+  async function loadRouting() { state.routing = await api('GET', '/api/console/routing'); }
   async function loadAudit(reset) {
     var params = new URLSearchParams();
     params.set('limit', '50');
@@ -568,6 +580,17 @@
         state.integrationWebhookForm = { webhookId: '', name: '', url: '', eventKinds: [], enabled: true };
         await loadIntegrations();
       }
+      else if (route === 'routing') {
+        state.routingError = '';
+        state.routingPreview = null;
+        state.routingPreviewError = '';
+        await loadRouting();
+        state.routingDraft = routingDraftFrom(state.routing);
+        var firstBinding = ((state.routing && state.routing.table && state.routing.table.bindings) || [])[0] || null;
+        state.routingPreviewHost = (firstBinding && firstBinding.host && firstBinding.host !== '*') ? firstBinding.host : (location.host || 'localhost');
+        state.routingPreviewMethod = 'GET';
+        state.routingPreviewPath = '/';
+      }
       else if (route === 'audit') {
         state.auditError = '';
         await loadAudit(true);
@@ -651,7 +674,7 @@
         label: '管理',
         items: [{ kind: 'view', id: 'content' }, { kind: 'view', id: 'media' }, { kind: 'view', id: 'appearance' }, { kind: 'view', id: 'extensions' }, { kind: 'view', id: 'tools' }].concat(facts)
       },
-      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'integrations' }, { kind: 'view', id: 'updates' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
+      { label: '系统', items: [{ kind: 'view', id: 'settings' }, { kind: 'view', id: 'routing' }, { kind: 'view', id: 'integrations' }, { kind: 'view', id: 'updates' }, { kind: 'view', id: 'tasks' }, { kind: 'view', id: 'events' }, { kind: 'view', id: 'health' }, { kind: 'view', id: 'audit' }].concat(users) }
     ];
     if (others.length) groups.push({ label: '插件', items: others });
     return groups;
@@ -768,6 +791,7 @@
     if (state.route === 'tools') return viewTools();
     if (state.route === 'agent') return viewAgent();
     if (state.route === 'settings') return viewSettings();
+    if (state.route === 'routing') return viewRouting();
     if (state.route === 'tasks') return viewTasks();
     if (state.route === 'events') return viewEvents();
     if (state.route === 'integrations') return viewIntegrations();
@@ -2957,6 +2981,422 @@
       h('button', { class: 'btn btn-sm', type: 'button', text: '刷新事件', onclick: refreshEvents })
     ));
     wrap.appendChild(deliveryCard);
+    return wrap;
+  }
+
+  /* -------------------- 视图：路由与域名（绑定表编辑 + 解析预览 + 审计） -------------------- */
+
+  var ROUTING_SURFACES = ['public-site', 'space', 'studio', 'account', 'workspace', 'console'];
+  var ROUTING_METHODS = ['GET', 'HEAD', 'POST', 'PUT', 'PATCH', 'DELETE', 'OPTIONS'];
+
+  function routingDraftFrom(data) {
+    var table = (data && data.table) || {};
+    var bindings = (table.bindings || []).map(function (b) {
+      return {
+        id: b.id || '',
+        host: b.host || '*',
+        pathPrefix: b.pathPrefix || '/',
+        surface: b.surface || 'public-site',
+        canonical: b.canonical !== false,
+        sessionScope: b.sessionScope === 'shared-parent' ? 'shared-parent' : 'host-only'
+      };
+    });
+    return {
+      primaryHost: table.primaryHost || '',
+      aliasRedirect: table.aliasRedirect === 'permanent' ? 'permanent' : 'temporary',
+      bindings: bindings
+    };
+  }
+
+  function routingSourceLabel(data) {
+    if (!data) return '—';
+    if (data.source === 'routes-file') return 'config/routes.json';
+    if (data.source === 'base-domain-env') return '环境变量 ' + (data.envVariable || 'HIVEPOST_BASE_DOMAIN');
+    return '内置默认（纯路径模型）';
+  }
+
+  function routingDangerLabel(kind) {
+    if (kind === 'canonical-removed') return '删除或更换 canonical 绑定（该业务面规范入口会改变）';
+    if (kind === 'primary-host') return '修改规范主域名 primaryHost（会影响跳转与对外链接生成）';
+    if (kind === 'shared-parent') return '开启 sessionScope=shared-parent（会话 Cookie 将共享到父域）';
+    return String(kind || '');
+  }
+
+  function nextRoutingBindingId(draft) {
+    var used = {};
+    (draft.bindings || []).forEach(function (b) { used[b.id] = true; });
+    var n = (draft.bindings || []).length + 1;
+    while (used['binding-' + n]) n += 1;
+    return 'binding-' + n;
+  }
+
+  async function refreshRouting(resetDraft) {
+    state.routingError = '';
+    try {
+      await loadRouting();
+      if (resetDraft) state.routingDraft = routingDraftFrom(state.routing);
+    } catch (err) {
+      state.routingError = err && err.message ? err.message : String(err);
+    }
+    render();
+  }
+
+  async function saveRoutingDraft(confirmDangerous, button) {
+    var draft = state.routingDraft;
+    if (!draft) return;
+    if (button) button.disabled = true;
+    var payload = {
+      schema: 1,
+      primaryHost: String(draft.primaryHost || '').trim() || null,
+      aliasRedirect: draft.aliasRedirect === 'permanent' ? 'permanent' : 'temporary',
+      bindings: (draft.bindings || []).map(function (b) {
+        return {
+          id: String(b.id || '').trim(),
+          host: String(b.host || '').trim(),
+          pathPrefix: String(b.pathPrefix || '/').trim(),
+          surface: b.surface,
+          canonical: !!b.canonical,
+          sessionScope: b.sessionScope === 'shared-parent' ? 'shared-parent' : 'host-only'
+        };
+      }),
+      confirmDangerous: !!confirmDangerous
+    };
+    try {
+      var result = await api('POST', '/api/console/routing', payload);
+      state.routing = result;
+      state.routingDraft = routingDraftFrom(result);
+      state.routingError = '';
+      state.routingPreview = null;
+      toast('路由绑定已保存并热加载生效', 'success');
+      render();
+    } catch (err) {
+      if (err && err.code === 'routing.confirm-required' && !confirmDangerous) {
+        var dangers = (err.data && err.data.dangers) || [];
+        var rows = dangers.map(function (kind) { return ['危险变更', routingDangerLabel(kind)]; });
+        var confirmed = await showConfirmDialog({
+          title: '确认危险的路由变更',
+          desc: '保存后会立即热加载生效，可能改变对外入口、跳转目标或会话 Cookie 作用域。',
+          rows: rows,
+          confirmText: '确认并保存',
+          danger: true
+        });
+        if (button) button.disabled = false;
+        if (confirmed) await saveRoutingDraft(true, button);
+        return;
+      }
+      if (button) button.disabled = false;
+      state.routingError = (err && err.message) || String(err);
+      toast(state.routingError, 'error');
+      render();
+    }
+  }
+
+  async function resetRoutingDefaults() {
+    var table = (state.routing && state.routing.table) || {};
+    var confirmed = await showConfirmDialog({
+      title: '恢复内置默认路由',
+      desc: '将删除 config/routes.json 并立即回退内置默认绑定（纯路径模型：任意允许主机上 /、/space、/studio、/account、/workspace、/console 原生直通；Cookie 主机绑定）。',
+      rows: [['当前绑定数', String((table.bindings || []).length)], ['规范主域名', table.primaryHost || '未设置']],
+      confirmText: '删除并恢复默认',
+      danger: true
+    });
+    if (!confirmed) return;
+    try {
+      var result = await api('DELETE', '/api/console/routing');
+      state.routing = result;
+      state.routingDraft = routingDraftFrom(result);
+      state.routingError = '';
+      state.routingPreview = null;
+      toast('已恢复内置默认路由并热加载生效', 'success');
+    } catch (err) {
+      state.routingError = (err && err.message) || String(err);
+      toast(state.routingError, 'error');
+    }
+    render();
+  }
+
+  async function runRoutingPreview() {
+    var host = String(state.routingPreviewHost || '').trim();
+    var method = state.routingPreviewMethod || 'GET';
+    var path = String(state.routingPreviewPath || '').trim();
+    state.routingPreviewError = '';
+    if (!host) { state.routingPreviewError = '请输入 Host'; render(); return; }
+    if (!path) { state.routingPreviewError = '请输入路径（以 / 开头）'; render(); return; }
+    try {
+      state.routingPreview = await api('POST', '/api/console/routing/preview', { host: host, method: method, path: path });
+    } catch (err) {
+      state.routingPreview = null;
+      state.routingPreviewError = (err && err.message) || String(err);
+    }
+    render();
+  }
+
+  function routingBindingRow(binding, index, draft, editable) {
+    var idInput = h('input', { class: 'input', type: 'text', maxlength: 64, placeholder: '例如 site', autocomplete: 'off', disabled: editable ? null : true });
+    idInput.value = binding.id || '';
+    idInput.addEventListener('input', function () { binding.id = idInput.value; });
+    var hostInput = h('input', { class: 'input', type: 'text', maxlength: 300, placeholder: '例如 example.com 或 *', autocomplete: 'off', disabled: editable ? null : true });
+    hostInput.value = binding.host || '';
+    hostInput.addEventListener('input', function () { binding.host = hostInput.value; });
+    var prefixInput = h('input', { class: 'input', type: 'text', maxlength: 64, placeholder: '/ 或 /admin', autocomplete: 'off', disabled: editable ? null : true });
+    prefixInput.value = binding.pathPrefix || '';
+    prefixInput.addEventListener('input', function () { binding.pathPrefix = prefixInput.value; });
+    var surfaceSelect = h('select', { class: 'select', disabled: editable ? null : true });
+    ROUTING_SURFACES.forEach(function (surface) {
+      var option = h('option', { value: surface, text: surface });
+      if (surface === binding.surface) option.selected = true;
+      surfaceSelect.appendChild(option);
+    });
+    surfaceSelect.addEventListener('change', function () { binding.surface = surfaceSelect.value; });
+    var scopeSelect = h('select', { class: 'select', disabled: editable ? null : true });
+    [['host-only', 'host-only'], ['shared-parent', 'shared-parent']].forEach(function (item) {
+      var option = h('option', { value: item[0], text: item[1] });
+      if (item[0] === (binding.sessionScope || 'host-only')) option.selected = true;
+      scopeSelect.appendChild(option);
+    });
+    scopeSelect.addEventListener('change', function () { binding.sessionScope = scopeSelect.value; });
+    var canonicalInput = h('input', { type: 'checkbox', disabled: editable ? null : true });
+    canonicalInput.checked = binding.canonical !== false;
+    canonicalInput.addEventListener('change', function () { binding.canonical = canonicalInput.checked; });
+    var removeBtn = h('button', {
+      class: 'btn ghost btn-sm danger', type: 'button', text: '移除',
+      disabled: editable ? null : true,
+      onclick: function () {
+        draft.bindings.splice(index, 1);
+        render();
+      }
+    });
+    return h('div', { class: 'routing-binding-row' },
+      h('div', { class: 'field' }, h('label', { text: 'ID' }), idInput),
+      h('div', { class: 'field' }, h('label', { text: '主机' }), hostInput),
+      h('div', { class: 'field' }, h('label', { text: '路径前缀' }), prefixInput),
+      h('div', { class: 'field' }, h('label', { text: '业务面' }), surfaceSelect),
+      h('div', { class: 'field' }, h('label', { text: '会话作用域' }), scopeSelect),
+      h('div', { class: 'routing-binding-actions' },
+        h('label', { class: 'check' }, canonicalInput, h('span', { text: '规范入口' })),
+        removeBtn
+      )
+    );
+  }
+
+  function viewRouting() {
+    var wrap = h('div', null, pageHead('系统', '路由与域名', '编辑路由绑定表并预览 Host + method + path 的解析结果；控制台只做表的编辑器，分发规则不变。'));
+    if (state.routingError) {
+      wrap.appendChild(h('div', { class: 'notice error', role: 'alert', text: state.routingError }));
+    }
+    var data = state.routing;
+    if (!data) {
+      if (state.routeError) wrap.appendChild(errorStateCard(state.routeError, true));
+      else wrap.appendChild(loadingCard('正在读取路由绑定…', 'cards'));
+      return wrap;
+    }
+    var table = data.table || {};
+    var activeBindings = table.bindings || [];
+    var draft = state.routingDraft || routingDraftFrom(data);
+    var editable = !!data.canEdit;
+    var sourceTone = data.source === 'routes-file' ? 'ok' : (data.source === 'base-domain-env' ? 'warn' : 'muted');
+
+    var overviewCard = h('section', { class: 'card' },
+      h('div', { class: 'item-title-row' },
+        h('h2', { class: 'card-title', text: '路由与域名' }),
+        h('span', { class: 'badge ' + sourceTone, text: routingSourceLabel(data) })
+      ),
+      h('p', { class: 'card-desc', text: '一台后端、多个主机/路径入口绑定不同业务面；配置保存在站点 config/routes.json（热加载，无需重启），或由 HIVEPOST_BASE_DOMAIN 一次性展开内置绑定。' }),
+      data.envLocked ? h('div', { class: 'notice warn', text: '当前由环境变量 HIVEPOST_BASE_DOMAIN 展开，绑定表只读；如需在控制台编辑，请移除该环境变量并重启（与 config/routes.json 互斥）。' }) : null,
+      data.lastError ? h('div', { class: 'notice error', text: '最近热加载失败（已保留上一份有效表）：' + data.lastError }) : null,
+      h('dl', { class: 'rows' },
+        kvRow('来源', routingSourceLabel(data)),
+        kvRow('规范主域名', table.primaryHost || '未设置'),
+        kvRow('别名跳转', table.aliasRedirect === 'permanent' ? '301 永久' : '302 临时（no-store）'),
+        kvRow('绑定数量', String(activeBindings.length)),
+        kvRow('当前外壳协议', data.scheme === 'https' ? 'https' : 'http')
+      ),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '解析预览与真实请求使用同一绑定表；保存写入前先校验，热加载立即生效。' }),
+        h('span', { class: 'spacer' }),
+        h('button', { class: 'btn btn-sm', type: 'button', text: '刷新', onclick: function () { refreshRouting(true); } }),
+        data.source === 'routes-file' && editable
+          ? h('button', { class: 'btn btn-sm danger', type: 'button', text: '恢复内置默认', onclick: resetRoutingDefaults })
+          : null
+      )
+    );
+    wrap.appendChild(overviewCard);
+
+    var readBody = h('tbody');
+    activeBindings.forEach(function (binding) {
+      readBody.appendChild(h('tr', null,
+        h('td', null, h('span', { class: 'mono', text: binding.id })),
+        h('td', null, h('span', { class: 'mono', text: binding.host })),
+        h('td', null, h('span', { class: 'mono', text: binding.pathPrefix })),
+        h('td', null, h('span', { class: 'badge accent', text: binding.surface })),
+        h('td', null, h('span', { class: 'badge ' + (binding.canonical ? 'ok' : 'muted'), text: binding.canonical ? '规范入口' : '别名' })),
+        h('td', null, h('span', { class: 'badge ' + (binding.sessionScope === 'shared-parent' ? 'warn' : 'muted'), text: binding.sessionScope }))
+      ));
+    });
+    wrap.appendChild(h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '当前生效绑定（只读）' }),
+      h('p', { class: 'card-desc', text: '来自当前生效绑定表（热加载后立即更新）；每业务面恰好一个 canonical 绑定。' }),
+      activeBindings.length
+        ? h('div', { class: 'table-wrap' },
+          h('table', { class: 'facts routing-table' },
+            h('thead', null, h('tr', null,
+              h('th', { text: 'ID' }), h('th', { text: '主机' }), h('th', { text: '路径前缀' }),
+              h('th', { text: '业务面' }), h('th', { text: '规范' }), h('th', { text: '会话作用域' })
+            )),
+            readBody
+          ))
+        : h('div', { class: 'empty', text: '暂无绑定。' })
+    ));
+
+    if (!editable) {
+      wrap.appendChild(h('section', { class: 'card' },
+        h('div', { class: 'notice warn', text: '当前绑定表由环境变量展开，只读不可编辑；解析预览仍可使用。' })
+      ));
+    } else {
+      var primaryInput = h('input', { class: 'input', id: 'routing-primary-host', type: 'text', maxlength: 253, placeholder: '例如 example.com（可带端口）', autocomplete: 'off' });
+      primaryInput.value = draft.primaryHost || '';
+      primaryInput.addEventListener('input', function () { draft.primaryHost = primaryInput.value; });
+      var aliasSelect = h('select', { class: 'select', id: 'routing-alias-redirect' });
+      [['temporary', '302 临时（no-store，默认）'], ['permanent', '301 永久']].forEach(function (item) {
+        var option = h('option', { value: item[0], text: item[1] });
+        if (item[0] === (draft.aliasRedirect || 'temporary')) option.selected = true;
+        aliasSelect.appendChild(option);
+      });
+      aliasSelect.addEventListener('change', function () { draft.aliasRedirect = aliasSelect.value; });
+
+      var rowsBox = h('div', { class: 'routing-binding-list' });
+      (draft.bindings || []).forEach(function (binding, index) {
+        rowsBox.appendChild(routingBindingRow(binding, index, draft, true));
+      });
+      if (!(draft.bindings || []).length) {
+        rowsBox.appendChild(h('div', { class: 'empty', text: '暂无绑定；点击「新增绑定」添加至少六个业务面的 canonical 绑定。' }));
+      }
+      var saveBtn = h('button', { class: 'btn primary', type: 'submit', text: '保存并热加载' });
+      var editorForm = h('form', {
+        class: 'routing-editor-form',
+        onsubmit: function (event) {
+          event.preventDefault();
+          saveRoutingDraft(false, saveBtn);
+        }
+      },
+        h('div', { class: 'field-grid' },
+          h('div', { class: 'field' },
+            h('label', { for: 'routing-primary-host', text: '规范主域名 primaryHost' }),
+            primaryInput,
+            h('span', { class: 'help', text: '主机名（可带端口），不能包含协议/路径/IP；存在精确主机绑定时必须可确定。' })
+          ),
+          h('div', { class: 'field' },
+            h('label', { for: 'routing-alias-redirect', text: '别名跳转策略' }),
+            aliasSelect,
+            h('span', { class: 'help', text: '用于非 canonical 绑定跳转与精确主机未归属路径回主域名。' })
+          )
+        ),
+        h('div', { class: 'card-head routing-bindings-head' },
+          h('div', null,
+            h('h2', { class: 'card-title', text: '绑定列表' }),
+            h('p', { class: 'card-desc', text: '每条绑定把 (host, pathPrefix) 映射到业务面；每业务面恰好一个 canonical；host 为 * 或精确主机（不支持 *. 通配）。' })
+          ),
+          h('button', {
+            class: 'btn btn-sm', type: 'button', text: '新增绑定',
+            onclick: function () {
+              draft.bindings.push({
+                id: nextRoutingBindingId(draft),
+                host: '',
+                pathPrefix: '/new',
+                surface: 'public-site',
+                canonical: false,
+                sessionScope: 'host-only'
+              });
+              render();
+            }
+          })
+        ),
+        rowsBox,
+        h('div', { class: 'card-foot' },
+          h('span', { class: 'saved-note', text: '保存前按 RoutingTable::from_json 校验；原子写回 config/routes.json（0600），热加载立即生效；危险变更会二次确认。' }),
+          h('span', { class: 'spacer' }),
+          h('button', {
+            class: 'btn ghost', type: 'button', text: '放弃更改',
+            onclick: function () {
+              state.routingDraft = routingDraftFrom(state.routing);
+              state.routingError = '';
+              render();
+            }
+          }),
+          saveBtn
+        )
+      );
+      wrap.appendChild(h('section', { class: 'card' },
+        h('h2', { class: 'card-title', text: '编辑绑定表' }),
+        h('p', { class: 'card-desc', text: '编辑并保存写回 config/routes.json；保存失败不会改动正在生效的绑定表。' }),
+        editorForm
+      ));
+    }
+
+    var hostInput = h('input', { class: 'input', id: 'routing-preview-host', type: 'text', maxlength: 300, placeholder: '例如 space.example.com 或 127.0.0.1:4318', autocomplete: 'off' });
+    hostInput.value = state.routingPreviewHost || '';
+    hostInput.addEventListener('input', function () { state.routingPreviewHost = hostInput.value; });
+    var methodSelect = h('select', { class: 'select', id: 'routing-preview-method' });
+    ROUTING_METHODS.forEach(function (method) {
+      var option = h('option', { value: method, text: method });
+      if (method === (state.routingPreviewMethod || 'GET')) option.selected = true;
+      methodSelect.appendChild(option);
+    });
+    methodSelect.addEventListener('change', function () { state.routingPreviewMethod = methodSelect.value; });
+    var pathInput = h('input', { class: 'input', id: 'routing-preview-path', type: 'text', maxlength: 2048, placeholder: '/space/alice 或 /studio?x=1', autocomplete: 'off' });
+    pathInput.value = state.routingPreviewPath || '';
+    pathInput.addEventListener('input', function () { state.routingPreviewPath = pathInput.value; });
+    var previewBtn = h('button', { class: 'btn primary', type: 'submit', text: '预览解析' });
+    var previewForm = h('form', {
+      class: 'routing-preview-form',
+      onsubmit: function (event) {
+        event.preventDefault();
+        runRoutingPreview();
+      }
+    },
+      h('div', { class: 'routing-preview-grid' },
+        h('div', { class: 'field' }, h('label', { for: 'routing-preview-host', text: 'Host' }), hostInput),
+        h('div', { class: 'field' }, h('label', { for: 'routing-preview-method', text: '方法' }), methodSelect),
+        h('div', { class: 'field' }, h('label', { for: 'routing-preview-path', text: '路径' }), pathInput)
+      ),
+      h('div', { class: 'card-foot' },
+        h('span', { class: 'saved-note', text: '先校验 Host 守卫（403 auth.host），再按当前生效绑定表解析；显示改写、跳转或拒绝结果。' }),
+        h('span', { class: 'spacer' }),
+        previewBtn
+      )
+    );
+    var previewCard = h('section', { class: 'card' },
+      h('h2', { class: 'card-title', text: '解析预览' }),
+      h('p', { class: 'card-desc', text: '输入 Host、方法与路径，预览当前生效绑定表的实际分发结果（不会发起真实请求）。' }),
+      previewForm
+    );
+    if (state.routingPreviewError) {
+      previewCard.appendChild(h('div', { class: 'notice error', role: 'alert', text: state.routingPreviewError }));
+    }
+    var preview = state.routingPreview;
+    if (preview) {
+      var actionLabel = preview.action === 'redirect' ? '跳转'
+        : (preview.action === 'reject' ? '拒绝访问'
+          : (preview.rewrittenPath ? '内部改写' : '直通'));
+      var actionTone = preview.action === 'continue' ? 'ok' : (preview.action === 'redirect' ? 'accent' : 'err');
+      previewCard.appendChild(h('div', { class: 'routing-preview-result' },
+        h('div', { class: 'item-title-row' },
+          h('span', { class: 'mono', text: (preview.method || 'GET') + ' ' + (preview.host || '') + (preview.path || '') }),
+          h('span', { class: 'badge ' + actionTone, text: actionLabel }),
+          h('span', { class: 'badge muted', text: String(preview.status || '') })
+        ),
+        h('dl', { class: 'rows' },
+          kvRow('解析结果', actionLabel),
+          kvRow('状态码', String(preview.status || '—')),
+          kvRow('内部改写路径', preview.rewrittenPath || '—'),
+          kvRow('跳转地址', preview.location || '—'),
+          kvRow('Cache-Control', preview.cacheControl || '—'),
+          kvRow('错误码', preview.code || '—'),
+          kvRow('说明', preview.message || '—')
+        )
+      ));
+    }
+    wrap.appendChild(previewCard);
     return wrap;
   }
 

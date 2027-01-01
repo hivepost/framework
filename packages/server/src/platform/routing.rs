@@ -14,7 +14,7 @@
 //!   非法内容保留上一份有效表（启动期非法则 fail-closed 拒绝启动）。
 
 use axum::http::{header, HeaderMap, Method, StatusCode};
-use serde::Deserialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -262,6 +262,49 @@ impl Binding {
     }
 }
 
+/// 当前生效绑定表的来源（控制台「路由与域名」只读视图展示，并据此决定能否写回 `routes.json`）。
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RoutingSource {
+    /// 未配置 `routes.json` 且未启用环境变量：内置纯路径默认表。
+    BuiltinDefault,
+    /// `HIVEPOST_BASE_DOMAIN` 展开的内置表（与 `routes.json` 互斥，控制台只读）。
+    BaseDomainEnv,
+    /// 站点 `config/routes.json`（运维或控制台写入）。
+    RoutesFile,
+}
+
+impl RoutingSource {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            RoutingSource::BuiltinDefault => "builtin-default",
+            RoutingSource::BaseDomainEnv => "base-domain-env",
+            RoutingSource::RoutesFile => "routes-file",
+        }
+    }
+}
+
+/// 绑定表对外只读/编辑视图（结构化字段，序列化为 `routes.json` 同形 JSON）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct BindingView {
+    pub id: String,
+    pub host: String,
+    pub path_prefix: String,
+    pub surface: String,
+    pub canonical: bool,
+    pub session_scope: String,
+}
+
+/// 整张绑定表的对外视图（顶层 `schema`/`primaryHost`/`aliasRedirect` + `bindings[]`）。
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct RoutingTableView {
+    pub schema: u32,
+    pub primary_host: Option<String>,
+    pub alias_redirect: String,
+    pub bindings: Vec<BindingView>,
+}
+
 /// 主机分发决策。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum HostAction {
@@ -362,6 +405,84 @@ impl RoutingTable {
         let file: RoutesFile = serde_json::from_str(raw)
             .map_err(|e| format!("不是合法 JSON 或包含未知字段/类型不符：{e}"))?;
         file.into_table()
+    }
+
+    /// 生效的规范主域名（显式 `primaryHost` 或 `public-site` 精确 canonical 主机）。
+    pub fn primary_authority(&self) -> Option<&str> {
+        self.primary_authority.as_deref()
+    }
+
+    /// 绑定表对外视图（控制台只读视图、编辑草稿与规范化写回共用）。
+    pub fn to_view(&self) -> RoutingTableView {
+        RoutingTableView {
+            schema: 1,
+            primary_host: self.primary_authority.clone(),
+            alias_redirect: if self.alias_status == StatusCode::MOVED_PERMANENTLY {
+                "permanent".to_string()
+            } else {
+                "temporary".to_string()
+            },
+            bindings: self
+                .bindings
+                .iter()
+                .map(|binding| BindingView {
+                    id: binding.id.clone(),
+                    host: host_label(&binding.host),
+                    path_prefix: binding.path_prefix.clone(),
+                    surface: binding.surface.as_str().to_string(),
+                    canonical: binding.canonical,
+                    session_scope: match binding.session_scope {
+                        SessionScope::HostOnly => "host-only".to_string(),
+                        SessionScope::SharedParent => "shared-parent".to_string(),
+                    },
+                })
+                .collect(),
+        }
+    }
+
+    /// 规范化 `routes.json` 文本（控制台保存时写回）。
+    pub fn to_json_text(&self) -> Result<String, String> {
+        serde_json::to_string_pretty(&self.to_view())
+            .map_err(|e| format!("序列化路由绑定表失败：{e}"))
+    }
+
+    /// 与下一张表比较出的危险变更（控制台保存前要求二次确认）：
+    /// - `canonical-removed`：某业务面原 canonical 绑定被删除、降级或更换挂载点/主机；
+    /// - `primary-host`：生效的规范主域名变化；
+    /// - `shared-parent`：新增或把既有绑定改为 `sessionScope: shared-parent`。
+    pub fn dangerous_changes(&self, next: &RoutingTable) -> Vec<&'static str> {
+        let mut dangers = Vec::new();
+        let canonical_changed = Surface::ALL.iter().any(|surface| {
+            match (
+                self.canonical_binding(*surface),
+                next.canonical_binding(*surface),
+            ) {
+                (Some(old), Some(new)) => {
+                    old.id != new.id || old.host != new.host || old.path_prefix != new.path_prefix
+                }
+                (Some(_), None) => true,
+                (None, _) => false,
+            }
+        });
+        if canonical_changed {
+            dangers.push("canonical-removed");
+        }
+        if self.primary_authority != next.primary_authority {
+            dangers.push("primary-host");
+        }
+        let shared_parent_newly_enabled = next.bindings.iter().any(|binding| {
+            binding.session_scope == SessionScope::SharedParent
+                && !self.bindings.iter().any(|old| {
+                    old.id == binding.id
+                        && old.host == binding.host
+                        && old.path_prefix == binding.path_prefix
+                        && old.session_scope == SessionScope::SharedParent
+                })
+        });
+        if shared_parent_newly_enabled {
+            dangers.push("shared-parent");
+        }
+        dangers
     }
 
     /// 精确主机（含 `primaryHost`）集合；Host/Origin 守卫据此放行。
@@ -1205,6 +1326,8 @@ struct CachedRouting {
 pub struct RoutingStore {
     path: Option<PathBuf>,
     env_default: Arc<RoutingTable>,
+    /// 启动时是否启用了 `HIVEPOST_BASE_DOMAIN`（与 `routes.json` 互斥；控制台只读）。
+    env_locked: bool,
     cached: RwLock<CachedRouting>,
 }
 
@@ -1253,6 +1376,7 @@ impl RoutingStore {
         Ok(Arc::new(Self {
             path: Some(routes_path),
             env_default,
+            env_locked: env_used,
             cached: RwLock::new(CachedRouting {
                 fingerprint,
                 table,
@@ -1267,12 +1391,91 @@ impl RoutingStore {
         Arc::new(Self {
             path: None,
             env_default: table.clone(),
+            env_locked: false,
             cached: RwLock::new(CachedRouting {
                 fingerprint: None,
                 table,
                 last_error: None,
             }),
         })
+    }
+
+    /// 当前生效表来源。
+    pub fn source(&self) -> RoutingSource {
+        if self
+            .path
+            .as_deref()
+            .is_some_and(|path| fs::metadata(path).is_ok())
+        {
+            RoutingSource::RoutesFile
+        } else if self.env_locked {
+            RoutingSource::BaseDomainEnv
+        } else {
+            RoutingSource::BuiltinDefault
+        }
+    }
+
+    /// 是否由 `HIVEPOST_BASE_DOMAIN` 锁定（与 `routes.json` 互斥，控制台不可写回文件）。
+    pub fn env_locked(&self) -> bool {
+        self.env_locked
+    }
+
+    /// 控制台保存：先写临时文件（Unix 0600）再原子替换 `config/routes.json`，并立即生效
+    /// （同步更新缓存，避免同长度/同时间粒度的指纹碰撞导致读到旧表）。
+    pub fn write_table(&self, table: &RoutingTable, raw: &str) -> Result<(), String> {
+        if self.env_locked {
+            return Err(format!(
+                "已配置环境变量 {BASE_DOMAIN_ENV}，与 config/routes.json 互斥；请先移除该环境变量"
+            ));
+        }
+        let Some(path) = self.path.as_deref() else {
+            return Err("当前路由存储不支持写入文件".to_string());
+        };
+        if let Some(parent) = path.parent() {
+            fs::create_dir_all(parent).map_err(|e| format!("创建路由配置目录失败：{e}"))?;
+        }
+        let tmp = path.with_extension("json.tmp");
+        fs::write(&tmp, raw.as_bytes()).map_err(|e| format!("写入路由配置临时文件失败：{e}"))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&tmp, fs::Permissions::from_mode(0o600));
+        }
+        fs::rename(&tmp, path).map_err(|e| format!("替换路由配置文件失败：{e}"))?;
+        let fingerprint = file_fingerprint(path);
+        let mut guard = self
+            .cached
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.table = Arc::new(table.clone());
+        guard.fingerprint = fingerprint;
+        guard.last_error = None;
+        Ok(())
+    }
+
+    /// 控制台恢复内置默认：删除 `config/routes.json`（若存在）并立即回退默认/环境展开表。
+    pub fn reset_to_default(&self) -> Result<(), String> {
+        if self.env_locked {
+            return Err(format!(
+                "已配置环境变量 {BASE_DOMAIN_ENV}，与 config/routes.json 互斥；请先移除该环境变量"
+            ));
+        }
+        let Some(path) = self.path.as_deref() else {
+            return Err("当前路由存储不支持删除文件".to_string());
+        };
+        match fs::remove_file(path) {
+            Ok(()) => {}
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => {}
+            Err(err) => return Err(format!("删除路由配置文件失败：{err}")),
+        }
+        let mut guard = self
+            .cached
+            .write()
+            .unwrap_or_else(|poison| poison.into_inner());
+        guard.table = self.env_default.clone();
+        guard.fingerprint = None;
+        guard.last_error = None;
+        Ok(())
     }
 
     /// 当前生效的绑定表（文件变化时按指纹热加载；非法更新保留上一份有效表）。
@@ -2151,6 +2354,121 @@ mod tests {
         assert_eq!(
             table.canonical_url("http", None, Surface::Space, "/space/alice"),
             "http://space.example.com:4318/alice"
+        );
+    }
+
+    #[test]
+    fn view_roundtrips_and_preserves_dispatch_semantics() {
+        let table = table_from(EXACT_BINDINGS_JSON);
+        let view = table.to_view();
+        assert_eq!(view.schema, 1);
+        assert_eq!(view.primary_host.as_deref(), Some("example.test"));
+        assert_eq!(view.alias_redirect, "temporary");
+        assert_eq!(view.bindings.len(), 6);
+        let text = table.to_json_text().unwrap();
+        let parsed = RoutingTable::from_json(&text).unwrap();
+        assert_eq!(parsed.to_view(), view);
+        assert_eq!(parsed.cookie_domain(), table.cookie_domain());
+        for (method, host, path) in [
+            (Method::GET, "example.test", "/space/alice"),
+            (Method::GET, "admin.example.test", "/"),
+            (Method::POST, "space.example.test", "/alice"),
+            (Method::GET, "www.example.test", "/"),
+        ] {
+            assert_eq!(
+                parsed.resolve("http", Some(host), &method, path),
+                table.resolve("http", Some(host), &method, path),
+                "{method} {host}{path}"
+            );
+        }
+        // 默认内置表导出后可重新解析且仍为纯路径直通。
+        let defaults = RoutingTable::built_in_defaults();
+        let defaults_view = defaults.to_view();
+        assert_eq!(defaults_view.primary_host, None);
+        assert_eq!(defaults_view.bindings.len(), 6);
+        let reparsed = RoutingTable::from_json(&defaults.to_json_text().unwrap()).unwrap();
+        assert_eq!(
+            reparsed.resolve("http", Some("127.0.0.1:4318"), &Method::GET, "/workspace"),
+            pass()
+        );
+    }
+
+    #[test]
+    fn dangerous_changes_flag_canonical_primary_and_shared_parent() {
+        let table = table_from(EXACT_BINDINGS_JSON);
+        // 除显式字段顺序/别名外的等价改写不是危险变更。
+        let mut view = table.to_view();
+        view.alias_redirect = "permanent".to_string();
+        let same = RoutingTable::from_json(&serde_json::to_string(&view).unwrap()).unwrap();
+        assert!(table.dangerous_changes(&same).is_empty());
+
+        // 更换某业务面 canonical 绑定的主机。
+        let mut moved = table.to_view();
+        for binding in &mut moved.bindings {
+            if binding.id == "console" {
+                binding.host = "console.example.test".to_string();
+            }
+        }
+        let moved = RoutingTable::from_json(&serde_json::to_string(&moved).unwrap()).unwrap();
+        let dangers = table.dangerous_changes(&moved);
+        assert!(dangers.contains(&"canonical-removed"), "{dangers:?}");
+        // 主域名变化（所有精确主机仍在新的主域名之下）。
+        let mut primary = table.to_view();
+        primary.primary_host = Some("other.test".to_string());
+        for binding in &mut primary.bindings {
+            binding.host = binding.host.replace("example.test", "other.test");
+        }
+        let primary = RoutingTable::from_json(&serde_json::to_string(&primary).unwrap()).unwrap();
+        let dangers = table.dangerous_changes(&primary);
+        assert!(dangers.contains(&"primary-host"), "{dangers:?}");
+
+        // 开启 shared-parent（默认表 host-only → 精确主机 + shared-parent）。
+        let defaults = RoutingTable::built_in_defaults();
+        let dangers = defaults.dangerous_changes(&table);
+        assert!(dangers.contains(&"shared-parent"), "{dangers:?}");
+        assert!(dangers.contains(&"primary-host"), "{dangers:?}");
+        assert!(dangers.contains(&"canonical-removed"), "{dangers:?}");
+        // 反向关闭 shared-parent 不属于开启危险。
+        let back = table.dangerous_changes(&defaults);
+        assert!(!back.contains(&"shared-parent"), "{back:?}");
+    }
+
+    #[test]
+    fn store_writes_and_resets_routes_file_atomically() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("config").join("routes.json");
+        let store = RoutingStore::open(path.clone()).unwrap();
+        assert_eq!(store.source(), RoutingSource::BuiltinDefault);
+        assert!(!store.env_locked());
+        let table = table_from(EXACT_BINDINGS_JSON);
+        let raw = table.to_json_text().unwrap();
+        store.write_table(&table, &raw).unwrap();
+        assert!(path.exists());
+        assert_eq!(store.source(), RoutingSource::RoutesFile);
+        assert_eq!(
+            store.current().canonical_url(
+                "http",
+                Some("example.test"),
+                Surface::Space,
+                "/space/alice"
+            ),
+            "http://space.example.test/alice"
+        );
+        assert!(store.last_error().is_none());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = fs::metadata(&path).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o600);
+        }
+        store.reset_to_default().unwrap();
+        assert!(!path.exists());
+        assert_eq!(store.source(), RoutingSource::BuiltinDefault);
+        assert_eq!(
+            store
+                .current()
+                .resolve("http", Some("127.0.0.1:4318"), &Method::GET, "/workspace"),
+            pass()
         );
     }
 }

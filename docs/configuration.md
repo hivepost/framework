@@ -62,6 +62,7 @@
 | `bindings[].sessionScope` | string | 否 | `host-only`（默认，会话 Cookie 不带 `Domain`）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名去端口>`）；需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时必须显式启用，且精确主机须位于规范主域名之下 |
 
 - 语义与分发规则见 [api.md](api.md) §2.1；示例见该节 JSON。
+- 控制台「系统 → 路由与域名」可查看当前生效表与来源、编辑保存写回该文件（保存前校验、临时文件原子替换、Unix `0600`、热加载立即生效）、恢复内置默认（删除文件），并做 Host + method + path 解析预览；危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`）需二次确认；保存与恢复记审计 `routing.binding.update` / `routing.binding.delete`（仅元信息）。`HIVEPOST_BASE_DOMAIN` 生效时该页面只读（写接口返回 `409 routing.env-conflict`）。
 - 环境变量模式（未使用站点目录）下该文件路径为 `<data-dir>/config/routes.json`。
 - 与 `HIVEPOST_BASE_DOMAIN` 互斥（同时配置启动 fail-closed）。若同时存在，请删除其一（推荐 `routes.json`）。
 
