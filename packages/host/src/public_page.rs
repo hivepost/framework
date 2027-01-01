@@ -314,6 +314,13 @@ pub fn default_public_layout() -> PublicLayout {
     }
 }
 
+/// 订阅源自动发现链接（输出为 `<link rel="alternate" type="application/rss+xml">`）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublicFeedLink {
+    pub title: String,
+    pub href: String,
+}
+
 /// 主题公开页渲染上下文。
 pub struct PublicRenderContext<'a> {
     pub site_name: &'a str,
@@ -327,6 +334,8 @@ pub struct PublicRenderContext<'a> {
     pub robots: Option<&'a str>,
     pub og_type: Option<&'a str>,
     pub og_image: Option<&'a str>,
+    /// 可选的订阅源自动发现链接（按顺序输出，标题与 href 全部转义）。
+    pub feed_links: &'a [PublicFeedLink],
     /// 可选的块注册表（含已启用插件自定义块）；缺省使用内置核心注册表。
     pub block_registry: Option<&'a BlockRegistry>,
 }
@@ -445,6 +454,13 @@ pub fn render_public_page(ctx: &PublicRenderContext<'_>) -> String {
         seo.push_str(&format!(
             "<link rel=\"canonical\" href=\"{}\">\n",
             escape_html(canonical)
+        ));
+    }
+    for feed in ctx.feed_links {
+        seo.push_str(&format!(
+            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"{}\" href=\"{}\">\n",
+            escape_html(&feed.title),
+            escape_html(&feed.href)
         ));
     }
     seo.push_str(&format!(
@@ -648,6 +664,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            feed_links: &[],
             block_registry: None,
         });
         assert!(html.starts_with("<!doctype html>"));
@@ -720,6 +737,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            feed_links: &[],
             block_registry: None,
         });
         assert!(
@@ -732,6 +750,57 @@ mod tests {
         );
         assert!(!html.contains("<b>横幅"), "{html}");
         assert!(!html.contains("<b>x</b>"), "{html}");
+    }
+
+    #[test]
+    fn feed_links_are_emitted_and_escaped() {
+        let page = sample_page();
+        let feeds = vec![
+            PublicFeedLink {
+                title: "站点 <RSS> & \"引号\"".to_string(),
+                href: "https://example.com/feed.xml?a=1&b=2".to_string(),
+            },
+            PublicFeedLink {
+                title: "作者".to_string(),
+                href: "/space/demo/feed.xml".to_string(),
+            },
+        ];
+        let html = render_public_page(&PublicRenderContext {
+            site_name: "站点",
+            theme_id: "demo",
+            theme_name: "主题",
+            settings: &Map::new(),
+            layout: None,
+            page: &page,
+            stylesheet: "/assets/public.css",
+            canonical: Some("https://example.com/"),
+            robots: Some("index,follow"),
+            og_type: Some("website"),
+            og_image: None,
+            feed_links: &feeds,
+            block_registry: None,
+        });
+        assert!(
+            html.contains(
+                "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"站点 &lt;RSS&gt; &amp; &quot;引号&quot;\" href=\"https://example.com/feed.xml?a=1&amp;b=2\">"
+            ),
+            "{html}"
+        );
+        assert!(
+            html.contains(
+                "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"作者\" href=\"/space/demo/feed.xml\">"
+            ),
+            "{html}"
+        );
+        assert_eq!(html.matches("rel=\"alternate\"").count(), 2, "{html}");
+        let canonical_pos = html.find("rel=\"canonical\"").expect("canonical");
+        let first_feed_pos = html.find("rel=\"alternate\"").expect("feed");
+        let og_pos = html.find("property=\"og:title\"").expect("og");
+        assert!(
+            canonical_pos < first_feed_pos && first_feed_pos < og_pos,
+            "{html}"
+        );
+        assert!(!html.contains("<RSS>"), "{html}");
     }
 
     #[test]
@@ -762,6 +831,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            feed_links: &[],
             block_registry: None,
         });
         assert!(

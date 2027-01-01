@@ -2335,6 +2335,7 @@ mod tests {
             robots: None,
             og_type: None,
             og_image: None,
+            feed_links: &[],
             block_registry: None,
         });
         assert!(html.contains("已知段落"), "{html}");

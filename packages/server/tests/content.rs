@@ -1822,3 +1822,457 @@ fn login_or_fail(port: u16, username: &str, password: &str) -> (String, String, 
     let csrf = parsed["csrfToken"].as_str().unwrap().to_string();
     (cookie, csrf, parsed)
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn public_rss_feeds_and_autodiscovery() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!("跳过 public_rss_feeds_and_autodiscovery：未配置 PostgreSQL 测试环境");
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site(&site);
+
+    let install = json!({
+        "databaseUrl": db.app_url(),
+        "siteName": "订阅源测试站",
+        "adminUsername": "feed_owner",
+        "adminEmail": "feed_owner@example.com",
+        "adminPassword": "Maple-Vault-Pass-Feed-2026",
+    })
+    .to_string();
+    let (status, _, body) = http(port, "POST", "/api/install/run", Some(&install), &[]);
+    assert_eq!(status, 200, "安装失败：{body}");
+
+    let (admin_cookie, admin_csrf, _) =
+        login_or_fail(port, "feed_owner", "Maple-Vault-Pass-Feed-2026");
+    let admin_headers = [
+        ("Cookie", admin_cookie.as_str()),
+        ("X-Hivepost-CSRF", admin_csrf.as_str()),
+    ];
+    let admin_only = [("Cookie", admin_cookie.as_str())];
+
+    // 分类术语 → 订阅条目输出 <category>。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/terms",
+        Some(&json!({ "taxonomy": "category", "slug": "tech", "name": "技术" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let term_id = json_body(&body)["term"]["id"].as_str().unwrap().to_string();
+
+    // 管理员发布一篇 post、一篇 page 与一篇草稿。
+    let admin_post = json!({
+        "typeKey": "post",
+        "title": "订阅标题 <b>&\"x\"</b>",
+        "slug": "feed-post-1",
+        "excerpt": "摘要 <script>alert(1)</script> & 说明",
+        "body": "正文段落",
+        "fields": {},
+        "termIds": [term_id],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&admin_post.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "管理员发布文章失败：{body}");
+    let page_payload = json!({
+        "typeKey": "page",
+        "title": "关于我们",
+        "slug": "about",
+        "excerpt": "页面摘要",
+        "body": "页面正文",
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&page_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "管理员发布页面失败：{body}");
+    let draft_payload = json!({
+        "typeKey": "post",
+        "title": "草稿不应出现",
+        "slug": "draft-hidden",
+        "excerpt": "草稿摘要",
+        "body": "草稿正文",
+        "fields": {},
+        "termIds": [],
+        "status": "draft",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/content/entries",
+        Some(&draft_payload.to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "管理员创建草稿失败：{body}");
+
+    // 普通成员：先改公开资料（自定义 handle/昵称/简介），再经创作台发布一篇文章与一篇草稿。
+    let create_member = json!({
+        "username": "feed_member",
+        "password": "Cedar-Vault-Pass-Feed-2026",
+        "instanceAdmin": false,
+        "workspaceRole": "workspace_viewer",
+    })
+    .to_string();
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/platform/admin/accounts",
+        Some(&create_member),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "创建成员失败：{body}");
+    let (member_cookie, member_csrf, _) =
+        login_or_fail(port, "feed_member", "Cedar-Vault-Pass-Feed-2026");
+    let member_headers = [
+        ("Cookie", member_cookie.as_str()),
+        ("X-Hivepost-CSRF", member_csrf.as_str()),
+    ];
+    let profile_payload = json!({
+        "handle": "feed_writer",
+        "displayName": "订阅作者",
+        "bio": "作者简介 & <b>粗体</b>",
+        "avatarMediaId": null,
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/account/profile",
+        Some(&profile_payload.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "保存公开资料失败：{body}");
+    let member_post = json!({
+        "typeKey": "post",
+        "title": "作者文章",
+        "slug": "author-feed-post",
+        "excerpt": "作者摘要",
+        "body": "作者正文",
+        "fields": {},
+        "termIds": [],
+        "status": "published",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/studio/content/entries",
+        Some(&member_post.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "成员发布文章失败：{body}");
+    let member_draft = json!({
+        "typeKey": "post",
+        "title": "成员草稿不应出现",
+        "slug": "member-draft",
+        "excerpt": "成员草稿摘要",
+        "body": "成员草稿正文",
+        "fields": {},
+        "termIds": [],
+        "status": "draft",
+    });
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/studio/content/entries",
+        Some(&member_draft.to_string()),
+        &member_headers,
+    );
+    assert_eq!(status, 200, "成员创建草稿失败：{body}");
+
+    let origin = format!("http://127.0.0.1:{port}");
+
+    // 1) 全站订阅源：RSS 2.0、缓存头、转义、仅已发布内容、绝对链接。
+    let (status, head, body) = http(port, "GET", "/feed.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("content-type: application/rss+xml; charset=utf-8"),
+        "{head}"
+    );
+    assert!(
+        lower.contains("cache-control: public, max-age=0, must-revalidate"),
+        "{head}"
+    );
+    assert!(lower.contains("etag: \""), "{head}");
+    assert!(
+        body.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">"),
+        "{body}"
+    );
+    assert!(body.contains("<title>订阅源测试站</title>"), "{body}");
+    assert!(body.contains(&format!("<link>{origin}/</link>")), "{body}");
+    assert!(
+        body.contains(&format!(
+            "<atom:link href=\"{origin}/feed.xml\" rel=\"self\" type=\"application/rss+xml\"/>"
+        )),
+        "{body}"
+    );
+    assert!(body.contains("<lastBuildDate>"), "{body}");
+    assert!(
+        body.contains("<title>订阅标题 &lt;b&gt;&amp;&quot;x&quot;&lt;/b&gt;</title>"),
+        "{body}"
+    );
+    assert!(
+        body.contains(
+            "<description>摘要 &lt;script&gt;alert(1)&lt;/script&gt; &amp; 说明</description>"
+        ),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("<link>{origin}/c/post/feed-post-1</link>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<guid isPermaLink=\"true\">{origin}/c/post/feed-post-1</guid>"
+        )),
+        "{body}"
+    );
+    assert!(body.contains("<category>技术</category>"), "{body}");
+    assert!(body.contains("<title>关于我们</title>"), "{body}");
+    assert!(body.contains("<title>作者文章</title>"), "{body}");
+    assert!(!body.contains("草稿不应出现"), "{body}");
+    assert!(!body.contains("成员草稿不应出现"), "{body}");
+    assert!(!body.contains("<script>"), "{body}");
+    assert!(body.contains("+0000</pubDate>"), "{body}");
+    assert!(body.contains("</channel>\n</rss>\n"), "{body}");
+    assert_eq!(body.matches("<item>").count(), 3, "{body}");
+
+    // 条件请求：匹配 ETag 返回 304（空正文），不匹配返回 200。
+    let etag = header_line(&head, "etag");
+    assert!(etag.starts_with('"') && etag.ends_with('"'), "{etag}");
+    let (status, head304, body304) = http(
+        port,
+        "GET",
+        "/feed.xml",
+        None,
+        &[("If-None-Match", etag.as_str())],
+    );
+    assert_eq!(status, 304, "{body304}");
+    let lower304 = head304.to_ascii_lowercase();
+    assert!(lower304.contains("etag: "), "{head304}");
+    assert!(
+        lower304.contains("cache-control: public, max-age=0, must-revalidate"),
+        "{head304}"
+    );
+    assert!(body304.is_empty(), "{body304}");
+    let (status, _, body200) = http(
+        port,
+        "GET",
+        "/feed.xml",
+        None,
+        &[("If-None-Match", "\"stale-etag\"")],
+    );
+    assert_eq!(status, 200, "{body200}");
+    assert!(body200.contains("<title>订阅源测试站</title>"), "{body200}");
+
+    // 2) 类型订阅源：仅该类型已发布内容，未知/非法类型 404。
+    let (status, head, body) = http(port, "GET", "/c/post/feed.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/rss+xml; charset=utf-8"),
+        "{head}"
+    );
+    assert!(
+        body.contains("<title>文章 - 订阅源测试站</title>"),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("<link>{origin}/c/post</link>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<atom:link href=\"{origin}/c/post/feed.xml\" rel=\"self\" type=\"application/rss+xml\"/>"
+        )),
+        "{body}"
+    );
+    assert!(
+        body.contains("<title>订阅标题 &lt;b&gt;&amp;&quot;x&quot;&lt;/b&gt;</title>"),
+        "{body}"
+    );
+    assert!(body.contains("<title>作者文章</title>"), "{body}");
+    assert!(!body.contains("关于我们"), "{body}");
+    assert!(!body.contains("草稿不应出现"), "{body}");
+    assert!(!body.contains("成员草稿不应出现"), "{body}");
+    assert_eq!(body.matches("<item>").count(), 2, "{body}");
+
+    let (status, _, body) = http(port, "GET", "/c/page/feed.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        body.contains("<title>页面 - 订阅源测试站</title>"),
+        "{body}"
+    );
+    assert!(body.contains("<title>关于我们</title>"), "{body}");
+    assert!(!body.contains("订阅标题"), "{body}");
+    assert!(!body.contains("作者文章"), "{body}");
+    assert_eq!(body.matches("<item>").count(), 1, "{body}");
+
+    for bad in ["/c/nope/feed.xml", "/c/Bad_Key/feed.xml"] {
+        let (status, head, body) = http(port, "GET", bad, None, &[]);
+        assert_eq!(status, 404, "{bad}: {body}");
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: text/plain; charset=utf-8"),
+            "{bad}: {head}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{bad}: {head}");
+        assert_eq!(body.trim(), "Not Found", "{bad}");
+    }
+
+    // 3) 作者订阅源：按当前公开 handle（大小写不敏感）、旧 handle 302 到新 handle、未知 404。
+    let (status, head, body) = http(port, "GET", "/space/feed_writer/feed.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("content-type: application/rss+xml; charset=utf-8"),
+        "{head}"
+    );
+    assert!(
+        body.contains("<title>订阅作者 - 订阅源测试站</title>"),
+        "{body}"
+    );
+    assert!(
+        body.contains("<description>作者简介 &amp; &lt;b&gt;粗体&lt;/b&gt;</description>"),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!("<link>{origin}/space/feed_writer</link>")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<atom:link href=\"{origin}/space/feed_writer/feed.xml\" rel=\"self\" type=\"application/rss+xml\"/>"
+        )),
+        "{body}"
+    );
+    assert!(body.contains("<title>作者文章</title>"), "{body}");
+    assert!(!body.contains("订阅标题"), "{body}");
+    assert!(!body.contains("关于我们"), "{body}");
+    assert!(!body.contains("成员草稿不应出现"), "{body}");
+    assert_eq!(body.matches("<item>").count(), 1, "{body}");
+
+    let (status, _, body) = http(port, "GET", "/space/FEED_WRITER/feed.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<title>作者文章</title>"), "{body}");
+
+    let (status, head, body) = http(port, "GET", "/space/feed_member/feed.xml", None, &[]);
+    assert_eq!(status, 302, "{body}");
+    let lower = head.to_ascii_lowercase();
+    assert!(
+        lower.contains("location: /space/feed_writer/feed.xml"),
+        "{head}"
+    );
+    assert!(lower.contains("cache-control: no-store"), "{head}");
+
+    let (status, head, body) = http(port, "GET", "/space/nobody_here/feed.xml", None, &[]);
+    assert_eq!(status, 404, "{body}");
+    assert!(
+        head.to_ascii_lowercase()
+            .contains("cache-control: no-store"),
+        "{head}"
+    );
+    assert_eq!(body.trim(), "Not Found");
+
+    // 4) 公开页 head 自动发现链接（首页 / 类型列表 / 内容详情 / 个人空间）。
+    let site_link = format!(
+        "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"订阅源测试站\" href=\"{origin}/feed.xml\">"
+    );
+    let (status, _, body) = http(port, "GET", "/", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&site_link), "{body}");
+    assert_eq!(body.matches("rel=\"alternate\"").count(), 1, "{body}");
+
+    let (status, _, body) = http(port, "GET", "/c/post", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&site_link), "{body}");
+    assert!(
+        body.contains(&format!(
+            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"文章 - 订阅源测试站\" href=\"{origin}/c/post/feed.xml\">"
+        )),
+        "{body}"
+    );
+
+    let (status, _, body) = http(port, "GET", "/c/post/feed-post-1", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&site_link), "{body}");
+    assert!(
+        body.contains(&format!("href=\"{origin}/c/post/feed.xml\"")),
+        "{body}"
+    );
+    assert!(
+        body.contains(&format!(
+            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"feed_owner - 订阅源测试站\" href=\"{origin}/space/feed_owner/feed.xml\">"
+        )),
+        "{body}"
+    );
+
+    let (status, _, body) = http(port, "GET", "/space/feed_writer", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains(&site_link), "{body}");
+    assert!(
+        body.contains(&format!(
+            "<link rel=\"alternate\" type=\"application/rss+xml\" title=\"订阅作者 - 订阅源测试站\" href=\"{origin}/space/feed_writer/feed.xml\">"
+        )),
+        "{body}"
+    );
+
+    // 5) 维护模式：三个订阅源均 503 纯文本且 no-store，关闭后恢复 200。
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&json!({ "enabled": true, "message": "维护中" }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    for path in [
+        "/feed.xml",
+        "/c/post/feed.xml",
+        "/space/feed_writer/feed.xml",
+    ] {
+        let (status, head, body) = http(port, "GET", path, None, &[]);
+        assert_eq!(status, 503, "{path}: {body}");
+        let lower = head.to_ascii_lowercase();
+        assert!(
+            lower.contains("content-type: text/plain; charset=utf-8"),
+            "{path}: {head}"
+        );
+        assert!(lower.contains("cache-control: no-store"), "{path}: {head}");
+        assert_eq!(body.trim(), "Service Unavailable", "{path}");
+    }
+    let (status, _, body) = http(
+        port,
+        "POST",
+        "/api/console/maintenance",
+        Some(&json!({ "enabled": false }).to_string()),
+        &admin_headers,
+    );
+    assert_eq!(status, 200, "{body}");
+    let (status, _, body) = http(port, "GET", "/feed.xml", None, &[]);
+    assert_eq!(status, 200, "{body}");
+    assert!(body.contains("<title>订阅源测试站</title>"), "{body}");
+    // admin_only 仅用于证明未拆的账号会话头结构正确（未参与写操作）。
+    let _ = admin_only;
+}

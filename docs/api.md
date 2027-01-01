@@ -48,7 +48,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 ### 1.4 其他
 
 - 请求体 JSON 上限受各路由限制；目前接受 `application/zip` 的上传路由仅备份导入、升级离线包与扩展离线包。
-- 所有页面与静态资源响应带 CSP；公开页为严格 CSP（无脚本、仅同源外置样式与同源/受控图片），公开内容可缓存（ETag/304），登录后页面 `no-store`。
+- 所有页面与静态资源响应带 CSP；公开页为严格 CSP（无脚本、仅同源外置样式与同源/受控图片），公开内容可缓存（ETag/304），登录后页面 `no-store`；RSS 订阅源为 `application/rss+xml; charset=utf-8` 并带 ETag/304。
 - 静态资产位于 `/assets/<name>.<hash>.js|css`（内容寻址、内嵌进二进制）。
 - 维护模式：非实例管理员访问页面返回 503 维护提示页、接口返回 `503 site.maintenance`，登录页显示公告。
 
@@ -59,6 +59,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | `GET /` | 公开 | 主题渲染的公开站点首页（最新已发布内容卡片；维护模式 503） |
 | `GET /space/{handle}` | 公开 | 公开个人空间（按公开 handle 解析；旧 handle 302 到新地址；停用/未知 404；本人登录可见「进入工作区」「创作台」「账户设置」入口且 `no-store`） |
 | `GET /c/{type_key}`、`/c/{type_key}/{slug}` | 公开 | 类型化内容列表与详情页（作者链接到 `/space/{handle}`；草稿隐藏） |
+| `GET /feed.xml`、`/c/{type_key}/feed.xml`、`/space/{handle}/feed.xml` | 公开 | RSS 2.0 订阅源：全站 / 按类型 / 按作者最新 30 条已发布内容（绝对链接、`ETag` + 条件请求 304；按作者旧 handle 302 到当前 handle；未知类型或账号 404；维护模式 503）。公开页 `<head>` 输出 `<link rel="alternate" type="application/rss+xml">` 自动发现 |
 | `GET /p/{*path}` | 公开（需插件声明并获授权） | 插件公开只读页（见 [extensions.md](extensions.md) §2.3） |
 | `GET /robots.txt`、`/sitemap.xml` | 公开 | SEO 端点（sitemap 含 `/` 与启用账号的当前 `/space/{handle}` 及已发布内容） |
 | `GET /media/{sha256}` | 公开 | 内容寻址媒体对象与变体（非法/未知 404） |

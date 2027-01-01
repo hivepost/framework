@@ -3123,6 +3123,231 @@ pub async fn public_space(
     result.map_err(|_| "读取公开内容失败".to_string())
 }
 
+/// 公开订阅源（RSS 2.0）默认条目上限。
+pub const PUBLIC_RSS_LIMIT: i64 = 30;
+
+/// 公开订阅源条目（RSS 2.0）。
+#[derive(Debug, Clone)]
+pub struct PublicRssItem {
+    pub type_key: String,
+    pub type_label: String,
+    pub slug: String,
+    pub title: String,
+    pub excerpt: String,
+    /// 发布时间（Unix 秒，UTC）。
+    pub published_epoch: i64,
+    pub author_handle: Option<String>,
+    pub categories: Vec<String>,
+}
+
+/// 按内容类型或作者公开的订阅源频道信息。
+#[derive(Debug, Clone)]
+pub struct PublicRssChannel {
+    pub title: String,
+    pub description: String,
+    pub items: Vec<PublicRssItem>,
+}
+
+/// 作者订阅源解析结果：命中 / 旧 handle 302 目标 / 未知或停用 404。
+#[derive(Debug, Clone)]
+pub enum PublicRssAuthorLookup {
+    Found {
+        handle: String,
+        channel: PublicRssChannel,
+    },
+    Redirect(String),
+    NotFound,
+}
+
+fn rss_items_from_rows(rows: &[tokio_postgres::Row]) -> Vec<PublicRssItem> {
+    rows.iter()
+        .map(|row| {
+            let terms_text: String = row
+                .try_get("terms_text")
+                .unwrap_or_else(|_| "[]".to_string());
+            let (categories, _) = split_terms(&terms_text);
+            PublicRssItem {
+                type_key: row.get("type_key"),
+                type_label: row.get("type_label"),
+                slug: row.get("slug"),
+                title: row.get("title"),
+                excerpt: row.get("excerpt"),
+                published_epoch: row.get("published_epoch"),
+                author_handle: row
+                    .try_get::<_, Option<String>>("author_handle")
+                    .ok()
+                    .flatten(),
+                categories,
+            }
+        })
+        .collect()
+}
+
+const RSS_SELECT: &str = "SELECT e.type_key, t.label AS type_label, e.slug, e.title, e.excerpt,
+        extract(epoch FROM e.published_at)::bigint AS published_epoch,
+        COALESCE(a.public_handle, a.username) AS author_handle,
+        COALESCE(jsonb_agg(DISTINCT jsonb_build_object('taxonomy', tm.taxonomy, 'name', tm.name)) FILTER (WHERE tm.id IS NOT NULL), '[]'::jsonb)::text AS terms_text
+ FROM hivepost_platform.content_entries e
+ JOIN hivepost_platform.content_types t ON t.key = e.type_key
+ LEFT JOIN hivepost_platform.accounts a ON a.id = e.author_id
+ LEFT JOIN hivepost_platform.content_entry_terms et ON et.entry_id = e.id
+ LEFT JOIN hivepost_platform.content_terms tm ON tm.id = et.term_id";
+
+/// 全站订阅源：跨类型最新已发布内容（上限 [`PUBLIC_RSS_LIMIT`]）。
+pub async fn public_rss_site(state: &PlatformWebState) -> Result<Vec<PublicRssItem>, String> {
+    let result = state
+        .db
+        .run(|client| {
+            Box::pin(async move {
+                client
+                    .query(
+                        &format!(
+                            "{RSS_SELECT}
+                             WHERE e.status = 'published'
+                             GROUP BY e.id, t.label, a.username, a.public_handle
+                             ORDER BY e.published_at DESC, e.id DESC
+                             LIMIT $1"
+                        ),
+                        &[&PUBLIC_RSS_LIMIT],
+                    )
+                    .await
+            })
+        })
+        .await;
+    result
+        .map(|rows| rss_items_from_rows(&rows))
+        .map_err(|_| "读取公开订阅源失败".to_string())
+}
+
+/// 内容类型订阅源：仅该类型已发布内容；类型不存在返回 `None`。
+pub async fn public_rss_type(
+    state: &PlatformWebState,
+    type_key: &str,
+) -> Result<Option<PublicRssChannel>, String> {
+    if !is_valid_type_key(type_key) {
+        return Ok(None);
+    }
+    let type_key = type_key.to_string();
+    let result = state
+        .db
+        .run(move |client| {
+            let type_key = type_key.clone();
+            Box::pin(async move {
+                let type_row = client
+                    .query_opt(
+                        "SELECT key, label, description FROM hivepost_platform.content_types WHERE key = $1",
+                        &[&type_key],
+                    )
+                    .await?;
+                let Some(type_row) = type_row else {
+                    return Ok(None);
+                };
+                let rows = client
+                    .query(
+                        &format!(
+                            "{RSS_SELECT}
+                             WHERE e.type_key = $1 AND e.status = 'published'
+                             GROUP BY e.id, t.label, a.username, a.public_handle
+                             ORDER BY e.published_at DESC, e.id DESC
+                             LIMIT $2"
+                        ),
+                        &[&type_key, &PUBLIC_RSS_LIMIT],
+                    )
+                    .await?;
+                Ok(Some(PublicRssChannel {
+                    title: type_row.get("label"),
+                    description: type_row.try_get::<_, String>("description").unwrap_or_default(),
+                    items: rss_items_from_rows(&rows),
+                }))
+            })
+        })
+        .await;
+    result.map_err(|_| "读取公开订阅源失败".to_string())
+}
+
+/// 作者订阅源：按公开 handle（大小写不敏感）解析启用账号；旧 handle 返回 302 目标；
+/// 未知或停用账号一律 `NotFound`；仅包含该作者已发布内容。
+pub async fn public_rss_author(
+    state: &PlatformWebState,
+    raw_handle: &str,
+) -> Result<PublicRssAuthorLookup, String> {
+    let normalized = raw_handle.trim().to_ascii_lowercase();
+    if normalized.is_empty()
+        || normalized.chars().count() > 128
+        || normalized
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || matches!(ch, '/' | '\\' | '?' | '#'))
+    {
+        return Ok(PublicRssAuthorLookup::NotFound);
+    }
+    let result = state
+        .db
+        .run(move |client| {
+            let normalized = normalized.clone();
+            Box::pin(async move {
+                let account = client
+                    .query_opt(
+                        "SELECT a.id, COALESCE(a.public_handle, a.username) AS public_handle,
+                                a.display_name, a.public_bio
+                         FROM hivepost_platform.accounts a
+                         WHERE lower(COALESCE(a.public_handle, a.username)) = $1
+                           AND a.status = 'active'",
+                        &[&normalized],
+                    )
+                    .await?;
+                let Some(account) = account else {
+                    let alias = client
+                        .query_opt(
+                            "SELECT COALESCE(public_handle, username) AS public_handle
+                             FROM hivepost_platform.accounts
+                             WHERE status = 'active' AND $1 = ANY(previous_handles)
+                             ORDER BY updated_at DESC LIMIT 1",
+                            &[&normalized],
+                        )
+                        .await?;
+                    return Ok(match alias {
+                        Some(row) => {
+                            let current: String = row.get("public_handle");
+                            if current == normalized {
+                                PublicRssAuthorLookup::NotFound
+                            } else {
+                                PublicRssAuthorLookup::Redirect(current)
+                            }
+                        }
+                        None => PublicRssAuthorLookup::NotFound,
+                    });
+                };
+                let account_id: String = account.get("id");
+                let rows = client
+                    .query(
+                        &format!(
+                            "{RSS_SELECT}
+                             WHERE e.status = 'published' AND e.author_id = $1
+                             GROUP BY e.id, t.label, a.username, a.public_handle
+                             ORDER BY e.published_at DESC, e.id DESC
+                             LIMIT $2"
+                        ),
+                        &[&account_id, &PUBLIC_RSS_LIMIT],
+                    )
+                    .await?;
+                Ok(PublicRssAuthorLookup::Found {
+                    handle: account.get("public_handle"),
+                    channel: PublicRssChannel {
+                        title: account
+                            .try_get::<_, String>("display_name")
+                            .unwrap_or_default(),
+                        description: account
+                            .try_get::<_, String>("public_bio")
+                            .unwrap_or_default(),
+                        items: rss_items_from_rows(&rows),
+                    },
+                })
+            })
+        })
+        .await;
+    result.map_err(|_| "读取公开订阅源失败".to_string())
+}
+
 pub async fn public_detail(
     state: &PlatformWebState,
     type_key: &str,

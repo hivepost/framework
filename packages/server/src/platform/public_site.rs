@@ -18,7 +18,8 @@ use axum::response::{IntoResponse, Response};
 use axum::routing::get;
 use axum::Router;
 use hivepost_host::public_page::{
-    render_public_page, PublicLayout, PublicPageDocument, PublicRenderContext, PUBLIC_PAGE_CSP,
+    render_public_page, PublicFeedLink, PublicLayout, PublicPageDocument, PublicRenderContext,
+    PUBLIC_PAGE_CSP,
 };
 use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
@@ -41,6 +42,9 @@ pub fn routes() -> Router<PlatformWebState> {
         .route("/c/{type_key}/", get(public_page_missing))
         .route("/c/{type_key}", get(content_list))
         .route("/c/{type_key}/{slug}", get(content_detail))
+        .route("/c/{type_key}/feed.xml", get(type_feed))
+        .route("/space/{username}/feed.xml", get(space_feed))
+        .route("/feed.xml", get(site_feed))
         .route("/robots.txt", get(robots_txt))
         .route("/sitemap.xml", get(sitemap_xml))
 }
@@ -135,6 +139,238 @@ async fn sitemap_xml(State(state): State<PlatformWebState>, headers: HeaderMap) 
         .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
+/// Unix 秒 → RFC 2822 日期串（RSS 2.0 `pubDate`，UTC `+0000`）。
+fn rfc822_from_unix(epoch: i64) -> String {
+    const WEEKDAYS: [&str; 7] = ["Sun", "Mon", "Tue", "Wed", "Thu", "Fri", "Sat"];
+    const MONTHS: [&str; 12] = [
+        "Jan", "Feb", "Mar", "Apr", "May", "Jun", "Jul", "Aug", "Sep", "Oct", "Nov", "Dec",
+    ];
+    let days = epoch.div_euclid(86_400);
+    let secs = epoch.rem_euclid(86_400);
+    let (year, month, day) = civil_from_days(days);
+    let weekday = WEEKDAYS[((days + 4).rem_euclid(7)) as usize];
+    format!(
+        "{weekday}, {day:02} {} {year:04} {:02}:{:02}:{:02} +0000",
+        MONTHS[(month - 1) as usize],
+        secs / 3600,
+        (secs % 3600) / 60,
+        secs % 60
+    )
+}
+
+/// 公历日期（Howard Hinnant 算法；`z` 为 1970-01-01 起的天数）。
+fn civil_from_days(z: i64) -> (i64, u32, u32) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = (z - era * 146_097) as u64;
+    let yoe = (doe - doe / 1_460 + doe / 36_524 - doe / 146_096) / 365;
+    let year = yoe as i64 + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let day = doy - (153 * mp + 2) / 5 + 1;
+    let month = if mp < 10 { mp + 3 } else { mp - 9 };
+    (year + i64::from(month <= 2), month as u32, day as u32)
+}
+
+fn render_rss_xml(
+    origin: &str,
+    title: &str,
+    link: &str,
+    description: &str,
+    self_url: &str,
+    items: &[super::content::PublicRssItem],
+) -> String {
+    let mut xml = String::from(
+        "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">\n<channel>\n",
+    );
+    xml.push_str(&format!("<title>{}</title>\n", xml_escape(title)));
+    xml.push_str(&format!("<link>{}</link>\n", xml_escape(link)));
+    xml.push_str(&format!(
+        "<description>{}</description>\n",
+        xml_escape(description)
+    ));
+    xml.push_str(&format!(
+        "<atom:link href=\"{}\" rel=\"self\" type=\"application/rss+xml\"/>\n",
+        xml_escape(self_url)
+    ));
+    if let Some(latest) = items.iter().map(|item| item.published_epoch).max() {
+        xml.push_str(&format!(
+            "<lastBuildDate>{}</lastBuildDate>\n",
+            rfc822_from_unix(latest)
+        ));
+    }
+    for item in items {
+        let item_link = format!("{origin}/c/{}/{}", item.type_key, item.slug);
+        xml.push_str("<item>\n");
+        xml.push_str(&format!("<title>{}</title>\n", xml_escape(&item.title)));
+        xml.push_str(&format!("<link>{}</link>\n", xml_escape(&item_link)));
+        xml.push_str(&format!(
+            "<guid isPermaLink=\"true\">{}</guid>\n",
+            xml_escape(&item_link)
+        ));
+        xml.push_str(&format!(
+            "<pubDate>{}</pubDate>\n",
+            rfc822_from_unix(item.published_epoch)
+        ));
+        xml.push_str(&format!(
+            "<description>{}</description>\n",
+            xml_escape(&item.excerpt)
+        ));
+        for category in &item.categories {
+            xml.push_str(&format!("<category>{}</category>\n", xml_escape(category)));
+        }
+        xml.push_str("</item>\n");
+    }
+    xml.push_str("</channel>\n</rss>\n");
+    xml
+}
+
+fn rss_plain_response(status: StatusCode, body: &'static str) -> Response {
+    Response::builder()
+        .status(status)
+        .header(header::CONTENT_TYPE, "text/plain; charset=utf-8")
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::from(body))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn rss_ok_response(xml: String, if_none_match: Option<&str>) -> Response {
+    let etag = format!("\"{}\"", hex::encode(Sha256::digest(xml.as_bytes())));
+    let cache = "public, max-age=0, must-revalidate";
+    let matches_etag = if_none_match
+        .map(|value| value.split(',').any(|item| item.trim() == etag))
+        .unwrap_or(false);
+    if matches_etag {
+        return Response::builder()
+            .status(StatusCode::NOT_MODIFIED)
+            .header(header::ETAG, etag)
+            .header(header::CACHE_CONTROL, cache)
+            .body(Body::empty())
+            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+    }
+    Response::builder()
+        .status(StatusCode::OK)
+        .header(header::CONTENT_TYPE, "application/rss+xml; charset=utf-8")
+        .header(header::CACHE_CONTROL, cache)
+        .header(header::ETAG, etag)
+        .body(Body::from(xml))
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
+}
+
+fn header_if_none_match(headers: &HeaderMap) -> Option<&str> {
+    headers
+        .get(header::IF_NONE_MATCH)
+        .and_then(|value| value.to_str().ok())
+}
+
+async fn site_feed(State(state): State<PlatformWebState>, headers: HeaderMap) -> Response {
+    if console::maintenance_status(&state.data_dir).0 {
+        return rss_plain_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n");
+    }
+    let items = match super::content::public_rss_site(&state).await {
+        Ok(items) => items,
+        Err(_) => {
+            return rss_plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Service Unavailable\n")
+        }
+    };
+    let site_name = console::effective_site_name(&state.data_dir);
+    let origin = request_origin(&state, &headers).unwrap_or_default();
+    let description = format!("{site_name} 最新发布内容");
+    let xml = render_rss_xml(
+        &origin,
+        &site_name,
+        &format!("{origin}/"),
+        &description,
+        &format!("{origin}/feed.xml"),
+        &items,
+    );
+    rss_ok_response(xml, header_if_none_match(&headers))
+}
+
+async fn type_feed(
+    State(state): State<PlatformWebState>,
+    AxumPath(type_key): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if console::maintenance_status(&state.data_dir).0 {
+        return rss_plain_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n");
+    }
+    let channel = match super::content::public_rss_type(&state, &type_key).await {
+        Ok(Some(channel)) => channel,
+        Ok(None) => return rss_plain_response(StatusCode::NOT_FOUND, "Not Found\n"),
+        Err(_) => {
+            return rss_plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Service Unavailable\n")
+        }
+    };
+    let site_name = console::effective_site_name(&state.data_dir);
+    let origin = request_origin(&state, &headers).unwrap_or_default();
+    let description = if channel.description.trim().is_empty() {
+        format!("{} 栏目最新内容", channel.title)
+    } else {
+        channel.description.clone()
+    };
+    let xml = render_rss_xml(
+        &origin,
+        &format!("{} - {site_name}", channel.title),
+        &format!("{origin}/c/{type_key}"),
+        &description,
+        &format!("{origin}/c/{type_key}/feed.xml"),
+        &channel.items,
+    );
+    rss_ok_response(xml, header_if_none_match(&headers))
+}
+
+async fn space_feed(
+    State(state): State<PlatformWebState>,
+    AxumPath(handle): AxumPath<String>,
+    headers: HeaderMap,
+) -> Response {
+    if console::maintenance_status(&state.data_dir).0 {
+        return rss_plain_response(StatusCode::SERVICE_UNAVAILABLE, "Service Unavailable\n");
+    }
+    let (current_handle, channel) = match super::content::public_rss_author(&state, &handle).await {
+        Ok(super::content::PublicRssAuthorLookup::Found { handle, channel }) => (handle, channel),
+        Ok(super::content::PublicRssAuthorLookup::Redirect(current)) => {
+            let location = format!("/space/{}/feed.xml", path_segment_encode(&current));
+            return Response::builder()
+                .status(StatusCode::FOUND)
+                .header(header::LOCATION, location)
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        }
+        Ok(super::content::PublicRssAuthorLookup::NotFound) => {
+            return rss_plain_response(StatusCode::NOT_FOUND, "Not Found\n")
+        }
+        Err(_) => {
+            return rss_plain_response(StatusCode::INTERNAL_SERVER_ERROR, "Service Unavailable\n")
+        }
+    };
+    let site_name = console::effective_site_name(&state.data_dir);
+    let origin = request_origin(&state, &headers).unwrap_or_default();
+    let display = channel.title.trim();
+    let label = if display.is_empty() {
+        current_handle.as_str()
+    } else {
+        display
+    };
+    let description = if channel.description.trim().is_empty() {
+        format!("{label} 的公开空间最新内容")
+    } else {
+        channel.description.clone()
+    };
+    let encoded = path_segment_encode(&current_handle);
+    let xml = render_rss_xml(
+        &origin,
+        &format!("{label} - {site_name}"),
+        &format!("{origin}/space/{encoded}"),
+        &description,
+        &format!("{origin}/space/{encoded}/feed.xml"),
+        &channel.items,
+    );
+    rss_ok_response(xml, header_if_none_match(&headers))
+}
+
 #[derive(serde::Deserialize, Default)]
 struct ContentPageQuery {
     #[serde(default)]
@@ -163,6 +399,52 @@ fn content_maintenance_or_none(state: &PlatformWebState) -> Option<Response> {
     ))
 }
 
+fn feed_link(origin: Option<&str>, path: &str, title: &str) -> PublicFeedLink {
+    let href = match origin {
+        Some(value) => format!("{value}{path}"),
+        None => path.to_string(),
+    };
+    PublicFeedLink {
+        title: title.to_string(),
+        href,
+    }
+}
+
+fn site_feed_link(origin: Option<&str>, site_name: &str) -> PublicFeedLink {
+    feed_link(origin, "/feed.xml", site_name)
+}
+
+fn type_feed_link(
+    origin: Option<&str>,
+    type_key: &str,
+    type_label: &str,
+    site_name: &str,
+) -> PublicFeedLink {
+    feed_link(
+        origin,
+        &format!("/c/{}/feed.xml", type_key),
+        &format!("{type_label} - {site_name}"),
+    )
+}
+
+fn author_feed_link(
+    origin: Option<&str>,
+    handle: &str,
+    display_name: &str,
+    site_name: &str,
+) -> PublicFeedLink {
+    let label = if display_name.trim().is_empty() {
+        handle
+    } else {
+        display_name.trim()
+    };
+    feed_link(
+        origin,
+        &format!("/space/{}/feed.xml", path_segment_encode(handle)),
+        &format!("{label} - {site_name}"),
+    )
+}
+
 fn render_content_document_response(
     state: &PlatformWebState,
     status: StatusCode,
@@ -170,6 +452,7 @@ fn render_content_document_response(
     canonical: Option<String>,
     og_type: Option<&'static str>,
     og_image: Option<String>,
+    feeds: Vec<PublicFeedLink>,
     if_none_match: Option<&str>,
     cacheable: bool,
 ) -> Response {
@@ -182,6 +465,7 @@ fn render_content_document_response(
                 og_type,
                 og_image,
                 cacheable,
+                feeds,
             };
             render_public_response(state, status, &page, &seo, if_none_match)
         }
@@ -264,12 +548,15 @@ async fn public_home(State(state): State<PlatformWebState>, headers: HeaderMap) 
         "blocks": blocks,
     });
     let canonical_path = "/";
-    let canonical = request_origin(&state, &headers)
-        .map(|origin| format!("{origin}{canonical_path}"))
+    let origin = request_origin(&state, &headers);
+    let canonical = origin
+        .as_deref()
+        .map(|value| format!("{value}{canonical_path}"))
         .unwrap_or_else(|| canonical_path.to_string());
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
+    let feeds = vec![site_feed_link(origin.as_deref(), &site_name)];
     render_content_document_response(
         &state,
         StatusCode::OK,
@@ -277,6 +564,7 @@ async fn public_home(State(state): State<PlatformWebState>, headers: HeaderMap) 
         Some(canonical),
         Some("website"),
         None,
+        feeds,
         if_none_match,
         true,
     )
@@ -381,8 +669,10 @@ async fn public_space(
         }));
     }
     let canonical_path = format!("/space/{}", path_segment_encode(&space.handle));
-    let canonical = request_origin(&state, &headers)
-        .map(|origin| format!("{origin}{canonical_path}"))
+    let origin = request_origin(&state, &headers);
+    let canonical = origin
+        .as_deref()
+        .map(|value| format!("{value}{canonical_path}"))
         .unwrap_or(canonical_path);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
@@ -401,6 +691,16 @@ async fn public_space(
         "description": description,
         "blocks": blocks,
     });
+    let site_name = console::effective_site_name(&state.data_dir);
+    let feeds = vec![
+        site_feed_link(origin.as_deref(), &site_name),
+        author_feed_link(
+            origin.as_deref(),
+            &space.handle,
+            &space.display_name,
+            &site_name,
+        ),
+    ];
     render_content_document_response(
         &state,
         StatusCode::OK,
@@ -408,6 +708,7 @@ async fn public_space(
         Some(canonical),
         Some("profile"),
         None,
+        feeds,
         if_none_match,
         !is_owner,
     )
@@ -520,11 +821,23 @@ async fn content_list(
         canonical_path.push_str(&format!("?page={}", list.page));
     }
     let canonical = request_origin(&state, &headers)
-        .map(|origin| format!("{origin}{canonical_path}"))
+        .as_deref()
+        .map(|value| format!("{value}{canonical_path}"))
         .unwrap_or(canonical_path);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
+    let origin = request_origin(&state, &headers);
+    let site_name = console::effective_site_name(&state.data_dir);
+    let feeds = vec![
+        site_feed_link(origin.as_deref(), &site_name),
+        type_feed_link(
+            origin.as_deref(),
+            &list.type_key,
+            &list.type_label,
+            &site_name,
+        ),
+    ];
     render_content_document_response(
         &state,
         StatusCode::OK,
@@ -532,6 +845,7 @@ async fn content_list(
         Some(canonical),
         Some("website"),
         None,
+        feeds,
         if_none_match,
         true,
     )
@@ -667,6 +981,29 @@ async fn content_detail(
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
+    let site_name = console::effective_site_name(&state.data_dir);
+    let mut feeds = vec![
+        site_feed_link(origin.as_deref(), &site_name),
+        type_feed_link(
+            origin.as_deref(),
+            &detail.type_key,
+            &detail.type_label,
+            &site_name,
+        ),
+    ];
+    if let Some(author) = detail
+        .author_handle
+        .as_deref()
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
+        feeds.push(author_feed_link(
+            origin.as_deref(),
+            author,
+            author,
+            &site_name,
+        ));
+    }
     render_content_document_response(
         &state,
         StatusCode::OK,
@@ -674,6 +1011,7 @@ async fn content_detail(
         Some(canonical),
         Some("article"),
         og_image,
+        feeds,
         if_none_match,
         true,
     )
@@ -740,6 +1078,7 @@ struct PublicSeo {
     og_type: Option<&'static str>,
     og_image: Option<String>,
     cacheable: bool,
+    feeds: Vec<PublicFeedLink>,
 }
 
 fn render_public_response(
@@ -765,6 +1104,7 @@ fn render_public_response(
         robots: Some(seo.robots),
         og_type: seo.og_type,
         og_image: seo.og_image.as_deref(),
+        feed_links: &seo.feeds,
         block_registry: Some(&block_registry),
     });
     if seo.cacheable {
@@ -818,6 +1158,7 @@ fn render_page_response(
         og_type: None,
         og_image: None,
         cacheable: false,
+        feeds: Vec::new(),
     };
     render_public_response(state, status, page, &seo, None)
 }
@@ -907,5 +1248,121 @@ async fn public_page(
             TITLE_UNAVAILABLE,
             MESSAGE_UNAVAILABLE,
         ),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_item() -> super::super::content::PublicRssItem {
+        super::super::content::PublicRssItem {
+            type_key: "post".to_string(),
+            type_label: "文章".to_string(),
+            slug: "hello".to_string(),
+            title: "标题 <b>&\"引号\"</b>".to_string(),
+            excerpt: "摘要 <script>alert(1)</script> & 说明".to_string(),
+            published_epoch: 1_767_225_600,
+            author_handle: Some("demo".to_string()),
+            categories: vec!["技术 & <script>".to_string()],
+        }
+    }
+
+    #[test]
+    fn rfc822_formats_utc_epochs() {
+        assert_eq!(rfc822_from_unix(0), "Thu, 01 Jan 1970 00:00:00 +0000");
+        assert_eq!(rfc822_from_unix(-86_400), "Wed, 31 Dec 1969 00:00:00 +0000");
+        // 2000-02-29T12:34:56Z（闰年）
+        assert_eq!(
+            rfc822_from_unix(951_827_696),
+            "Tue, 29 Feb 2000 12:34:56 +0000"
+        );
+        // 2026-01-01T00:00:00Z（周四）
+        assert_eq!(
+            rfc822_from_unix(1_767_225_600),
+            "Thu, 01 Jan 2026 00:00:00 +0000"
+        );
+        // 2026-12-31T23:59:59Z（周四）
+        assert_eq!(
+            rfc822_from_unix(1_798_761_599),
+            "Thu, 31 Dec 2026 23:59:59 +0000"
+        );
+    }
+
+    #[test]
+    fn rss_xml_escapes_all_fields_and_links_items() {
+        let items = vec![sample_item()];
+        let xml = render_rss_xml(
+            "https://example.com",
+            "站点 <RSS> & 标题",
+            "https://example.com/",
+            "描述 <x> & \"引号\"",
+            "https://example.com/feed.xml?x=1&y=2",
+            &items,
+        );
+        assert!(
+            xml.starts_with("<?xml version=\"1.0\" encoding=\"UTF-8\"?>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<rss version=\"2.0\" xmlns:atom=\"http://www.w3.org/2005/Atom\">"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<title>站点 &lt;RSS&gt; &amp; 标题</title>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<description>描述 &lt;x&gt; &amp; &quot;引号&quot;</description>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<atom:link href=\"https://example.com/feed.xml?x=1&amp;y=2\" rel=\"self\" type=\"application/rss+xml\"/>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<lastBuildDate>Thu, 01 Jan 2026 00:00:00 +0000</lastBuildDate>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<title>标题 &lt;b&gt;&amp;&quot;引号&quot;&lt;/b&gt;</title>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<link>https://example.com/c/post/hello</link>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<guid isPermaLink=\"true\">https://example.com/c/post/hello</guid>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<pubDate>Thu, 01 Jan 2026 00:00:00 +0000</pubDate>"),
+            "{xml}"
+        );
+        assert!(
+            xml.contains(
+                "<description>摘要 &lt;script&gt;alert(1)&lt;/script&gt; &amp; 说明</description>"
+            ),
+            "{xml}"
+        );
+        assert!(
+            xml.contains("<category>技术 &amp; &lt;script&gt;</category>"),
+            "{xml}"
+        );
+        assert!(!xml.contains("<script>"), "{xml}");
+        assert!(!xml.contains("<b>&"), "{xml}");
+        assert!(xml.contains("</channel>\n</rss>\n"), "{xml}");
+
+        let empty = render_rss_xml(
+            "https://example.com",
+            "空站",
+            "https://example.com/",
+            "暂无内容",
+            "https://example.com/feed.xml",
+            &[],
+        );
+        assert!(!empty.contains("<lastBuildDate>"), "{empty}");
+        assert!(!empty.contains("<item>"), "{empty}");
     }
 }

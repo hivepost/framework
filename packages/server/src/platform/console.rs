@@ -2505,6 +2505,7 @@ async fn theme_preview(
             robots: Some("noindex,nofollow"),
             og_type: Some("website"),
             og_image: None,
+            feed_links: &[],
             block_registry: None,
         },
     );
