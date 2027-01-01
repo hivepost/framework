@@ -685,9 +685,11 @@ non-instance-admins.
     primary host, writes return `405`). Tenant hosts (`{handle}.<base>` via wildcard, or an exact
     custom domain with `handle`) are read-only too: `GET/HEAD /` rewrites to `/space/{handle}`,
     `GET/HEAD /feed.xml` rewrites to `/space/{handle}/feed.xml`, other GET/HEAD paths redirect to
-    the primary host, writes return `405`, `/api/*` returns `404` (except the explicit minimal
-    handoff POST paths), and reserved/invalid-handle subdomains return `404` (syntax-invalid hosts
-    still `403 auth.host`; exact bindings such as `studio.<base>`/`space.<base>` always win).
+    the     primary host, writes return `405`, `/api/*` returns `404` (except the explicit minimal
+    handoff POST paths), `POST /_handoff` is the only extra page landing path (valid tenant hosts
+    only; other hosts `404`, non-POST `405`), and reserved/invalid-handle subdomains return `404`
+    (syntax-invalid hosts still `403 auth.host`; exact bindings such as
+    `studio.<base>`/`space.<base>` always win).
     `studio` hosts serve the studio page at `/` (rewritten to
     `/studio`), `console` hosts at `/` (rewritten to `/console`), and `account` / `workspace`
     hosts resolve their native alias paths or a mount prefix.
@@ -718,23 +720,45 @@ non-instance-admins.
     editor and previewer.
   - Cross-host login handoff (host-only + one-time code): `POST /api/auth/handoff` (signed-in host +
     `X-Hivepost-CSRF`, body `{ targetHost, nextPath? }`) issues a 64-hex high-entropy code valid for
-    90 seconds; `targetHost` must be an exact host binding in the active table or the canonical
-    primary host (case-normalized; current host, unbound hosts, protocol/path/IP input rejected with
-    `400 auth.handoff-target`), and `nextPath` must be one of the existing login `next` paths
-    (`/workspace`, `/console`, `/account`, `/studio`; `//`, `scheme://`, backslash, control chars
-    and other paths rejected with `400 auth.handoff-next`). `POST /api/auth/handoff/exchange` is a
-    public route (outside `protected_guard`, still behind the Host/Origin guard; body
-    `{ code, nextPath? }`); migration 16's `auth_handoff_codes` table stores only the code's SHA-256
-    hash plus account, target host, optional next path, expiry and consumption time. Consumption is
-    an atomic `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host`
-    (single use, concurrent replay safe); expired/used/host-mismatched/forged/empty codes all return
-    the same `401 auth.handoff-invalid`. On success it mints a target-host session with a host-only
-    cookie (`Set-Cookie` never contains `Domain`), `Cache-Control: no-store`, login-equivalent session
-    semantics (disabled accounts rejected, password-change-required/restricted state preserved,
-    TOTP accounts must already have completed MFA on the original host) and a safe `redirectTo`.
+    90 seconds; `targetHost` may be an exact host binding in the active table, the canonical primary
+    host, or a tenant host (wildcard-derived `{handle}.<base>[:port]` or a custom-domain exact host;
+    case/port normalization matches `resolve`'s wildcard matching). Tenant targets are additionally
+    validated fail-closed: the derived label must be a valid non-reserved tenant label and the
+    derived handle must be the **current** public handle of an active account
+    (`lower(COALESCE(public_handle, username))`; old handles are rejected); missing/reserved/
+    old-handle/disabled/current-host/unbound/protocol/path/IP/invalid input all return the same
+    `400 auth.handoff-target` with an indistinguishable message. `nextPath` must be one of the
+    existing login `next` paths (`/workspace`, `/console`, `/account`, `/studio`) for exact/primary
+    targets, and only `/` (or omitted, equivalent to `/`) for tenant targets
+    (`//`, `scheme://`, backslash, control chars and other paths rejected with
+    `400 auth.handoff-next`). `POST /api/auth/handoff/exchange` is a public route (outside
+    `protected_guard`, still behind the Host/Origin guard; body `{ code, nextPath? }`; non-root
+    `nextPath` on tenant hosts is also rejected with `400 auth.handoff-next`); migration 16's
+    `auth_handoff_codes` table stores only the code's SHA-256 hash plus account, target host,
+    optional next path, expiry and consumption time. Consumption is an atomic
+    `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host` (single
+    use, concurrent replay safe); expired/used/host-mismatched/forged/empty codes all return the
+    same `401 auth.handoff-invalid`. On success it mints a target-host session with a host-only
+    cookie (`Set-Cookie` never contains `Domain`), `Cache-Control: no-store`, login-equivalent
+    session semantics (disabled accounts rejected, password-change-required/restricted state
+    preserved, TOTP accounts must already have completed MFA on the original host; an account with
+    an unconsumed unexpired TOTP challenge (`login_challenges`) is also rejected and the code is
+    consumed) and a safe `redirectTo`. Tenant page loop: a tenant visitor page only adds a minimal
+    relative login link `/login?returnToTenant=<tenant host>` (tenant host `302`s to the primary
+    `/login?returnToTenant=<tenant host>`); the external `login.js` on the primary login page, after
+    password or TOTP login succeeds (or when already signed in), calls `POST /api/auth/handoff` and
+    builds a hidden cross-origin form to `POST /_handoff` using **only the server-returned
+    `targetHost`** (form-urlencoded; valid tenant hosts only, other hosts `404`, non-POST `405`;
+    success `303` to `/` + host-only cookie + `no-store`; failures return a generic `401` page
+    without echoing the code; any failure falls back to `safeNextTarget`). PUBLIC_PAGE_CSP stays
+    script-less; the login page CSP only appends bound tenant host sources to `form-action`. Known
+    limitation: owner-view links (workspace/studio/account) on a tenant host redirect back to the
+    primary host where the tenant's host-only session is absent (may land on the login page); no
+    reverse handoff and no `shared-parent` are performed.
     Audit actions `auth.handoff.issue` / `auth.handoff.exchange` (success and failure) record only
-    metadata (`accountId`, `targetHost`, `reason`, `ttlSecs`, `requestId`) — never the plaintext
-    code or next-path values; expired/consumed rows are opportunistically cleaned up.
+    metadata (`accountId`, `targetHost`, `reason`, `ttlSecs`, `requestId`, `hasNextPath`) — never the
+    plaintext code, a separate handle field, or next-path values; expired/consumed rows are
+    opportunistically cleaned up.
   - Tenant hosts & custom domains: see [docs/tenant-hosts.md](docs/tenant-hosts.md) for the full
     contract (wildcard `*.domain` rules, `handle` custom-domain bindings, reserved labels,
     exact > wildcard > `*` precedence, read-only tenant semantics, canonical/feed/sitemap/old
@@ -1109,12 +1133,12 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
   - `host` 取 `*`（任意经基础 Host 守卫放行的主机）、精确主机（如 `example.com` / `example.com:4318`）或通配租户主机（`*.example.com`，可带端口须与 `primaryHost` 一致；仅 `surface=space`、`pathPrefix=/`、`canonical=true`，每表最多一条）。精确主机与通配租户主机按绑定表动态加入 Host/Origin 白名单，绑定移除后立即失效。`handle` 仅用于精确主机自定义域（`surface=space`、`pathPrefix=/`、`canonical=true`；小写 3–32 位公开 handle、每表唯一、主机不等同主域名/不与其它绑定共享/不为主域名下保留子域）。`pathPrefix` 是该业务面的对外挂载前缀（默认 `/`）；`surface` 为 `public-site`、`space`、`studio`、`account`、`workspace`、`console` 之一；`frontend` 预留给业务面自定义前端（当前只接受各业务面默认前端）；`sessionScope` 取 `host-only`（默认，会话 Cookie 主机绑定）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名>`）。需要登录态的业务面绑到独立精确主机时默认同样使用 `host-only`，跨主机登录由一次性 code 登录交接完成；`shared-parent` 仅在确需父域 Cookie 共享时显式启用。
   - 每个业务面需要且只能有一个**站点级** `canonical` 绑定（租户通配/自定义域绑定不计入该计数，但自身必须 `canonical=true`）；非 canonical 绑定（如 `www.example.com` 的 `public-site`）与精确绑定主机上的未归属路径都会跳转到规范入口（`aliasRedirect`：`temporary` 默认 → `302` + `Cache-Control: no-store`；`permanent` → `301`）。`primaryHost` 声明规范站点主域名（省略时取 `public-site` 的精确 canonical 绑定主机）。
   - 未提供 `config/routes.json` 时使用内置默认绑定：`*` 主机上 `/`、`/space`、`/studio`、`/account`、`/workspace`、`/console` 各自原生挂载且为 canonical，Cookie 主机绑定——与历史纯路径模型完全一致。`HIVEPOST_BASE_DOMAIN=<主域名>` 保留为便捷写法：展开成同一张表（主域名路径绑定中 `space`/`studio` 路径转为跳转，另加 `space.<base>` / `studio.<base>` 两条精确主机绑定与 `*.base` 租户通配只读空间绑定，会话 `shared-parent`）；它与 `config/routes.json` 互斥，同时配置在启动期 fail-closed。
-  - 分发在路由匹配之前执行：精确主机绑定 > 匹配的通配租户主机 > `*` 绑定；`/assets/*` 与 `/media/*` 为共享直通；接口按业务面归属（精确主机只开放其绑定业务面的接口，非规范别名主机上的写接口返回 `405 http.method-not-allowed`；未开放接口返回 `404 http.not-found`；主域名 / `*` 主机保持历史全量路由）。`space` 主机只读（`/{handle}` 改写为 `/space/{handle}`，根路径回主域名首页，其余 GET/HEAD 回主域名同路径，写请求 `405`）；`studio` 主机 `/` 改写为 `/studio`、`console` 主机 `/` 改写为 `/console`，`account` / `workspace` 主机按原生别名路径或挂载前缀解析。租户主机（通配 `{handle}.<base>` 或精确自定义域 + `handle`）同样只读：`GET/HEAD /` 改写为 `/space/{handle}`，`GET/HEAD /feed.xml` 改写为 `/space/{handle}/feed.xml`，其余 GET/HEAD 回主域名同路径，写请求 `405`，`/api/*` 返回 `404`（仅显式最小 handoff POST 路径例外）；保留字/非法 handle 子域返回 `404`（语法非法主机仍 `403 auth.host`；`studio`/`space` 等精确主机始终优先于通配）。
+  - 分发在路由匹配之前执行：精确主机绑定 > 匹配的通配租户主机 > `*` 绑定；`/assets/*` 与 `/media/*` 为共享直通；接口按业务面归属（精确主机只开放其绑定业务面的接口，非规范别名主机上的写接口返回 `405 http.method-not-allowed`；未开放接口返回 `404 http.not-found`；主域名 / `*` 主机保持历史全量路由）。`space` 主机只读（`/{handle}` 改写为 `/space/{handle}`，根路径回主域名首页，其余 GET/HEAD 回主域名同路径，写请求 `405`）；`studio` 主机 `/` 改写为 `/studio`、`console` 主机 `/` 改写为 `/console`，`account` / `workspace` 主机按原生别名路径或挂载前缀解析。租户主机（通配 `{handle}.<base>` 或精确自定义域 + `handle`）同样只读：`GET/HEAD /` 改写为 `/space/{handle}`，`GET/HEAD /feed.xml` 改写为 `/space/{handle}/feed.xml`，其余 GET/HEAD 回主域名同路径，写请求 `405`，`/api/*` 返回 `404`（仅显式最小 handoff POST 路径例外）；保留字/非法 handle 子域返回 `404`（语法非法主机仍 `403 auth.host`；`studio`/`space` 等精确主机始终优先于通配）；租户主机另显式直通页面落地路径 `POST /_handoff`（仅有效租户主机；其它主机 `404`、非 `POST` `405`）。
   - `canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt` 与 `sitemap.xml` 统一按绑定表的 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`；单个 handle 优先自定义域，其次 `{handle}.<base>` 通配租户主机，否则既有 `space` 绑定；作者订阅源里的条目链接仍指向主域名内容页；主域名 `/space/{handle}` 与 `/space/{handle}/feed.xml` 直接 302 到租户规范入口）；旧作者 handle 302 到当前 handle 的租户规范入口（无租户映射时留在当前主机相对跳转）。
   - 运行期非法更新不破坏服务：保留上一份有效表（错误输出到 stderr，`RoutingStore::last_error`）；启动期表非法直接 fail-closed（`routing.config`）；删除 `config/routes.json` 即恢复内置默认绑定。
   - 控制台「系统 → 路由与域名」（`GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`，实例管理员 + CSRF）：展示当前生效绑定表与来源（`config/routes.json` / `HIVEPOST_BASE_DOMAIN` / 内置默认）及最近一次热加载错误；可编辑绑定并保存写回 `config/routes.json`（保存前 `RoutingTable::from_json` 校验，临时文件 + 原子替换、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时只读）；支持任意 Host + method + path 解析预览（直通 / 内部改写 / 跳转 / 拒绝，含 Host 守卫 `403 auth.host`）；危险变更（删除或更换 canonical 绑定、修改 `primaryHost`、开启 `sessionScope: shared-parent`、新增/变更/删除租户通配或自定义域映射 `tenant-domain`）需二次确认；保存与恢复默认记审计 `routing.binding.update` / `routing.binding.delete`，仅记录元信息（绑定数量、变更字段键含 `handle`、主域名、别名跳转策略、`dangerousKinds`），不落整张绑定表。分发规则与接口归属不变，控制台只是表的编辑器与预览器。
-  - 租户子域与自定义域：设计约定（通配 `*.domain`、`handle` 自定义域、保留子域表、优先级、只读语义、规范地址与 DNS/证书要求）见 [docs/tenant-hosts.md](docs/tenant-hosts.md)；控制台编辑行新增「租户 handle」输入（留空 = 普通/通配绑定），保存/恢复与预览审计同步。
-  - 主机间登录交接（host-only + 一次性 code）：`POST /api/auth/handoff`（登录态 + `X-Hivepost-CSRF`，请求体 `{ targetHost, nextPath? }`）由已登录主机签发 64 位 hex 高熵一次性 code（TTL 90 秒）；`targetHost` 必须是当前生效绑定表的精确主机绑定或规范主域名（大小写规范化；拒绝当前主机、未绑定主机、协议/路径/IP 等非法输入 `400 auth.handoff-target`），`nextPath` 仅接受既有登录 next 白名单（`/workspace`、`/console`、`/account`、`/studio`；拒绝 `//`、`scheme://`、反斜杠、控制字符与白名单外路径 `400 auth.handoff-next`）。`POST /api/auth/handoff/exchange` 为公开路由（`protected_guard` 之外，仍经 Host/Origin 守卫；请求体 `{ code, nextPath? }`）；迁移 16 的 `auth_handoff_codes` 表只存 code 的 SHA-256 哈希、账号、目标主机、可选 next、过期与消费时间，以原子 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host` 单次消费防并发重放，过期/已用/主机不符/伪造/空 code 统一 `401 auth.handoff-invalid`；成功后签发目标主机 host-only 会话（`Set-Cookie` 永不带 `Domain`）、`Cache-Control: no-store`，会话语义与正常登录一致（停用账号拒绝、强制改密/受限状态保持、TOTP 账号必须已在原主机完成 MFA），并返回安全 `redirectTo`。审计 `auth.handoff.issue` / `auth.handoff.exchange`（成功与失败）仅记录元信息（`accountId`、`targetHost`、`reason`、`ttlSecs`、`requestId`），不落明文 code 或 next 路径值；过期/已消费记录机会式清理。
+  - 租户子域与自定义域：设计约定（通配 `*.domain`、`handle` 自定义域、保留子域表、优先级、只读语义、规范地址与 DNS/证书要求）见 [docs/tenant-hosts.md](docs/tenant-hosts.md)；控制台编辑行新增「租户 handle」输入（留空 = 普通/通配绑定），保存/恢复与预览审计同步。租户主机只读语义不变，但支持通过一次性 code 取得 host-only 登录态（切片 ④，见下条与 `docs/tenant-hosts.md` §8）。
+  - 主机间登录交接（host-only + 一次性 code）：`POST /api/auth/handoff`（登录态 + `X-Hivepost-CSRF`，请求体 `{ targetHost, nextPath? }`）由已登录主机签发 64 位 hex 高熵一次性 code（TTL 90 秒）；`targetHost` 可为当前生效绑定表的精确主机绑定、规范主域名或租户主机（通配派生 `{handle}.<base>[:端口]` 或自定义域；大小写/端口规范化与 `resolve` 通配匹配一致；租户目标额外 fail-closed 校验派生 label 合法非保留字且 handle 是某启用账号的**当前**公开 handle（旧 handle/停用/不存在与其它非法输入统一 `400 auth.handoff-target` 且文案不区分具体原因））。`nextPath`：精确主机/主域名维持既有登录 next 白名单（`/workspace`、`/console`、`/account`、`/studio`；拒绝 `//`、`scheme://`、反斜杠、控制字符与白名单外路径 `400 auth.handoff-next`），租户目标仅接受 `/` 或缺省（等价 `/`，其余 `400 auth.handoff-next`）。`POST /api/auth/handoff/exchange` 为公开路由（`protected_guard` 之外，仍经 Host/Origin 守卫；请求体 `{ code, nextPath? }`；租户主机上非根 nextPath 同样拒绝）；迁移 16 的 `auth_handoff_codes` 表只存 code 的 SHA-256 哈希、账号、目标主机、可选 next、过期与消费时间，以原子 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host` 单次消费防并发重放，过期/已用/主机不符/伪造/空 code 统一 `401 auth.handoff-invalid`；成功后签发目标主机 host-only 会话（`Set-Cookie` 永不带 `Domain`）、`Cache-Control: no-store`，会话语义与正常登录一致（停用账号拒绝、强制改密/受限状态保持、TOTP 账号必须已在原主机完成 MFA；账号存在未消费未过期的 TOTP pending 挑战时兑换同样拒绝并消费 code），并返回安全 `redirectTo`。租户主机页面闭环：租户访客页仅加最小「登录」入口（相对路径 `/login?returnToTenant=<租户主机>`，经租户主机 302 到主域名登录页），主域名登录页外链脚本在登录/TOTP 成功后调用 `POST /api/auth/handoff` 并**只用服务端返回的 `targetHost`** 以隐藏表单跨源 POST 一次性 code 到租户主机 `POST /_handoff`（`application/x-www-form-urlencoded`；仅有效租户主机受理，其它主机 404、非 POST 405；成功 `303` 到 `/` + host-only Cookie + no-store；失败通用 `401` 错误页不回显 code），失败则回落原 `safeNextTarget` 逻辑；公共页 CSP 保持无脚本不变，登录页 CSP 仅在存在租户绑定时把绑定表租户主机来源追加到 `form-action`。已知限制：租户 owner 视图的「进入工作区/创作台/账户设置」链接在租户主机会 302 回主域名（主域名无该 host-only 会话时可能落登录页），不做反向交接、不启用 `shared-parent`。审计 `auth.handoff.issue` / `auth.handoff.exchange`（成功与失败）仅记录元信息（`accountId`、`targetHost`、`reason`、`ttlSecs`、`requestId`、`hasNextPath`），不落明文 code、独立 handle 或 next 路径值；过期/已消费记录机会式清理。
 - 备份衔接：平台 schema v13 引入媒体（当时 30 表 = v12 + `media_assets`；当前为 v16 并含 `agent_conversations` 归属表，v16 仅新增临时认证表 `auth_handoff_codes` 不进备份，备份表清单仍为 31 表），新备份清单新增 `media` 组件（`{ file: "media", files, bytes, sha256 }` 闭包摘要 + `includes.mediaFiles`），备份目录携带 `media/objects/...`。校验 / 恢复逐文件校验 SHA-256 并与 `media_assets`（含 variants）集合比对，缺失、篡改或不一致 fail-closed（`server-backup.closure` / `server-backup.media`）；旧 schema ≤ 12 备份不携带媒体组件并保持兼容。回滚点文件快照包含 `data/media/`，整站备份 zip 与 `restore-site` 自动携带媒体对象。
 - 外部用户预留收口（契约 v1，不落业务表）：新增 `packages/server/src/platform/external_users.rs`，定义 `ExternalUserProvider`（`provider_id` / `authenticate`）与 `register_external_user_provider` 注入。宿主只返回 `ExternalPrincipal`（`subject` / `displayName` / `provider` / `roles` / `scope: "public"` / `operatorSessionIssued: false` / `agentRepresentable: false` / `contract: "external-user/v1"`），永不签发操作者会话、Agent 永不代表外部用户。公开端点 `GET /api/external/v1/status` 与 `POST /api/external/v1/authenticate`（`{ "credential": "..." }`）：未注入 provider 返回 `503 external-user.unavailable`，非法凭据 `401 external-user.unauthorized`，provider 异常 `502 external-user.provider`，所有响应 `Cache-Control: no-store`；不创建外部用户业务表。
 

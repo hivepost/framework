@@ -1,6 +1,6 @@
 use super::auth::{LoginOutcome, PlatformAuth, PlatformSession};
 use super::recovery_rate::RecoveryRateAttempt;
-use super::routing::HostAction;
+use super::routing::{HandoffTarget, HostAction};
 const PASSWORD_RESET_TTL_SECS: u64 = 30 * 60;
 const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 use super::logging::{RequestContext, RequestLogContext};
@@ -838,6 +838,19 @@ fn content_type_acceptable(request: &Request<Body>) -> bool {
         .headers()
         .get(header::CONTENT_TYPE)
         .and_then(|value| value.to_str().ok());
+    // 租户主机一次性登录交接落地路径（页面表单 POST）：只接受 application/x-www-form-urlencoded
+    // （其它内容类型 415 fail-closed），仅此一条最小页面路径例外（仍需 Host/Origin 守卫与路由分发）。
+    if request.uri().path() == "/_handoff" {
+        return *request.method() == Method::POST
+            && content_type.is_some_and(|value| {
+                value
+                    .split(';')
+                    .next()
+                    .unwrap_or("")
+                    .trim()
+                    .eq_ignore_ascii_case("application/x-www-form-urlencoded")
+            });
+    }
     // 工作区密文对象 PUT 是唯一允许的 octet-stream 例外（仍需会话 + CSRF + 设备签名）；
     // 其余写请求沿用 application/json 规则。
     if *request.method() == Method::PUT
@@ -925,7 +938,7 @@ pub(crate) fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn session_cookie_header(token: &str, secure: bool, domain: Option<&str>) -> String {
+pub(crate) fn session_cookie_header(token: &str, secure: bool, domain: Option<&str>) -> String {
     let domain_attr = domain
         .map(|value| format!("; Domain={value}"))
         .unwrap_or_default();
@@ -976,6 +989,9 @@ fn html_response_owned(html: String) -> Response {
     response
 }
 
+/// 登录交接目标失败统一文案（不区分未绑定/保留字/旧 handle/停用账号/当前主机等具体原因）。
+const HANDOFF_TARGET_ERROR: &str = "目标主机不可用";
+
 fn allowed_login_next_paths() -> Vec<String> {
     vec![
         "/workspace".to_string(),
@@ -1012,6 +1028,27 @@ fn validate_handoff_next_path(raw: &str) -> Result<String, &'static str> {
     Ok(raw.to_string())
 }
 
+/// 租户主机目标的 next 校验：只接受 `/`（缺省等价 `/`）；拒绝其它路径与非法输入
+///（租户主机只读公开空间，`/workspace` 等在白名单内的路径在租户主机会立即跳回主域名）。
+fn validate_tenant_handoff_next_path(raw: &str) -> Result<String, &'static str> {
+    if raw.is_empty() || raw.len() > 256 {
+        return Err("租户主机登录后仅接受根路径 /");
+    }
+    if raw
+        .chars()
+        .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return Err("nextPath 不能包含控制字符、空白或反斜杠");
+    }
+    if raw.starts_with("//") || raw.contains("://") {
+        return Err("nextPath 必须是站内相对路径，不能是协议地址或协议相对地址");
+    }
+    if raw != "/" {
+        return Err("租户主机登录后仅接受根路径 /");
+    }
+    Ok("/".to_string())
+}
+
 fn with_no_store(mut response: Response) -> Response {
     response.headers_mut().insert(
         header::CACHE_CONTROL,
@@ -1037,7 +1074,7 @@ fn sanitize_audit_host(raw: &str) -> String {
 /// 登录交接审计：仅记元信息（accountId / targetHost / reason / TTL / requestId），
 /// 绝不落明文 code 或 next 路径内容。
 #[allow(clippy::too_many_arguments)]
-async fn record_handoff_audit(
+pub(crate) async fn record_handoff_audit(
     state: &PlatformWebState,
     actor_id: Option<&str>,
     action: &'static str,
@@ -1112,11 +1149,28 @@ async fn login_page(State(state): State<PlatformWebState>) -> Response {
     } else {
         None
     };
-    html_response_owned(
+    let mut response = html_response_owned(
         state
             .web_app
             .render_login_page(&allowed, &site_name, notice),
-    )
+    );
+    if let Ok(csp) = header::HeaderValue::from_str(&login_page_csp(&state)) {
+        response
+            .headers_mut()
+            .insert(header::CONTENT_SECURITY_POLICY, csp);
+    }
+    response
+}
+
+/// 登录页 CSP：沿用严格 `DEFAULT_CSP`；仅当绑定表存在租户主机时，把租户主机来源追加到
+/// `form-action`（登录成功后外链脚本以跨源表单 POST 一次性 code 到租户主机 `/_handoff`）。
+/// 无租户绑定时与 `DEFAULT_CSP` 完全一致；脚本/样式/连接等其余策略不变。
+fn login_page_csp(state: &PlatformWebState) -> String {
+    let scheme = if state.cookie_secure { "https" } else { "http" };
+    state
+        .routing
+        .current()
+        .with_tenant_form_action(DEFAULT_CSP, scheme)
 }
 
 async fn web_app_page(State(state): State<PlatformWebState>) -> Response {
@@ -1823,9 +1877,9 @@ async fn auth_handoff_issue(
         }
     };
     let table = state.routing.current();
-    let target_host = match table.handoff_target(&request.target_host) {
+    let target: HandoffTarget = match table.handoff_target(&request.target_host) {
         Ok(target) => target,
-        Err(message) => {
+        Err(_) => {
             record_handoff_audit(
                 &state,
                 Some(&account_id),
@@ -1840,10 +1894,12 @@ async fn auth_handoff_issue(
             return with_no_store(json_error(
                 StatusCode::BAD_REQUEST,
                 "auth.handoff-target",
-                &message,
+                HANDOFF_TARGET_ERROR,
             ));
         }
     };
+    let target_host = target.host().to_string();
+    let tenant_handle = target.tenant_handle().map(str::to_string);
     let current_host = super::routing::request_host_lower(&headers).unwrap_or_default();
     if current_host == target_host {
         record_handoff_audit(
@@ -1860,32 +1916,65 @@ async fn auth_handoff_issue(
         return with_no_store(json_error(
             StatusCode::BAD_REQUEST,
             "auth.handoff-target",
-            "目标主机不能是当前主机",
+            HANDOFF_TARGET_ERROR,
         ));
     }
+    // 租户目标（通配 `{handle}.<base>` 或自定义域）：派生 handle 必须是某启用账号的**当前**公开
+    // handle（旧 handle/停用/不存在/保留字一律同一 400 文案，不向调用方区分具体原因）。
+    if let Some(handle) = tenant_handle.as_deref() {
+        let valid = matches!(
+            super::content::active_public_handle_exists(&state, handle).await,
+            Ok(true)
+        );
+        if !valid {
+            record_handoff_audit(
+                &state,
+                Some(&account_id),
+                "auth.handoff.issue",
+                "failure",
+                "auth.handoff-target",
+                &target_host,
+                &request_id,
+                json!({}),
+            )
+            .await;
+            return with_no_store(json_error(
+                StatusCode::BAD_REQUEST,
+                "auth.handoff-target",
+                HANDOFF_TARGET_ERROR,
+            ));
+        }
+    }
     let next_path = match request.next_path.as_deref() {
-        None => None,
-        Some(raw) => match validate_handoff_next_path(raw) {
-            Ok(path) => Some(path),
-            Err(message) => {
-                record_handoff_audit(
-                    &state,
-                    Some(&account_id),
-                    "auth.handoff.issue",
-                    "failure",
-                    "auth.handoff-next",
-                    &target_host,
-                    &request_id,
-                    json!({}),
-                )
-                .await;
-                return with_no_store(json_error(
-                    StatusCode::BAD_REQUEST,
-                    "auth.handoff-next",
-                    message,
-                ));
+        None => tenant_handle.as_ref().map(|_| "/".to_string()),
+        Some(raw) => {
+            let validated = if tenant_handle.is_some() {
+                validate_tenant_handoff_next_path(raw)
+            } else {
+                validate_handoff_next_path(raw)
+            };
+            match validated {
+                Ok(path) => Some(path),
+                Err(message) => {
+                    record_handoff_audit(
+                        &state,
+                        Some(&account_id),
+                        "auth.handoff.issue",
+                        "failure",
+                        "auth.handoff-next",
+                        &target_host,
+                        &request_id,
+                        json!({}),
+                    )
+                    .await;
+                    return with_no_store(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "auth.handoff-next",
+                        message,
+                    ));
+                }
             }
-        },
+        }
     };
     match state
         .auth
@@ -1975,27 +2064,39 @@ async fn auth_handoff_exchange(
     };
     let requested_next = match request.next_path.as_deref() {
         None => None,
-        Some(raw) => match validate_handoff_next_path(raw) {
-            Ok(path) => Some(path),
-            Err(message) => {
-                record_handoff_audit(
-                    &state,
-                    None,
-                    "auth.handoff.exchange",
-                    "failure",
-                    "auth.handoff-next",
-                    &target_host,
-                    &request_id,
-                    json!({}),
-                )
-                .await;
-                return with_no_store(json_error(
-                    StatusCode::BAD_REQUEST,
-                    "auth.handoff-next",
-                    message,
-                ));
+        Some(raw) => {
+            let tenant_target = state
+                .routing
+                .current()
+                .tenant_handle_for_host(Some(&target_host))
+                .is_some();
+            let validated = if tenant_target {
+                validate_tenant_handoff_next_path(raw)
+            } else {
+                validate_handoff_next_path(raw)
+            };
+            match validated {
+                Ok(path) => Some(path),
+                Err(message) => {
+                    record_handoff_audit(
+                        &state,
+                        None,
+                        "auth.handoff.exchange",
+                        "failure",
+                        "auth.handoff-next",
+                        &target_host,
+                        &request_id,
+                        json!({}),
+                    )
+                    .await;
+                    return with_no_store(json_error(
+                        StatusCode::BAD_REQUEST,
+                        "auth.handoff-next",
+                        message,
+                    ));
+                }
             }
-        },
+        }
     };
     if target_host.is_empty() {
         return with_no_store(json_error(
@@ -2675,6 +2776,58 @@ mod tests {
         assert!(LOGIN_JS.contains("next === \"/account\""));
         assert!(LOGIN_JS.contains("next === \"/studio\""));
         assert!(!LOGIN_JS.contains("next.startsWith('/')"));
+    }
+
+    #[test]
+    fn tenant_login_return_flow_script_and_csp_are_narrow() {
+        // 登录页脚本：跨源表单 POST 到服务端返回的 targetHost（禁止用 URL 参数拼主机/内联样式）。
+        assert!(LOGIN_JS.contains("returnToTenant"));
+        assert!(LOGIN_JS.contains("handoffToTenant"));
+        assert!(LOGIN_JS.contains("\"X-Hivepost-CSRF\""));
+        assert!(LOGIN_JS
+            .contains("form.action = location.protocol + \"//\" + targetHost + \"/_handoff\""));
+        assert!(LOGIN_JS.contains("form.hidden = true"));
+        assert!(!LOGIN_JS.contains("innerHTML"));
+        assert!(!LOGIN_JS.contains("style="));
+        assert!(!LOGIN_JS.contains("style.display"));
+        assert!(!LOGIN_JS.contains("returnToTenant + \"/_handoff\""));
+        // 登录页模板/数据属性不变，返回租户参数只由脚本读取，不注入模板。
+        let assets = WebAppAssets::new(None);
+        let html = assets.render_login_page(
+            "[\"/workspace\",\"/console\",\"/account\",\"/studio\"]",
+            "HivePost",
+            None,
+        );
+        assert!(html.contains(
+            "data-allowed-next=\"[&quot;/workspace&quot;,&quot;/console&quot;,&quot;/account&quot;,&quot;/studio&quot;]\""
+        ));
+        assert!(!html.contains("returnToTenant"));
+        assert!(!html.contains("_handoff"));
+        // 默认绑定表无租户主机：登录页 CSP 与 DEFAULT_CSP 完全一致。
+        assert_eq!(
+            DEFAULT_CSP,
+            "default-src 'self'; script-src 'self'; style-src 'self'; img-src 'self' data:; connect-src 'self'; font-src 'self'; object-src 'none'; base-uri 'none'; frame-ancestors 'none'; form-action 'self'"
+        );
+        // 租户表单 next 校验：仅 `/`（缺省等价 `/`）；其余一律拒绝。
+        assert_eq!(validate_tenant_handoff_next_path("/"), Ok("/".to_string()));
+        for bad in [
+            "",
+            "/workspace",
+            "/console",
+            "/account",
+            "/studio",
+            "//evil.test",
+            "https://evil.test",
+            "/\\evil.test",
+            "/\n",
+        ] {
+            assert!(validate_tenant_handoff_next_path(bad).is_err(), "{bad}");
+        }
+        assert_eq!(
+            validate_handoff_next_path("/workspace"),
+            Ok("/workspace".to_string())
+        );
+        assert!(validate_handoff_next_path("/").is_err());
     }
 
     #[test]

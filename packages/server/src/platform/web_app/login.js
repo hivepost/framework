@@ -36,6 +36,7 @@
   var resetConfirmSubmit = document.getElementById("reset-confirm-submit");
   var resetConfirmBack = document.getElementById("reset-confirm-back");
   var resetToken = new URLSearchParams(location.search).get("reset") || "";
+  var returnToTenant = (new URLSearchParams(location.search).get("returnToTenant") || "").trim();
   var langToggle = document.getElementById("lang-toggle");
   if (langToggle) {
     if (window.HivePostI18n) langToggle.textContent = window.HivePostI18n.label();
@@ -90,6 +91,46 @@
     if (next === "/studio") return next;
     if (isAdmin && next === "/console") return next;
     return fallback;
+  }
+
+  // 租户主机登录闭环：登录成功后以主域名会话 + CSRF 签发一次性交接 code，再以跨源表单 POST
+  // 到服务端返回的 targetHost（禁止用 URL 参数拼主机，防 open redirect）的 `/_handoff` 落地。
+  // code 只放在表单请求体（不进入 URL/查询串/Referrer）；任何一步失败返回 false 由调用方回落原逻辑。
+  async function handoffToTenant(tenant, csrfToken) {
+    var form = null;
+    try {
+      var res = await fetch("/api/auth/handoff", {
+        method: "POST",
+        credentials: "same-origin",
+        headers: {
+          "content-type": "application/json",
+          "X-Hivepost-CSRF": csrfToken,
+        },
+        body: JSON.stringify({ targetHost: tenant }),
+      });
+      var data = {};
+      try {
+        data = await res.json();
+      } catch (_) {}
+      if (!res.ok || !data.code || !data.targetHost) return false;
+      var targetHost = String(data.targetHost);
+      if (!/^[a-z0-9.-]+(?::\d+)?$/.test(targetHost)) return false;
+      form = document.createElement("form");
+      form.method = "POST";
+      form.action = location.protocol + "//" + targetHost + "/_handoff";
+      form.hidden = true;
+      var input = document.createElement("input");
+      input.type = "hidden";
+      input.name = "code";
+      input.value = String(data.code);
+      form.appendChild(input);
+      document.body.appendChild(form);
+      form.submit();
+      return true;
+    } catch (_) {
+      if (form && form.parentNode) form.parentNode.removeChild(form);
+      return false;
+    }
   }
 
   function selectedProfile() {
@@ -257,6 +298,10 @@
       var res = await fetch("/api/auth/me", { credentials: "same-origin" });
       var data = await res.json();
       if (data.authenticated && data.redirectTo) {
+        if (returnToTenant && data.csrfToken) {
+          setProgress("正在前往个人站点…");
+          if (await handoffToTenant(returnToTenant, data.csrfToken)) return;
+        }
         var next = allowedNextPath();
         var isAdmin = Boolean(data.user && data.user.instanceAdmin);
         location.replace(safeNextTarget(next, isAdmin, data.redirectTo));
@@ -350,6 +395,10 @@
       } else {
         setProgress("初始化完成，正在进入工作台…");
       }
+      if (!setup && returnToTenant && data.csrfToken) {
+        setProgress("正在前往个人站点…");
+        if (await handoffToTenant(returnToTenant, data.csrfToken)) return;
+      }
       var next = allowedNextPath();
       var isAdmin = Boolean(data.user && data.user.instanceAdmin);
       var target = safeNextTarget(next, isAdmin, data.redirectTo || "/");
@@ -402,6 +451,10 @@
           showError(data.error || "验证失败（HTTP " + res.status + "）");
           setProgress("");
           return;
+        }
+        if (returnToTenant && data.csrfToken) {
+          setProgress("正在前往个人站点…");
+          if (await handoffToTenant(returnToTenant, data.csrfToken)) return;
         }
         setProgress("验证通过，正在进入…");
         var next = allowedNextPath();

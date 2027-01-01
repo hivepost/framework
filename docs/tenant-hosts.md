@@ -1,6 +1,6 @@
 # 租户子域与自定义域（`{handle}.<base>` / `*.domain` / `handle` 绑定）
 
-> 状态：切片 ③ 设计备忘与实现约定（2027-01-02）。面向后续维护者：解释“为什么这样定”，
+> 状态：切片 ③ 设计备忘与实现约定（2027-01-02），切片 ④ 补充租户主机登录态（§8）。面向后续维护者：解释“为什么这样定”，
 > 字段与接口细节见 [configuration.md](configuration.md) §2.1 与 [api.md](api.md) §2.1。
 > 本仓保持无产品域私有信息：示例只用占位域名。
 
@@ -12,14 +12,14 @@
   - 通配租户主机 `*.domain[:port]`：`{handle}.<domain>` 映射到该公开 handle 的**只读公开空间**（`space` 面）；
   - 自定义域：精确主机 + `handle` 字段，把该域名只绑定到某个公开 handle 的只读公开空间。
 - 精确主机绑定（含既有 `space`/`studio`/`admin`/`www` 等）永远优先于通配绑定；`*` 主机只在无精确/通配匹配时兜底。
-- 默认 host-only Cookie；租户主机只读、不开放登录页；跨主机登录仍走切片 ② 的一次性 code 交接。
+- 默认 host-only Cookie；租户主机只读公开，不开放登录页；租户访客经主域名登录页 + 一次性 code 可取得租户主机的 host-only 登录态（切片 ④，见 §8），不启用 `shared-parent`、不做反向交接。
 - canonical / RSS / 站点地图 / 旧 handle 跳转统一输出租户规范入口。
 
 **非目标**
 
 - 不做租户自助绑定自定义域（当前只由实例管理员通过 `config/routes.json` 或控制台「系统 → 路由与域名」维护）。
 - 不新增独立 `domains.json`：避免两个数据源冲突、热加载不同步与优先级二义性。
-- 租户主机不接受写请求、不开放控制台/创作台/工作区/Agent 接口，不做租户自定义前端。
+- 租户主机不接受普通写请求、不开放控制台/创作台/工作区/Agent 接口，不做租户自定义前端（唯一例外：主机级认证设施的最小交接路径 `POST /api/auth/handoff*` 与页面落地 `POST /_handoff`，见 [api.md](api.md) §2.1 与 §8）。
 - 不改业务面接口归属规则（精确主机仍只开放其绑定业务面的接口），不加 `host:"*"` 全量 API 兜底。
 
 ## 2. 数据模型（仍在 `config/routes.json`）
@@ -51,7 +51,7 @@
 - **保留字 / 非法 handle 子域**：语法合法的通配子域命中通配绑定后，如果 label 是保留字或非法 handle → `404 http.not-found`（不跳主域名、不回退 `*` 全量路由）；语法非法的主机（如含下划线）仍由 Host 守卫 `403 auth.host`。
   - 固定保留表见 `packages/server/src/platform/routing.rs` 的 `RESERVED_TENANT_LABELS`（覆盖 `www`、`api`、`assets`、`media`、`static`、`cdn`、`space`、`studio`、`admin`、`console`、`account`、`workspace`、`login`、`auth`、`install`、`metrics`、`readyz`、`status`、`mail`、`smtp`、`imap`、`ns1`、`ns2` 及既有保留路径/handle 等）。
   - 自动冲突：与任意精确主机绑定的首 label 同名的子域可被精确绑定覆盖（优先于通配）；未被精确绑定的保留子域一律 404。
-- **Cookie / 登录**：租户主机只读公开，不开放登录页；Cookie 默认 host-only。若未来需要在租户主机使用登录态，只能通过切片 ② 的 `POST /api/auth/handoff` + `POST /api/auth/handoff/exchange`（一次性 code、TTL 90s、Set-Cookie 无 `Domain`）。
+- **Cookie / 登录**：租户主机只读公开，不开放登录页；Cookie 默认 host-only。租户主机登录态只通过一次性 code 交接取得：已登录主机会话调用 `POST /api/auth/handoff`（目标为目标租户主机，`nextPath` 仅 `/` 或缺省）→ 租户主机页面 `POST /_handoff`（或 API `POST /api/auth/handoff/exchange`）原子单次消费（一次性 code、TTL 90s、`Set-Cookie` 无 `Domain`）→ 租户主机 host-only 会话；流程、CSP 与已知限制见 §8。
 - **维护模式**：与既有公开空间主机一致，维护期间公开页/feed/robots/sitemap 返回 503 维护提示（无脚本）。
 
 ## 4. 规范地址、旧 handle 与兼容写法
@@ -81,6 +81,7 @@
   - routes.json 模式：租户根/feed/canonical/站点地图、只读与 404/405、旧 handle 302、控制台预览/新增删除自定义域危险确认与审计、自定义域主机行为与规范地址优先级、冲突校验；
   - base-domain 模式：`*.base` 租户子域、`space`/`studio` 精确优先、保留字 404、主域名 `/space/{handle}` 直跳租户主机。
 - 既有 `tests/routes.rs`、`tests/subdomain.rs`、`tests/auth_handoff.rs` 与全量测试保持通过。
+- 租户主机登录态（切片 ④）：`tests/tenant_handoff.rs` 覆盖租户目标签发/兑换/页面落地 `POST /_handoff`/登录入口与 CSP/只读边界/维护模式/审计（见 §8）。
 
 ## 7. 部署与运维要求（DNS / 证书 / 反代）
 
@@ -89,3 +90,42 @@
 - 反向代理必须原样透传 `Host`（含端口，若绑定表带端口）与 `Origin`；全部主机走 HTTPS；设置 `HIVEPOST_COOKIE_SECURE=1`；不要记录请求体/查询串。
 - 租户/自定义域主机只服务公开只读面；如在代理层额外做访问控制或缓存，保持 `Cache-Control`/`ETag` 语义（公开页 ETag/304，canonical 指向租户规范地址）。
 - 安全清单新增项：通配 DNS/证书覆盖确认、保留子域不指向租户、自定义域归属与审计、维护模式检查。
+
+## 8. 租户主机登录态（切片 ④：host-only + 一次性 code 页面闭环）
+
+**目标**：租户访客在主域名登录后，把登录态以 host-only 会话落到目标租户主机，使租户 `GET /` 按 owner 视图渲染（本人可见 owner 链接）；不启用 `shared-parent`、不引入公共页脚本、不放宽公共页 CSP（`PUBLIC_PAGE_CSP` 保持无脚本/`form-action 'none'`）。
+
+**流程（页面）**
+
+1. 租户主机访客视图（有效租户主机且无会话）在公开页 blocks 末尾追加最小「登录」`links` 块：href 为站内相对路径 `/login?returnToTenant=<当前租户主机 authority>`（公开页 href 契约只允许以单个 `/` 开头的相对路径）；访问时租户主机 `302` 到主域名 `/login?returnToTenant=<同一 authority>`（保留查询串）。
+2. 主域名 `/login` 外链脚本 `login.js` 读取 URL 参数 `returnToTenant`；在密码登录成功、`/api/auth/login/totp` 成功与已登录自动跳转路径上，若拿到 `csrfToken`：`POST /api/auth/handoff`（`X-Hivepost-CSRF`，`{"targetHost": returnToTenant}`）→ 只使用服务端返回的 `targetHost`（不信任 URL 参数拼主机，防 open redirect）动态创建隐藏表单 `action = location.protocol + "//" + targetHost + "/_handoff"`、`POST`、隐藏 input `name="code"` 提交整页导航（code 只走 POST body，不进 URL/查询串/Referrer）；失败时清理表单并回落原 `safeNextTarget(...)` 逻辑。
+3. 租户主机 `POST /_handoff`（页面表单 `application/x-www-form-urlencoded`，`code` ≤ 256 字节，响应体 ≤ 4 KiB）：仅在有效租户主机受理（主域名/精确主机/保留字子域 `404`，租户主机非 `POST` `405`）；解析 `code` 后复用 `exchange_handoff`（`target_host` = 当前请求主机、`presented` = 现有会话 Cookie），成功 `303 See Other` 到 `/` + host-only `Set-Cookie`（永不带 `Domain`）+ `Cache-Control: no-store`；失败统一通用 `401` 错误页（`no-store`，文案不区分过期/已用/主机不符/伪造/空 code/停用账号/受限/TOTP 未完成，页面不回显 code）。审计仍为 `auth.handoff.exchange`（仅元信息）。
+
+**签发与目标约束**（`POST /api/auth/handoff`）
+
+- 目标可以是精确主机绑定、规范主域名或租户主机（租户通配 `{handle}.<base>[:端口]` 派生，或自定义域精确主机）；主机规范化（小写、端口）与 `resolve` 通配匹配口径一致，存入 `auth_handoff_codes.target_host` 的值与租户主机 `exchange` 收到的 `request_host_lower` 逐字节相等。
+- 租户目标在路由纯函数判定之外额外做一次 DB 校验（`routing.rs` 不查库，由 `web.rs` 校验）：派生 handle 必须是合法非保留 label，且是某启用账号（`status='active'`）的**当前**公开 handle（`lower(COALESCE(public_handle, username))`）；旧 handle（`previous_handles`）不得作为目标。所有失败（不存在/保留字/旧 handle/停用/未绑定/当前主机/协议/路径/IP/非法输入）统一 `400 auth.handoff-target` 且文案不区分具体原因，审计 detail 仅既有元信息（`targetHost`、`reason`、`requestId` 等）。
+- 租户目标 `nextPath` 只接受 `/` 或缺省（等价 `/`），拒绝 `/workspace`、`/console`、`/account`、`/studio` 等（`400 auth.handoff-next`）；精确主机/主域名目标维持 `allowed_login_next_paths` 白名单不变。租户主机 `exchange` 请求体带非根 `nextPath` 同样 `400 auth.handoff-next`。
+
+**兑换语义（与切片 ② 一致并加强）**
+
+- 原子单次消费、并发双花至多一次成功；`Set-Cookie` host-only（无 `Domain`）、`Cache-Control: no-store`；过期/已用/主机不符/伪造/空 code 统一 `401 auth.handoff-invalid`；停用账号拒绝、强制改密/受限会话语义保持。
+- TOTP 账号必须已在原主机完成 MFA；若账号仍存在未消费且未过期的登录挑战（`login_challenges`，即 TOTP pending），兑换同样拒绝（消费 code，审计 `reason=totp-pending`）。
+
+**登录页 CSP**
+
+- `/login` 保持严格 `DEFAULT_CSP`（无内联脚本/内联样式/第三方资源）；仅当绑定表存在租户主机时，在 `form-action 'self'` 后追加绑定表中的租户主机来源（通配 `*.base` 与自定义域精确主机，`scheme` 随 `HIVEPOST_COOKIE_SECURE`），以允许跨源表单提交 `POST /_handoff`。无租户绑定时 CSP 与默认完全一致；`PUBLIC_PAGE_CSP` 不做任何修改。
+
+**仍只读与维护模式**
+
+- 租户主机仍只读：`/api/auth/me` 等 `/api/*` 保持 `404`（`Surface::Space::owns_api` 不放宽），其它写请求 `405`；仅显式新增 `POST /_handoff` 一条页面路径与既有两条 handoff API POST。
+- 维护模式开启时租户主机主页与 `POST /_handoff` 仍返回 `503` 维护页；保留字/非法 handle 子域仍 `404`。
+
+**已知限制**
+
+- 租户主机 owner 视图的「进入工作区 / 创作台 / 账户设置」链接指向主域名路径，点击后由租户主机 `302` 回主域名；由于 host-only 且主域名没有该租户主机的会话（除非用户在主域名另有会话），可能落到登录页。本切片不做反向交接（主域名 → 租户的自动再交接）、不启用 `shared-parent`、不在租户主机开放业务接口。
+- 登录页与租户落地页均为整页导航；租户页无脚本，登录入口是相对链接经 302 到主域名登录页。
+
+**测试**
+
+- `tests/tenant_handoff.rs`（真实 PostgreSQL 17 + 站点进程）：租户目标签发（端口/大小写规范化、当前 handle 校验、旧 handle/停用/保留字/未绑定/非法输入统一文案）、租户目标 `nextPath` 规则与精确主机白名单、租户主机 API 兑换与失败矩阵（过期/已用/主机不符/伪造/空/停用/受限/TOTP pending）、并发双花仅一次、`POST /_handoff`（303 + host-only Cookie + no-store；失败通用 401 不回显 code；主域名 404；GET 405）、访客登录入口与主域名登录页模板/CSP 断言、`/api/auth/me` 404 与其它写 405、维护模式 503、审计仅元信息；`routing.rs` / `web.rs` / `public_site.rs` 单测补充目标/落地路由/CSP/表单解析；`node --check` 校验 `login.js`/`i18n.js`。

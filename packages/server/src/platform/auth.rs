@@ -2837,6 +2837,24 @@ async fn exchange_handoff_transaction(
         tx.commit().await?;
         return Ok(HandoffExchangeOutcome::Disabled { account_id });
     }
+    // TOTP 未完成（该账号存在未消费且未过期的登录挑战）：拒绝交接兑换，待原主机完成 MFA 后重新签发。
+    let pending_totp: bool = tx
+        .query_one(
+            "SELECT EXISTS(
+                 SELECT 1 FROM hivepost_platform.login_challenges
+                 WHERE account_id = $1 AND consumed_at IS NULL AND expires_at > now()
+             )",
+            &[&account_id],
+        )
+        .await?
+        .get(0);
+    if pending_totp {
+        tx.commit().await?;
+        return Ok(HandoffExchangeOutcome::Invalid {
+            reason: "totp-pending",
+            account_id: Some(account_id),
+        });
+    }
     if let Some(presented_hash) = presented_hash.as_deref() {
         tx.execute(
             "UPDATE hivepost_platform.sessions SET revoked_at = now()

@@ -394,6 +394,34 @@ pub enum HostAction {
     },
 }
 
+/// 主机间登录交接目标主机判定结果（纯路由判断，不触碰数据库）。
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum HandoffTarget {
+    /// 规范主域名或非租户精确主机绑定（`nextPath` 沿用既有登录 next 白名单）。
+    Host(String),
+    /// 租户主机（通配 `{handle}.<base>` 派生或自定义域精确主机）：`handle` 需由调用方校验为
+    /// 某启用账号的当前公开 handle，且 `nextPath` 仅接受 `/`（或缺省）。
+    Tenant { host: String, handle: String },
+}
+
+impl HandoffTarget {
+    /// 规范化后的目标主机 authority（含可选端口，小写）。
+    pub fn host(&self) -> &str {
+        match self {
+            HandoffTarget::Host(host) => host,
+            HandoffTarget::Tenant { host, .. } => host,
+        }
+    }
+
+    /// 租户目标用于后续校验的 handle；非租户目标为 `None`。
+    pub fn tenant_handle(&self) -> Option<&str> {
+        match self {
+            HandoffTarget::Host(_) => None,
+            HandoffTarget::Tenant { handle, .. } => Some(handle),
+        }
+    }
+}
+
 /// 已校验、归一化的路由绑定表。
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RoutingTable {
@@ -614,18 +642,60 @@ impl RoutingTable {
     }
 
     /// 主机间登录交接的目标主机校验与规范化（大小写/非法字符/协议/路径/IP 字面量拒绝）：
-    /// 目标必须是当前生效绑定表的精确主机绑定，或生效的规范主域名；其它主机一律拒绝。
-    pub fn handoff_target(&self, raw: &str) -> Result<String, String> {
+    /// 目标是当前生效绑定表的精确主机绑定、规范主域名，或通配租户派生的 `{handle}.<base>[:端口]`
+    /// （与 `resolve` 的通配匹配口径一致，保留 `handle` 供调用方做当前公开 handle 的 DB 校验）；
+    /// 其它主机（含保留字/非法 label 子域）一律拒绝。此函数为同步纯内存判断，不查询数据库。
+    pub fn handoff_target(&self, raw: &str) -> Result<HandoffTarget, String> {
         let (authority, _) = parse_host_authority(raw)?;
         let exact = self
             .bindings
             .iter()
             .any(|b| matches!(&b.host, HostSpec::Exact(value) if value == &authority));
         if self.primary_authority.as_deref() == Some(authority.as_str()) || exact {
-            Ok(authority)
-        } else {
-            Err("目标主机未在当前路由绑定表中绑定".to_string())
+            if let Some((_, handle)) = self.tenant_binding_for_host(&authority) {
+                return Ok(HandoffTarget::Tenant {
+                    host: authority,
+                    handle,
+                });
+            }
+            return Ok(HandoffTarget::Host(authority));
         }
+        if let Some((_, handle)) = self.tenant_binding_for_host(&authority) {
+            return Ok(HandoffTarget::Tenant {
+                host: authority,
+                handle,
+            });
+        }
+        Err("目标主机未在当前路由绑定表中绑定".to_string())
+    }
+
+    /// 主域名登录页跨源表单提交（`POST /_handoff`）允许的 `form-action` 来源：
+    /// 仅绑定表中的租户主机（自定义域精确主机与通配 `*.base`），供登录页 CSP 精确放行。
+    pub fn tenant_form_action_sources(&self, scheme: &str) -> Vec<String> {
+        let mut sources = BTreeSet::new();
+        for binding in &self.bindings {
+            if let Some(_handle) = &binding.handle {
+                if let HostSpec::Exact(host) = &binding.host {
+                    sources.insert(format!("{scheme}://{host}"));
+                }
+            }
+            if let HostSpec::Wildcard { base_authority, .. } = &binding.host {
+                sources.insert(format!("{scheme}://*.{base_authority}"));
+            }
+        }
+        sources.into_iter().collect()
+    }
+
+    /// 在给定 CSP 文本基础上把租户主机来源追加到 `form-action 'self'`（无租户绑定时原样返回）。
+    pub fn with_tenant_form_action(&self, base_csp: &str, scheme: &str) -> String {
+        let sources = self.tenant_form_action_sources(scheme);
+        if sources.is_empty() {
+            return base_csp.to_string();
+        }
+        base_csp.replace(
+            "form-action 'self'",
+            &format!("form-action 'self' {}", sources.join(" ")),
+        )
     }
 
     /// 请求主机是否被精确绑定或通配租户绑定命中（受限主机：只提供其绑定业务面或租户只读空间）。
@@ -864,6 +934,28 @@ impl RoutingTable {
             .as_deref()
             .is_some_and(|value| self.host_matches_tenant_binding(value));
         let read_only = matches!(*method, Method::GET | Method::HEAD);
+        // 租户主机一次性登录交接落地路径（页面表单 POST，非 /api/*）：只在有效租户主机受理
+        // （`POST /_handoff` 直通到页面处理器）；其它主机一律 404，租户主机上其它方法 405。
+        // 不改动 `/api/*` 归属与其它页面路径分发。
+        if path == "/_handoff" {
+            if tenant_match.is_none() {
+                return HostAction::Reject {
+                    status: StatusCode::NOT_FOUND,
+                    code: "http.not-found",
+                    message: "未找到页面",
+                };
+            }
+            if *method == Method::POST {
+                return HostAction::Continue {
+                    rewritten_path: None,
+                };
+            }
+            return HostAction::Reject {
+                status: StatusCode::METHOD_NOT_ALLOWED,
+                code: "http.method-not-allowed",
+                message: "该路径仅接受 POST 表单提交",
+            };
+        }
         // 主机间登录交接的显式最小路径（仅两条精确 API 路径的 POST）：所有绑定主机都开放，
         // 作为主机级认证设施不归属某个业务面，也不放宽其它 `/api/*`；别名主机（无 canonical 绑定）仍拒绝写入。
         if is_handoff_api_path(path) && *method == Method::POST {
@@ -2785,12 +2877,12 @@ mod tests {
         ));
         // 目标主机校验：精确绑定与规范主域名可作目标；未绑定/协议/IP 拒绝。
         assert_eq!(
-            table.handoff_target("Studio.Example.Test").unwrap(),
-            "studio.example.test"
+            table.handoff_target("Studio.Example.Test"),
+            Ok(HandoffTarget::Host("studio.example.test".to_string()))
         );
         assert_eq!(
-            table.handoff_target("EXAMPLE.TEST").unwrap(),
-            "example.test"
+            table.handoff_target("EXAMPLE.TEST"),
+            Ok(HandoffTarget::Host("example.test".to_string()))
         );
         assert!(table.handoff_target("other.test").is_err());
         assert!(table.handoff_target("https://studio.example.test").is_err());
@@ -2938,6 +3030,91 @@ mod tests {
             table.resolve("http", tenant, &Method::GET, "/media/deadbeef"),
             pass()
         );
+        // 切片 ④：租户登录交接目标（通配派生与自定义域）与 `/_handoff` 落地路径。
+        assert_eq!(
+            table.handoff_target("Bob.Example.Test"),
+            Ok(HandoffTarget::Tenant {
+                host: "bob.example.test".to_string(),
+                handle: "bob".to_string(),
+            })
+        );
+        assert_eq!(
+            table.handoff_target("alice.example.org"),
+            Ok(HandoffTarget::Tenant {
+                host: "alice.example.org".to_string(),
+                handle: "alice".to_string(),
+            })
+        );
+        for rejected in [
+            "www.example.test",
+            "admin.example.test",
+            "ab.example.test",
+            "a.b.example.test",
+            "evil.org",
+            "https://bob.example.test",
+            "bob.example.test/x",
+            "127.0.0.1",
+        ] {
+            assert!(table.handoff_target(rejected).is_err(), "{rejected}");
+        }
+        assert_eq!(
+            table.tenant_form_action_sources("http"),
+            vec![
+                "http://*.example.test".to_string(),
+                "http://alice.example.org".to_string()
+            ]
+        );
+        assert_eq!(
+            table.with_tenant_form_action(
+                "default-src 'self'; script-src 'self'; form-action 'self'",
+                "http"
+            ),
+            "default-src 'self'; script-src 'self'; form-action 'self' http://*.example.test http://alice.example.org"
+        );
+        assert_eq!(
+            RoutingTable::built_in_defaults().with_tenant_form_action("form-action 'self'", "http"),
+            "form-action 'self'"
+        );
+        assert_eq!(
+            table.resolve("http", tenant, &Method::POST, "/_handoff"),
+            pass()
+        );
+        assert_eq!(
+            table.resolve(
+                "http",
+                Some("alice.example.org"),
+                &Method::POST,
+                "/_handoff"
+            ),
+            pass()
+        );
+        for host in [tenant, Some("alice.example.org")] {
+            assert!(reject(
+                StatusCode::METHOD_NOT_ALLOWED,
+                "http.method-not-allowed"
+            )(table.resolve(
+                "http",
+                host,
+                &Method::GET,
+                "/_handoff"
+            )));
+        }
+        for host in [
+            "example.test",
+            "studio.example.test",
+            "www.example.test",
+            "ab.example.test",
+        ] {
+            assert!(
+                reject(StatusCode::NOT_FOUND, "http.not-found")(table.resolve(
+                    "http",
+                    Some(host),
+                    &Method::POST,
+                    "/_handoff"
+                )),
+                "{host}"
+            );
+        }
         // 保留字 / 非法 handle 子域拒绝 404（不当作租户空间，也不回退 * 全量路由）。
         for blocked in ["www.example.test", "admin.example.test", "ab.example.test"] {
             assert!(

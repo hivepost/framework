@@ -3019,6 +3019,37 @@ pub async fn public_home_entries(
         .map_err(|_| "读取公开内容失败".to_string())
 }
 
+/// 某 handle 是否为某启用账号的**当前**公开 handle（`lower(COALESCE(public_handle, username))`）：
+/// 只用于只读存在性校验（如租户主机登录交接目标）；旧 handle（`previous_handles`）与停用账号一律 `false`。
+pub async fn active_public_handle_exists(
+    state: &PlatformWebState,
+    handle: &str,
+) -> Result<bool, String> {
+    let normalized = handle.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.chars().count() > 128 {
+        return Ok(false);
+    }
+    state
+        .db
+        .run(move |client| {
+            let normalized = normalized.clone();
+            Box::pin(async move {
+                let row = client
+                    .query_opt(
+                        "SELECT 1 FROM hivepost_platform.accounts
+                         WHERE lower(COALESCE(public_handle, username)) = $1
+                           AND status = 'active'
+                         LIMIT 1",
+                        &[&normalized],
+                    )
+                    .await?;
+                Ok(row.is_some())
+            })
+        })
+        .await
+        .map_err(|_| "读取账号状态失败".to_string())
+}
+
 /// 公开个人空间：按公开 handle（大小写不敏感）查启用账号及其已发布内容；
 /// 未命中时查历史 handle（`previous_handles`），命中且账号启用则返回 302 目标；
 /// 账号停用或不存在一律 NotFound（不区分，避免泄露停用账号）。

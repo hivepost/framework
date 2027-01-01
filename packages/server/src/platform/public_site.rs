@@ -10,13 +10,15 @@
 //! - 维护模式开启时返回 503 维护提示页（与受保护页面一致）。
 
 use super::console;
+use super::logging::{RequestContext, RequestLogContext};
 use super::routing::Surface;
 use super::web::{maintenance_response, PlatformWebState};
 use axum::body::Body;
 use axum::extract::{Path as AxumPath, Query, State};
 use axum::http::{header, HeaderMap, StatusCode};
 use axum::response::{IntoResponse, Response};
-use axum::routing::get;
+use axum::routing::{get, post};
+use axum::Extension;
 use axum::Router;
 use hivepost_host::public_page::{
     render_public_page, PublicFeedLink, PublicLayout, PublicPageDocument, PublicRenderContext,
@@ -30,6 +32,13 @@ const TITLE_NOT_FOUND: &str = "页面不存在";
 const MESSAGE_NOT_FOUND: &str = "你访问的页面不存在或未公开。";
 const TITLE_UNAVAILABLE: &str = "页面暂不可用";
 const MESSAGE_UNAVAILABLE: &str = "页面暂时无法显示，请稍后再试。";
+/// 租户主机登录交接落地失败：通用错误页文案（不区分过期/已用/主机不符/伪造/空 code/停用/受限等具体原因，不回显 code）。
+const TITLE_HANDOFF_FAILED: &str = "登录未完成";
+const MESSAGE_HANDOFF_FAILED: &str = "登录交接信息无效或已过期，请返回登录页重新登录。";
+/// 落地表单 code 最大字节数（超过按无效处理）。
+const MAX_HANDOFF_FORM_CODE_BYTES: usize = 256;
+/// 落地表单请求体最大字节数（防滥用；超限按无效处理）。
+const MAX_HANDOFF_FORM_BODY_BYTES: usize = 4096;
 
 pub fn routes() -> Router<PlatformWebState> {
     Router::new()
@@ -46,6 +55,7 @@ pub fn routes() -> Router<PlatformWebState> {
         .route("/c/{type_key}/feed.xml", get(type_feed))
         .route("/space/{username}/feed.xml", get(space_feed))
         .route("/feed.xml", get(site_feed))
+        .route("/_handoff", post(tenant_handoff_landing))
         .route("/robots.txt", get(robots_txt))
         .route("/sitemap.xml", get(sitemap_xml))
 }
@@ -727,6 +737,26 @@ async fn public_space(
             ]
         }));
     }
+    // 租户主机访客视图：最小登录入口。公开页产品 CSP 保持无脚本（`script-src` 缺省即禁止），
+    // 链接仅写站内相对路径（公开页 href 契约只允许以单个 `/` 开头），由租户主机回主域名
+    // 302 保留查询串落到主域名 `/login?returnToTenant=<当前租户主机>`。
+    let tenant_host = request_host(&headers);
+    let on_tenant_host = state
+        .routing
+        .current()
+        .tenant_handle_for_host(tenant_host.as_deref())
+        .is_some();
+    if viewer.is_none() && on_tenant_host {
+        if let Some(host) = tenant_host.as_deref() {
+            blocks.push(json!({
+                "type": "links",
+                "items": [{
+                    "label": "登录",
+                    "href": format!("/login?returnToTenant={host}")
+                }]
+            }));
+        }
+    }
     let canonical = space_public_url(&state, &headers, &space.handle);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
@@ -1226,6 +1256,184 @@ fn error_page_response(
     render_page_response(state, status, &page)
 }
 
+/// 租户主机一次性登录交接落地（`POST /_handoff`，页面表单 `application/x-www-form-urlencoded`）：
+/// 只在有效租户主机上由 `RoutingTable::resolve` 直通（其它主机 404、租户主机非 POST 405）。
+/// 解析 `code` 后复用 `PlatformAuth::exchange_handoff` 原子单次消费并签发当前主机 host-only
+/// 会话（`Set-Cookie` 无 `Domain`、`Cache-Control: no-store`）；成功 `303 See Other` 到 `/`；
+/// 失败统一通用 `401` 错误页（不区分原因、不回显 code）；审计仍为 `auth.handoff.exchange` 元信息。
+async fn tenant_handoff_landing(
+    State(state): State<PlatformWebState>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Extension(log_ctx): Extension<RequestLogContext>,
+    headers: HeaderMap,
+    body: axum::body::Bytes,
+) -> Response {
+    if let Some(response) = content_maintenance_or_none(&state) {
+        return response;
+    }
+    let Some(host) = request_host(&headers) else {
+        return error_page_response(
+            &state,
+            StatusCode::NOT_FOUND,
+            TITLE_NOT_FOUND,
+            MESSAGE_NOT_FOUND,
+        );
+    };
+    if state
+        .routing
+        .current()
+        .tenant_handle_for_host(Some(&host))
+        .is_none()
+    {
+        return error_page_response(
+            &state,
+            StatusCode::NOT_FOUND,
+            TITLE_NOT_FOUND,
+            MESSAGE_NOT_FOUND,
+        );
+    }
+    let invalid = || {
+        error_page_response(
+            &state,
+            StatusCode::UNAUTHORIZED,
+            TITLE_HANDOFF_FAILED,
+            MESSAGE_HANDOFF_FAILED,
+        )
+    };
+    if body.len() > MAX_HANDOFF_FORM_BODY_BYTES {
+        super::web::record_handoff_audit(
+            &state,
+            None,
+            "auth.handoff.exchange",
+            "failure",
+            "validation",
+            &host,
+            &request_ctx.request_id,
+            json!({}),
+        )
+        .await;
+        return invalid();
+    }
+    let raw = match std::str::from_utf8(&body) {
+        Ok(raw) => raw,
+        Err(_) => return invalid(),
+    };
+    let code = match form_code_field(raw) {
+        Ok(code) => code,
+        Err(()) => {
+            super::web::record_handoff_audit(
+                &state,
+                None,
+                "auth.handoff.exchange",
+                "failure",
+                "validation",
+                &host,
+                &request_ctx.request_id,
+                json!({}),
+            )
+            .await;
+            return invalid();
+        }
+    };
+    if code.len() > MAX_HANDOFF_FORM_CODE_BYTES {
+        super::web::record_handoff_audit(
+            &state,
+            None,
+            "auth.handoff.exchange",
+            "failure",
+            "code-too-long",
+            &host,
+            &request_ctx.request_id,
+            json!({}),
+        )
+        .await;
+        return invalid();
+    }
+    let presented = super::web::cookie_session_token(&headers);
+    match state
+        .auth
+        .exchange_handoff(&code, &host, presented.as_deref(), &request_ctx.request_id)
+        .await
+    {
+        Ok((issued, _stored_next)) => {
+            log_ctx.set_actor(&issued.session.username);
+            log_ctx.set_workspace(issued.session.workspace_id.as_deref().unwrap_or("none"));
+            let mut response = Response::builder()
+                .status(StatusCode::SEE_OTHER)
+                .header(header::LOCATION, "/")
+                .header(header::CACHE_CONTROL, "no-store")
+                .body(Body::empty())
+                .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+            if let Ok(cookie) = header::HeaderValue::from_str(&super::web::session_cookie_header(
+                &issued.token,
+                state.cookie_secure,
+                None,
+            )) {
+                response.headers_mut().insert(header::SET_COOKIE, cookie);
+            }
+            response
+        }
+        Err(_) => invalid(),
+    }
+}
+
+/// 解析 `application/x-www-form-urlencoded` 表单中的 `code` 字段（首个且唯一；无 `code` 字段返回空串）。
+fn form_code_field(raw: &str) -> Result<String, ()> {
+    let mut code: Option<String> = None;
+    for pair in raw.split('&') {
+        if pair.is_empty() {
+            continue;
+        }
+        let (key_raw, value_raw) = pair.split_once('=').unwrap_or((pair, ""));
+        let key = form_percent_decode(key_raw).ok_or(())?;
+        let value = form_percent_decode(value_raw).ok_or(())?;
+        if key == "code" {
+            if code.is_some() {
+                return Err(());
+            }
+            code = Some(value);
+        }
+    }
+    Ok(code.unwrap_or_default())
+}
+
+fn form_percent_decode(input: &str) -> Option<String> {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut index = 0;
+    while index < bytes.len() {
+        match bytes[index] {
+            b'+' => {
+                out.push(b' ');
+                index += 1;
+            }
+            b'%' => {
+                if index + 2 >= bytes.len() {
+                    return None;
+                }
+                let high = hex_value(bytes[index + 1])?;
+                let low = hex_value(bytes[index + 2])?;
+                out.push((high << 4) | low);
+                index += 3;
+            }
+            byte => {
+                out.push(byte);
+                index += 1;
+            }
+        }
+    }
+    String::from_utf8(out).ok()
+}
+
+fn hex_value(byte: u8) -> Option<u8> {
+    match byte {
+        b'0'..=b'9' => Some(byte - b'0'),
+        b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
+        _ => None,
+    }
+}
+
 async fn public_page_missing(State(state): State<PlatformWebState>) -> Response {
     error_page_response(
         &state,
@@ -1319,6 +1527,20 @@ mod tests {
             author_handle: Some("demo".to_string()),
             categories: vec!["技术 & <script>".to_string()],
         }
+    }
+
+    #[test]
+    fn handoff_form_code_parser_handles_urlencoded_and_rejects_malformed() {
+        assert_eq!(form_code_field("code=abc123"), Ok("abc123".to_string()));
+        assert_eq!(
+            form_code_field("x=1&code=a%2Fb+c&y=2"),
+            Ok("a/b c".to_string())
+        );
+        assert_eq!(form_code_field("x=1"), Ok(String::new()));
+        assert_eq!(form_code_field("code=one&code=two"), Err(()));
+        assert_eq!(form_code_field("code=%2"), Err(()));
+        assert_eq!(form_code_field("code=%zz"), Err(()));
+        assert_eq!(form_code_field("code=%E0%A4%A"), Err(()));
     }
 
     #[test]
