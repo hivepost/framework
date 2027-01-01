@@ -52,6 +52,14 @@ cargo build -p hivepost-server --bins
 - 所有请求都要通过 **Host 守卫**：允许的 `Host` 头默认只包含 `localhost:<port>`、`127.0.0.1:<port>`、`[::1]:<port>` 与非通配绑定地址本身。走公网域名时，把域名加入 `HIVEPOST_ALLOWED_HOSTS`（逗号分隔、小写，如 `example.com,example.com:443`）。
 - 监听非回环地址或设置 `HIVEPOST_COOKIE_SECURE=1` 时，会话 Cookie 自动附加 `Secure`（`HttpOnly; SameSite=Strict`）。Cookie 只承载 `hivepost_session`。
 
+### 3.1.1 子域名 `space.` / `studio.`（可选）
+
+- 设置 `HIVEPOST_BASE_DOMAIN=<规范站点主机>`（公网如 `example.com`，本地如 `localhost:4318`）后启用两台派生子域名主机：`space.<base>` 承载公开个人空间（`/{handle}`、`/{handle}/feed.xml`），`studio.<base>` 承载成员创作台（`/`）。未设置时只保留主域名路径路由。
+- DNS：为 `space` 与 `studio` 各建指向反向代理的 `A`/`AAAA`（或通配 `*`）记录；反向代理必须把**原始 `Host` 头**原样转发给 `hivepost-server`（不要改写成上游 `127.0.0.1:4318`），并按同一后端路由这三台主机。
+- Host/Origin 守卫：`space.<base>` 与 `studio.<base>`（含配置的端口）自动并入允许列表，主机名必须与实际请求的 `Host` 完全一致；其它未知主机仍 `403 auth.host`。
+- Cookie：启用后会话 Cookie（含退出登录的清除 Cookie）追加 `Domain=<主域名>`，主域名登录一次即可在 `studio.<base>` 使用创作台并在 `space.<base>` 以本人身份看到管理入口；HTTPS 部署同时设置 `HIVEPOST_COOKIE_SECURE=1`，HSTS 已带 `includeSubDomains`。
+- 重定向：主域名旧路径（`/space/{handle}`、`/studio`）与子域名上的非规范路径一律 `302` + `Cache-Control: no-store`（不设永久缓存，便于以后关闭或调整子域名配置）；维护模式在 `space.<base>` 返回 503 维护页，在 `studio.<base>` 对非管理员返回 503、实例管理员仍可进入。
+
 ### 3.2 进程守护
 
 - 任意进程管理器（systemd、Windows 服务包装、容器编排）均可；只需保证同一站点目录只有一个 `hivepost-server` 实例在跑（迁移与升级锁在数据库/文件层面互斥）。
@@ -162,6 +170,7 @@ WantedBy=timers.target
 ## 8. 安全清单（公网部署）
 
 - [ ] 反向代理终止 TLS；服务本身保持回环监听；`HIVEPOST_ALLOWED_HOSTS` 只列实际域名。
+- [ ] 若启用子域名（`HIVEPOST_BASE_DOMAIN`）：`space.`/`studio.` 的 DNS 已指向反向代理，代理原样透传 `Host`；全部子域名均走 HTTPS（`Domain` 作用域 Cookie 依赖同站 HTTPS）。
 - [ ] 会话 Cookie 带 `Secure`（非回环或 `HIVEPOST_COOKIE_SECURE=1`）。
 - [ ] PostgreSQL 使用非超级用户应用角色与独立数据库；连接串权限收紧（`config/hivepost.json` 0600）。
 - [ ] 妥善备份 `data/host/platform-hsm.key` 与 `data/ops/rollback-key`（丢失将无法解开对应密文/回滚点）；备份 zip、`backups/` 目录与备份口令分开存放。

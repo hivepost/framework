@@ -1,5 +1,6 @@
 use super::auth::{LoginOutcome, PlatformAuth, PlatformSession};
 use super::recovery_rate::RecoveryRateAttempt;
+use super::subdomain::{HostAction, HostKind};
 const PASSWORD_RESET_TTL_SECS: u64 = 30 * 60;
 const INVITE_TTL_SECS: u64 = 7 * 24 * 3600;
 use super::logging::{RequestContext, RequestLogContext};
@@ -312,6 +313,18 @@ pub struct PlatformWebState {
     pub api_tokens: Arc<std::sync::Mutex<super::api_tokens::ApiTokenStore>>,
     /// Webhook 订阅与签名投递状态（`data/ops/webhooks.json`）。
     pub webhooks: Arc<std::sync::Mutex<super::webhooks::WebhookStore>>,
+    /// 子域名路由配置（`HIVEPOST_BASE_DOMAIN`）；未配置时仅主域名路径（`None`）。
+    pub subdomain: Option<Arc<super::subdomain::SubdomainConfig>>,
+}
+
+impl PlatformWebState {
+    /// 会话 Cookie 的 `Domain=` 作用域：配置子域名时共享到主域名（`apex` 与
+    /// `space.`/`studio.` 子域名同站可用），未配置时保持主机绑定 Cookie。
+    fn cookie_domain(&self) -> Option<&str> {
+        self.subdomain
+            .as_deref()
+            .map(super::subdomain::SubdomainConfig::cookie_domain)
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -403,16 +416,25 @@ pub fn router(state: PlatformWebState) -> Router {
         .merge(super::public_site::routes())
         .merge(super::media::public_routes())
         .merge(super::external_users::routes());
-    public
+    let app = public
         .merge(protected)
         .layer(axum::middleware::from_fn_with_state(
             state.clone(),
             security_guard,
         ))
-        .with_state(state)
+        .with_state(state.clone());
+    // 子域名主机分发必须先于路由匹配执行（内部路径改写后要由主路由重新匹配，例如
+    // `studio.<base>/` → `/studio`）：外层 Router 只用 `fallback_service` 承载完整内层路由，
+    // 因此该中间件对每个请求最先运行（Host/Origin 守卫 → 子域名分发 → 内层路由）。
+    Router::new()
+        .fallback_service(app)
+        .layer(axum::middleware::from_fn_with_state(state, host_dispatch))
 }
 
-async fn security_guard(
+/// 主机分发中间件（路由匹配之前）：先做 Host/Origin 守卫（防 DNS rebinding / 跨站写），
+/// 再按 `HIVEPOST_BASE_DOMAIN` 执行子域名分发——规范跳转（302 no-store）、内部路径改写
+/// （`space.<base>/{handle}` → `/space/{handle}`、`studio.<base>/` → `/studio`）或直接拒绝。
+async fn host_dispatch(
     State(state): State<PlatformWebState>,
     mut request: Request<Body>,
     next: Next,
@@ -439,6 +461,48 @@ async fn security_guard(
             "Origin 不在允许列表内",
         );
     }
+    if let Some(subdomain) = state.subdomain.as_deref() {
+        let scheme = if state.cookie_secure { "https" } else { "http" };
+        let path_and_query = request
+            .uri()
+            .path_and_query()
+            .map(|value| value.as_str())
+            .unwrap_or("/");
+        match subdomain.dispatch(scheme, host_header, request.method(), path_and_query) {
+            HostAction::Continue {
+                rewritten_path: None,
+            } => {}
+            HostAction::Continue {
+                rewritten_path: Some(rewritten),
+            } => {
+                let query = request
+                    .uri()
+                    .query()
+                    .map(|value| format!("?{value}"))
+                    .unwrap_or_default();
+                match format!("{rewritten}{query}").parse::<axum::http::Uri>() {
+                    Ok(uri) => *request.uri_mut() = uri,
+                    Err(_) => {
+                        return json_error(StatusCode::BAD_REQUEST, "http.uri", "请求路径非法")
+                    }
+                }
+            }
+            HostAction::Redirect { location } => return redirect_no_store(&location),
+            HostAction::Reject {
+                status,
+                code,
+                message,
+            } => return json_error(status, code, message),
+        }
+    }
+    next.run(request).await
+}
+
+async fn security_guard(
+    State(state): State<PlatformWebState>,
+    mut request: Request<Body>,
+    next: Next,
+) -> Response {
     if !content_type_acceptable(&request) {
         return json_error(
             StatusCode::UNSUPPORTED_MEDIA_TYPE,
@@ -547,11 +611,13 @@ async fn protected_guard(
         || path.starts_with("/apps/");
     let token = cookie_session_token(request.headers());
     let Some(token) = token else {
-        return unauthorized_for(&method, &path, is_known_page);
+        return unauthorized_for(&state, request.headers(), &method, &path, is_known_page);
     };
     let session = match state.auth.authenticate(&token).await {
         Ok(Some(session)) => session,
-        Ok(None) => return unauthorized_for(&method, &path, is_known_page),
+        Ok(None) => {
+            return unauthorized_for(&state, request.headers(), &method, &path, is_known_page)
+        }
         Err(error) => return error.into_response(),
     };
     if let Some(log_ctx) = request.extensions().get::<RequestLogContext>() {
@@ -693,20 +759,48 @@ fn redirect_for_session(session: &PlatformSession) -> String {
     }
 }
 
-fn unauthorized_for(method: &Method, path: &str, is_known_page: bool) -> Response {
+fn unauthorized_for(
+    state: &PlatformWebState,
+    headers: &HeaderMap,
+    method: &Method,
+    path: &str,
+    is_known_page: bool,
+) -> Response {
     if matches!(*method, Method::GET | Method::HEAD) && !path.starts_with("/api/") {
         if !is_known_page {
             return json_error(StatusCode::NOT_FOUND, "http.not-found", "未找到页面");
         }
-        let location = format!("/login?next={}", percent_encode(path.as_bytes()));
-        return Response::builder()
-            .status(StatusCode::FOUND)
-            .header(header::LOCATION, location)
-            .header(header::CACHE_CONTROL, "no-store")
-            .body(Body::empty())
-            .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
+        // 子域名主机（如 `studio.<base>`）上的受保护页面：统一回主域名登录页，
+        // 登录后按 `next` 回到规范地址（会话 Cookie 通过 `Domain=<base>` 跨子域名共享）。
+        let login_origin = match state.subdomain.as_deref() {
+            Some(subdomain)
+                if subdomain.classify_host(
+                    headers
+                        .get(header::HOST)
+                        .and_then(|value| value.to_str().ok()),
+                ) != HostKind::Apex =>
+            {
+                let scheme = if state.cookie_secure { "https" } else { "http" };
+                format!("{scheme}://{}", subdomain.base_authority())
+            }
+            _ => String::new(),
+        };
+        let location = format!(
+            "{login_origin}/login?next={}",
+            percent_encode(path.as_bytes())
+        );
+        return redirect_no_store(&location);
     }
     json_error(StatusCode::UNAUTHORIZED, "auth.required", "请先登录")
+}
+
+fn redirect_no_store(location: &str) -> Response {
+    Response::builder()
+        .status(StatusCode::FOUND)
+        .header(header::LOCATION, location)
+        .header(header::CACHE_CONTROL, "no-store")
+        .body(Body::empty())
+        .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
 }
 
 fn host_allowed(host_header: Option<&str>, allowed: &BTreeSet<String>) -> bool {
@@ -828,17 +922,23 @@ pub(crate) fn cookie_session_token(headers: &HeaderMap) -> Option<String> {
     None
 }
 
-fn session_cookie_header(token: &str, secure: bool) -> String {
+fn session_cookie_header(token: &str, secure: bool, domain: Option<&str>) -> String {
+    let domain_attr = domain
+        .map(|value| format!("; Domain={value}"))
+        .unwrap_or_default();
     format!(
-        "hivepost_session={token}; Path=/; HttpOnly; SameSite=Strict{}; Max-Age={}",
+        "hivepost_session={token}; Path=/; HttpOnly; SameSite=Strict{}{domain_attr}; Max-Age={}",
         if secure { "; Secure" } else { "" },
         super::auth::SESSION_TTL_SECS
     )
 }
 
-fn clear_session_cookie_header(secure: bool) -> String {
+fn clear_session_cookie_header(secure: bool, domain: Option<&str>) -> String {
+    let domain_attr = domain
+        .map(|value| format!("; Domain={value}"))
+        .unwrap_or_default();
     format!(
-        "hivepost_session=; Path=/; HttpOnly; SameSite=Strict{}; Max-Age=0",
+        "hivepost_session=; Path=/; HttpOnly; SameSite=Strict{}{domain_attr}; Max-Age=0",
         if secure { "; Secure" } else { "" }
     )
 }
@@ -1279,6 +1379,7 @@ async fn auth_setup(
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
                 &outcome.issued.token,
                 state.cookie_secure,
+                state.cookie_domain(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -1330,6 +1431,7 @@ async fn auth_login(
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
                 &issued.token,
                 state.cookie_secure,
+                state.cookie_domain(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -1379,6 +1481,7 @@ async fn auth_login_totp(
             if let Ok(cookie) = header::HeaderValue::from_str(&session_cookie_header(
                 &issued.token,
                 state.cookie_secure,
+                state.cookie_domain(),
             )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
@@ -1566,9 +1669,10 @@ async fn auth_logout(
             log_ctx.set_actor(&session.username);
             log_ctx.set_workspace(session.workspace_id.as_deref().unwrap_or("none"));
             let mut response = Json(json!({ "authenticated": false })).into_response();
-            if let Ok(cookie) =
-                header::HeaderValue::from_str(&clear_session_cookie_header(state.cookie_secure))
-            {
+            if let Ok(cookie) = header::HeaderValue::from_str(&clear_session_cookie_header(
+                state.cookie_secure,
+                state.cookie_domain(),
+            )) {
                 response.headers_mut().insert(header::SET_COOKIE, cookie);
             }
             response

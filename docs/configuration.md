@@ -69,6 +69,7 @@
 | `HIVEPOST_DATABASE_URL` | 无 | 平台/运维进程在未从站点配置或 `--database-url` 取得连接串时读取；校验规则同 `databaseUrl`（必须显式 `sslmode=disable`） |
 | `HIVEPOST_LOG_LEVEL` | `info` | 只能是 `error` / `warn` / `info` / `debug`；其他值 fail-closed |
 | `HIVEPOST_ALLOWED_HOSTS` | 无 | 逗号分隔的额外 `Host` 请求头白名单项（小写），补充 Host 守卫的派生允许项 |
+| `HIVEPOST_BASE_DOMAIN` | 无（关闭） | 规范站点主机（如 `example.com` 或带端口的 `localhost:4318`），设置后派生 `space.<base>`（公开个人空间）与 `studio.<base>`（创作台）两台子域名主机并把它们并入 Host/Origin 白名单；会话 Cookie 追加 `Domain=<主域名>`（不含端口）以跨子域名共享。只接受主机名（可带 `:端口`），拒绝协议前缀、路径、凭据、IP 字面量与 IPv6；非法值启动期 fail-closed（`subdomain.config`）。路由规则见 [api.md](api.md) §2.1 |
 | `HIVEPOST_COOKIE_SECURE` | 关闭 | 为会话 Cookie 强制附加 `Secure`。非回环绑定或显式开启时附加 `Secure`（要求 HTTPS 反向代理） |
 | `HIVEPOST_PLATFORM_HSM_KEY` | 自动生成 | 32 字节 hex 平台密钥；与 `data/host/platform-hsm.key` 二选一（显式优先） |
 | `HIVEPOST_PUBLISHER_REGISTRY` | 无 | 发布者信任根文件路径 |

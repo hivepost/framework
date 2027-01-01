@@ -65,6 +65,71 @@ fn request_origin(state: &PlatformWebState, headers: &HeaderMap) -> Option<Strin
     Some(format!("{scheme}://{host}"))
 }
 
+/// 公开页对外使用的规范来源（canonical / 订阅源自动发现 / 站点地图 / RSS 绝对链接）。
+/// - 未配置子域名（`HIVEPOST_BASE_DOMAIN`）：`apex` 取当前请求 `Host`，`space` 为空
+///   （个人空间仍在主域名 `/space/{handle}`）；
+/// - 已配置子域名：`apex` 固定为规范主域名，`space` 为 `space.<base>`，
+///   个人空间的规范地址与作者订阅源落在 `space.<base>/{handle}`，内容/首页/站点级订阅仍在主域名。
+struct PublicOrigins {
+    apex: Option<String>,
+    space: Option<String>,
+}
+
+fn request_origins(state: &PlatformWebState, headers: &HeaderMap) -> PublicOrigins {
+    if let Some(subdomain) = state.subdomain.as_deref() {
+        let scheme = if state.cookie_secure { "https" } else { "http" };
+        return PublicOrigins {
+            apex: Some(format!("{scheme}://{}", subdomain.base_authority())),
+            space: Some(format!("{scheme}://{}", subdomain.space_authority())),
+        };
+    }
+    PublicOrigins {
+        apex: request_origin(state, headers),
+        space: None,
+    }
+}
+
+/// 当前请求是否经由 `space.<base>` 子域名进入（仅影响站内相对跳转的去向）。
+fn on_space_host(state: &PlatformWebState, headers: &HeaderMap) -> bool {
+    state
+        .subdomain
+        .as_deref()
+        .is_some_and(|subdomain| subdomain.is_space_host(headers))
+}
+
+/// 个人空间的规范地址：配置子域名时为 `space.<base>/{handle}`，否则为 `<apex>/space/{handle}`。
+fn space_public_url(origins: &PublicOrigins, handle: &str) -> String {
+    let encoded = path_segment_encode(handle);
+    match (origins.space.as_deref(), origins.apex.as_deref()) {
+        (Some(space), _) => format!("{space}/{encoded}"),
+        (None, Some(apex)) => format!("{apex}/space/{encoded}"),
+        (None, None) => format!("/space/{encoded}"),
+    }
+}
+
+/// 作者订阅源的规范地址（与 [`space_public_url`] 同一主机规则）。
+fn space_feed_url(origins: &PublicOrigins, handle: &str) -> String {
+    let encoded = path_segment_encode(handle);
+    match (origins.space.as_deref(), origins.apex.as_deref()) {
+        (Some(space), _) => format!("{space}/{encoded}/feed.xml"),
+        (None, Some(apex)) => format!("{apex}/space/{encoded}/feed.xml"),
+        (None, None) => format!("/space/{encoded}/feed.xml"),
+    }
+}
+
+/// 站点地图条目：`/space/{handle}` 在配置子域名时指向 `space.<base>/{handle}`，其余指向主域名。
+fn sitemap_location(origins: &PublicOrigins, path: &str) -> String {
+    if let Some(space) = origins.space.as_deref() {
+        if let Some(handle) = path.strip_prefix("/space/") {
+            return format!("{space}/{handle}");
+        }
+    }
+    match origins.apex.as_deref() {
+        Some(apex) => format!("{apex}{path}"),
+        None => path.to_string(),
+    }
+}
+
 fn xml_escape(raw: &str) -> String {
     raw.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -82,7 +147,7 @@ async fn robots_txt(State(state): State<PlatformWebState>, headers: HeaderMap) -
             .body(Body::from("Service Unavailable\n"))
             .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response());
     }
-    let origin = request_origin(&state, &headers);
+    let origin = request_origins(&state, &headers).apex;
     let sitemap = origin
         .map(|value| format!("{value}/sitemap.xml"))
         .unwrap_or_else(|| "/sitemap.xml".to_string());
@@ -115,15 +180,12 @@ async fn sitemap_xml(State(state): State<PlatformWebState>, headers: HeaderMap) 
                 .unwrap_or_else(|_| StatusCode::INTERNAL_SERVER_ERROR.into_response())
         }
     };
-    let origin = request_origin(&state, &headers);
+    let origins = request_origins(&state, &headers);
     let mut xml = String::from(
         "<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<urlset xmlns=\"http://www.sitemaps.org/schemas/sitemap/0.9\">\n",
     );
     for (path, lastmod) in entries {
-        let loc = match &origin {
-            Some(value) => format!("{value}{path}"),
-            None => path,
-        };
+        let loc = sitemap_location(&origins, &path);
         xml.push_str(&format!(
             "<url><loc>{}</loc><lastmod>{}</lastmod></url>\n",
             xml_escape(&loc),
@@ -274,7 +336,7 @@ async fn site_feed(State(state): State<PlatformWebState>, headers: HeaderMap) ->
         }
     };
     let site_name = console::effective_site_name(&state.data_dir);
-    let origin = request_origin(&state, &headers).unwrap_or_default();
+    let origin = request_origins(&state, &headers).apex.unwrap_or_default();
     let description = format!("{site_name} 最新发布内容");
     let xml = render_rss_xml(
         &origin,
@@ -303,7 +365,7 @@ async fn type_feed(
         }
     };
     let site_name = console::effective_site_name(&state.data_dir);
-    let origin = request_origin(&state, &headers).unwrap_or_default();
+    let origin = request_origins(&state, &headers).apex.unwrap_or_default();
     let description = if channel.description.trim().is_empty() {
         format!("{} 栏目最新内容", channel.title)
     } else {
@@ -331,7 +393,12 @@ async fn space_feed(
     let (current_handle, channel) = match super::content::public_rss_author(&state, &handle).await {
         Ok(super::content::PublicRssAuthorLookup::Found { handle, channel }) => (handle, channel),
         Ok(super::content::PublicRssAuthorLookup::Redirect(current)) => {
-            let location = format!("/space/{}/feed.xml", path_segment_encode(&current));
+            // 旧 handle 跳转留在当前主机：`space.<base>/{current}/feed.xml` 或主域名 `/space/{current}/feed.xml`。
+            let location = if on_space_host(&state, &headers) {
+                format!("/{}/feed.xml", path_segment_encode(&current))
+            } else {
+                format!("/space/{}/feed.xml", path_segment_encode(&current))
+            };
             return Response::builder()
                 .status(StatusCode::FOUND)
                 .header(header::LOCATION, location)
@@ -347,7 +414,8 @@ async fn space_feed(
         }
     };
     let site_name = console::effective_site_name(&state.data_dir);
-    let origin = request_origin(&state, &headers).unwrap_or_default();
+    let origins = request_origins(&state, &headers);
+    let item_origin = origins.apex.clone().unwrap_or_default();
     let display = channel.title.trim();
     let label = if display.is_empty() {
         current_handle.as_str()
@@ -359,13 +427,12 @@ async fn space_feed(
     } else {
         channel.description.clone()
     };
-    let encoded = path_segment_encode(&current_handle);
     let xml = render_rss_xml(
-        &origin,
+        &item_origin,
         &format!("{label} - {site_name}"),
-        &format!("{origin}/space/{encoded}"),
+        &space_public_url(&origins, &current_handle),
         &description,
-        &format!("{origin}/space/{encoded}/feed.xml"),
+        &space_feed_url(&origins, &current_handle),
         &channel.items,
     );
     rss_ok_response(xml, header_if_none_match(&headers))
@@ -428,7 +495,7 @@ fn type_feed_link(
 }
 
 fn author_feed_link(
-    origin: Option<&str>,
+    origins: &PublicOrigins,
     handle: &str,
     display_name: &str,
     site_name: &str,
@@ -438,11 +505,10 @@ fn author_feed_link(
     } else {
         display_name.trim()
     };
-    feed_link(
-        origin,
-        &format!("/space/{}/feed.xml", path_segment_encode(handle)),
-        &format!("{label} - {site_name}"),
-    )
+    PublicFeedLink {
+        title: format!("{label} - {site_name}"),
+        href: space_feed_url(origins, handle),
+    }
 }
 
 fn render_content_document_response(
@@ -548,15 +614,15 @@ async fn public_home(State(state): State<PlatformWebState>, headers: HeaderMap) 
         "blocks": blocks,
     });
     let canonical_path = "/";
-    let origin = request_origin(&state, &headers);
+    let origins = request_origins(&state, &headers);
+    let origin = origins.apex.as_deref();
     let canonical = origin
-        .as_deref()
         .map(|value| format!("{value}{canonical_path}"))
         .unwrap_or_else(|| canonical_path.to_string());
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
-    let feeds = vec![site_feed_link(origin.as_deref(), &site_name)];
+    let feeds = vec![site_feed_link(origin, &site_name)];
     render_content_document_response(
         &state,
         StatusCode::OK,
@@ -581,7 +647,12 @@ async fn public_space(
     let space = match super::content::public_space(&state, &handle).await {
         Ok(super::content::PublicSpaceLookup::Found(space)) => space,
         Ok(super::content::PublicSpaceLookup::Redirect(current)) => {
-            let location = format!("/space/{}", path_segment_encode(&current));
+            // 旧 handle 跳转留在当前主机：`space.<base>/{current}` 或主域名 `/space/{current}`。
+            let location = if on_space_host(&state, &headers) {
+                format!("/{}", path_segment_encode(&current))
+            } else {
+                format!("/space/{}", path_segment_encode(&current))
+            };
             return Response::builder()
                 .status(StatusCode::FOUND)
                 .header(header::LOCATION, location)
@@ -668,12 +739,8 @@ async fn public_space(
             ]
         }));
     }
-    let canonical_path = format!("/space/{}", path_segment_encode(&space.handle));
-    let origin = request_origin(&state, &headers);
-    let canonical = origin
-        .as_deref()
-        .map(|value| format!("{value}{canonical_path}"))
-        .unwrap_or(canonical_path);
+    let origins = request_origins(&state, &headers);
+    let canonical = space_public_url(&origins, &space.handle);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
@@ -693,13 +760,8 @@ async fn public_space(
     });
     let site_name = console::effective_site_name(&state.data_dir);
     let feeds = vec![
-        site_feed_link(origin.as_deref(), &site_name),
-        author_feed_link(
-            origin.as_deref(),
-            &space.handle,
-            &space.display_name,
-            &site_name,
-        ),
+        site_feed_link(origins.apex.as_deref(), &site_name),
+        author_feed_link(&origins, &space.handle, &space.display_name, &site_name),
     ];
     render_content_document_response(
         &state,
@@ -820,23 +882,18 @@ async fn content_list(
     if list.page > 1 {
         canonical_path.push_str(&format!("?page={}", list.page));
     }
-    let canonical = request_origin(&state, &headers)
-        .as_deref()
+    let origins = request_origins(&state, &headers);
+    let origin = origins.apex.as_deref();
+    let canonical = origin
         .map(|value| format!("{value}{canonical_path}"))
         .unwrap_or(canonical_path);
     let if_none_match = headers
         .get(header::IF_NONE_MATCH)
         .and_then(|value| value.to_str().ok());
-    let origin = request_origin(&state, &headers);
     let site_name = console::effective_site_name(&state.data_dir);
     let feeds = vec![
-        site_feed_link(origin.as_deref(), &site_name),
-        type_feed_link(
-            origin.as_deref(),
-            &list.type_key,
-            &list.type_label,
-            &site_name,
-        ),
+        site_feed_link(origin, &site_name),
+        type_feed_link(origin, &list.type_key, &list.type_label, &site_name),
     ];
     render_content_document_response(
         &state,
@@ -968,7 +1025,8 @@ async fn content_detail(
         document.insert("description".into(), description);
     }
     document.insert("blocks".into(), Value::Array(blocks));
-    let origin = request_origin(&state, &headers);
+    let origins = request_origins(&state, &headers);
+    let origin = origins.apex.clone();
     let canonical_path = format!("/c/{}/{}", detail.type_key, detail.slug);
     let canonical = origin
         .as_ref()
@@ -997,12 +1055,7 @@ async fn content_detail(
         .map(str::trim)
         .filter(|value| !value.is_empty())
     {
-        feeds.push(author_feed_link(
-            origin.as_deref(),
-            author,
-            author,
-            &site_name,
-        ));
+        feeds.push(author_feed_link(&origins, author, author, &site_name));
     }
     render_content_document_response(
         &state,

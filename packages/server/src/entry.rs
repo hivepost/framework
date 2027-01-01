@@ -550,7 +550,17 @@ pub(crate) async fn build_platform_router(
         .await
         .map_err(|_| "平台数据库错误（platform.unavailable）：无法读取初始化状态".to_string())?;
     crate::platform::updates::finalize_restart_on_boot(boot.data_dir, &platform_auth).await;
-    let allowed_hosts = Arc::new(api::allowed_hosts_for(boot.host, boot.port));
+    // 子域名路由（`HIVEPOST_BASE_DOMAIN`）：配置非法在启动期 fail-closed；合法时把派生主机
+    // `space.<base>` / `studio.<base>` 并入 Host/Origin 白名单（Host 守卫仍先于子域名分发）。
+    let subdomain = match crate::platform::subdomain::SubdomainConfig::from_env() {
+        Ok(value) => value.map(Arc::new),
+        Err(message) => return Err(format!("子域名配置错误（subdomain.config）：{message}")),
+    };
+    let mut host_allowlist = api::allowed_hosts_for(boot.host, boot.port);
+    if let Some(config) = subdomain.as_deref() {
+        host_allowlist.extend(config.allowed_hosts());
+    }
+    let allowed_hosts = Arc::new(host_allowlist);
     let e2ee = Arc::new(WorkspaceE2eeRepository::new(
         boot.db.clone(),
         boot.data_dir.to_path_buf(),
@@ -583,6 +593,7 @@ pub(crate) async fn build_platform_router(
         bridge: crate::platform::agent_bridge::load_store(boot.data_dir),
         api_tokens: crate::platform::api_tokens::load_store(boot.data_dir),
         webhooks: crate::platform::webhooks::load_store(boot.data_dir),
+        subdomain,
     };
     let routes = platform_web::router(web_state.clone());
     crate::platform::webhooks::spawn_delivery_worker(web_state.clone());

@@ -7,7 +7,7 @@
 
 ### 1.1 会话与 CSRF
 
-- 登录成功后服务端下发 Cookie `hivepost_session=<token>`：`Path=/; HttpOnly; SameSite=Strict`；非回环绑定或显式 `HIVEPOST_COOKIE_SECURE` 时附加 `Secure`。
+- 登录成功后服务端下发 Cookie `hivepost_session=<token>`：`Path=/; HttpOnly; SameSite=Strict`；非回环绑定或显式 `HIVEPOST_COOKIE_SECURE` 时附加 `Secure`；配置 `HIVEPOST_BASE_DOMAIN` 时追加 `Domain=<主域名>`（退出登录的清除 Cookie 使用同一作用域，主域名登录一次即可在 `studio.<base>` 使用创作台）。
 - 会话是平台会话（PostgreSQL 存储），与工作区端到端密钥、集成 API Token、`HIVEPOST_MCP_TOKEN` 完全隔离。
 - **所有会改变状态的会话接口**（`POST` / `PUT` / `DELETE` / `PATCH`）都要求请求头 `X-Hivepost-CSRF: <session.csrfToken>`；令牌由 `GET /api/auth/me` 返回。缺失或不匹配返回 `403 auth.csrf`。
 - 强制改密（口令策略版本过期）的受限会话只允许打开 `/account` 等页面壳与改密接口，其他接口返回 `403 auth.password-change-required`。
@@ -28,8 +28,9 @@
 |---|---|---|
 | 400 | 字段校验失败 / 非法配置 | `agent.message`、`update.window`、`content.body`、`agent.policy` |
 | 401 | 未登录 / 会话失效 | `auth.required` |
-| 403 | 权限、CSRF、受限会话、只读配置 | `auth.csrf`、`console.forbidden`、`auth.password-change-required`、`workspace.forbidden`、`agent.read-only`、`agent.tool-forbidden` |
-| 404 | 不存在或无权访问（成员跨账号访问统一 404，不泄露存在性） | `agent.not-found`、`content.not-found` |
+| 403 | 权限、CSRF、受限会话、只读配置、Host/Origin 守卫 | `auth.csrf`、`auth.host`、`auth.origin`、`console.forbidden`、`auth.password-change-required`、`workspace.forbidden`、`agent.read-only`、`agent.tool-forbidden` |
+| 404 | 不存在或无权访问（成员跨账号访问统一 404，不泄露存在性）；创作台子域名不提供的接口 | `agent.not-found`、`content.not-found`、`http.not-found` |
+| 405 | 子域名主机不接受该方法的请求（如公开空间子域名上的写请求） | `http.method-not-allowed` |
 | 409 | 状态冲突 / 需二次确认 | `upgrade.in-progress`、`upgrade.state`、`extension.permissions-unconfirmed` |
 | 422 | JSON 提取器拒绝（缺字段、未知字段、类型不符） | 无业务 `code`，返回 axum 纯文本；例如成员发送消息必须提交 `{"text":"..."}` |
 | 5xx | 内部错误 / 上游失败 | `agent.internal`、`model.*`、`upgrade.fetch` |
@@ -70,6 +71,29 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | `GET /studio` | 任意登录账号 | 成员创作台（本人内容结构化块编辑、预览校验、媒体选择/上传） |
 | `GET /account` | 任意登录账号 | 账户设置：账号安全（改密、TOTP、隐私导出）与公开资料（handle/显示名/简介/头像） |
 | `/app`、`/admin` | — | 旧路径保持 `404` |
+
+### 2.1 子域名主机（`HIVEPOST_BASE_DOMAIN`）
+
+未设置 `HIVEPOST_BASE_DOMAIN` 时只有上表的纯路径路由。设置为规范站点主机（如 `example.com` 或 `localhost:4318`）后派生两台主机并在路由匹配之前分发：
+
+| 主机 | 请求 | 结果 |
+|---|---|---|
+| 主域名 | `GET/HEAD /space/{handle}`、`/space/{handle}/feed.xml` | `302` → `<scheme>://space.<base>/{handle}`（及 `/{handle}/feed.xml`），`Cache-Control: no-store` |
+| 主域名 | `GET/HEAD /studio` | `302` → `<scheme>://studio.<base>/`，`no-store` |
+| 主域名 | 其余路径与非 GET 方法 | 保持上表既有行为 |
+| `space.<base>` | `GET/HEAD /{handle}`、`/{handle}/feed.xml` | 内部改写为 `/space/{handle}`（规范地址即 `/{handle}`；旧 handle `302` 到 `/{current}`） |
+| `space.<base>` | `GET/HEAD /assets/*`、`/media/*` | 直接服务（公开样式表、头像与图片） |
+| `space.<base>` | 其余 `GET/HEAD` 路径 | `302` → `<scheme>://<base><同路径与查询串>`，`no-store` |
+| `space.<base>` | 非 `GET/HEAD` | `405` `http.method-not-allowed`（只读子域名） |
+| `studio.<base>` | `GET/HEAD /`（与 `/studio`） | 内部改写为 `/studio`（创作台页面；未登录 `302` → `<scheme>://<base>/login?next=%2Fstudio`） |
+| `studio.<base>` | `GET/HEAD /assets/*`、`/media/*`；`/api/studio/*`、`/api/auth/me`、`/api/auth/logout` | 直接服务（写请求仍需同站 `Origin` 与 CSRF） |
+| `studio.<base>` | 其余 `/api/*` | `404` `http.not-found` |
+| `studio.<base>` | 其余 `GET/HEAD` 路径 | `302` → `<scheme>://<base><同路径与查询串>`，`no-store` |
+| `studio.<base>` | 其余非 `GET/HEAD` 请求 | `405` `http.method-not-allowed` |
+
+- Host/Origin 守卫先于分发：派生主机（含端口）精确加入允许列表，任何其它主机仍 `403 auth.host`。
+- 规范化后的对外地址（`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml`）：站点级与内容页在主域名，个人空间与作者订阅源在 `space.<base>/{handle}`；维护模式在公开空间子域名返回 503 维护页，在创作台子域名对非管理员返回 503。
+- 配置非法（协议前缀、路径、IP 字面量、非法端口等）在启动期 fail-closed（`subdomain.config`）。
 
 ## 3. API 分组
 

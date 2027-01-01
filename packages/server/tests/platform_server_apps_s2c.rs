@@ -2115,6 +2115,7 @@ async fn sap_07_timeout_panic_boundary_rolls_back_and_keeps_process_healthy() {
         bridge: hivepost_server::platform::agent_bridge::load_store(&data_dir),
         api_tokens: hivepost_server::platform::api_tokens::load_store(&data_dir),
         webhooks: hivepost_server::platform::webhooks::load_store(&data_dir),
+        subdomain: None,
     };
     let router = hivepost_server::platform::web::router(state);
     // 新管理员会话可先完成 TOTP 绑定（可选安全设置），随后访问受保护接口。

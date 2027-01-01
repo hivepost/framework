@@ -42,6 +42,7 @@ pub mod recovery_rate;
 pub mod rollback_points;
 pub mod site_backup;
 pub mod smtp;
+pub mod subdomain;
 pub mod tasks;
 pub mod totp;
 pub mod updates;
