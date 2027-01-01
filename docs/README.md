@@ -12,6 +12,7 @@
 | [configuration.md](configuration.md) | 部署者 / 开发 | 站点目录布局、`config/hivepost.json` 字段、启动参数、环境变量全表、`data/` 运行时文件、平台 schema 与日志 |
 | [extensions.md](extensions.md) | 扩展作者 | 主题 / 插件 / 应用清单契约、能力与权限、动作、公开只读页、事件、自定义块、签名与发布者信任、生命周期 |
 | [api.md](api.md) | 集成方 / 前端 / 扩展作者 | 页面路由、认证与 CSRF 约定、错误响应格式、HTTP API 分组总览、MCP 与指标端点 |
+| [tenant-hosts.md](tenant-hosts.md) | 部署者 / 贡献者 | 租户子域 `{handle}.<base>` / 通配主机 `*.domain` / 自定义域 `handle` 的数据模型、解析优先级、只读安全边界、规范地址与 DNS/证书要求 |
 | [architecture-baseline.md](architecture-baseline.md) | 贡献者 / 架构 | 参考系（WordPress / Halo）、三数据平面与两套身份、14 项架构契约与现状、升级系统、完成判据、不做清单、代码位置速查 |
 | [journal.md](journal.md) | 贡献者 | 切片进度账（按时间倒序，最新在最上方） |
 | [../CONTRIBUTING.md](../CONTRIBUTING.md) | 贡献者 | 提交规范、DCO 签收、本地门禁命令 |
@@ -26,6 +27,7 @@
 - **要写插件 / 主题 / 应用**：[extensions.md](extensions.md) → [api.md](api.md) → `packages/core/plugins/*` 与 `packages/server/site-template/` 的示例包。
 - **要对接 Agent / MCP / Webhook**：[api.md](api.md) → [architecture-baseline.md](architecture-baseline.md) §3 与 §8 的代码位置。
 - **要改内核或宿主**：[architecture-baseline.md](architecture-baseline.md) 全文 → `AGENTS.md` 的模块边界 → [journal.md](journal.md) 了解近期切片。
+- **要配置多主机 / 租户子域 / 自定义域**：[configuration.md](configuration.md) §2.1 → [tenant-hosts.md](tenant-hosts.md) → [api.md](api.md) §2.1。
 
 ## 文档维护约定
 

@@ -796,10 +796,10 @@ async fn subdomain_routing_cookie_scope_and_canonical_hosts() {
     );
     assert!(!body.contains("sub_member"), "旧 handle 不应出现：{body}");
 
-    // 7) Host 守卫：派生主机必须精确命中（含配置的端口）；未知/错端口主机 403 auth.host。
+    // 7) Host 守卫：派生主机必须精确命中（含配置的端口）；未知/错端口主机 403 auth.host；
+    //    通配租户子域（`*.localhost:<port>`）语法合法但无此租户/保留字子域回 404（不回退全量路由）。
     let wrong_port = if port == u16::MAX { port - 1 } else { port + 1 };
     for host in [
-        format!("evil.localhost:{port}"),
         format!("space.localhost:{wrong_port}"),
         format!("studio.localhost.{port}"),
         "space.localhost".to_string(),
@@ -808,6 +808,8 @@ async fn subdomain_routing_cookie_scope_and_canonical_hosts() {
         assert_eq!(status, 403, "{host}: {body}");
         assert_eq!(json_body(&body)["code"], "auth.host", "{host}");
     }
+    let (status, _, _) = get(port, &format!("evil.localhost:{port}"), "/", &[]);
+    assert_eq!(status, 404, "未绑定租户子域应 404");
 
     // 8) 维护模式：空间子域名公开页 503 维护提示（无脚本）；创作台子域名非管理员 503、管理员仍可达。
     let enable = json!({ "enabled": true, "message": "维护中 <b>x</b>" }).to_string();

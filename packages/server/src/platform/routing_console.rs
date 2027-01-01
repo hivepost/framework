@@ -145,6 +145,7 @@ fn diff_metadata(old: &RoutingTableView, next: &RoutingTableView) -> Value {
                     "surface",
                     "canonical",
                     "sessionScope",
+                    "handle",
                 ] {
                     binding_fields.insert(key);
                 }
@@ -169,6 +170,10 @@ fn diff_metadata(old: &RoutingTableView, next: &RoutingTableView) -> Value {
                 }
                 if previous.session_scope != binding.session_scope {
                     binding_fields.insert("sessionScope");
+                    changed = true;
+                }
+                if previous.handle != binding.handle {
+                    binding_fields.insert("handle");
                     changed = true;
                 }
                 if changed {

@@ -380,12 +380,12 @@ async fn space_feed(
     let (current_handle, channel) = match super::content::public_rss_author(&state, &handle).await {
         Ok(super::content::PublicRssAuthorLookup::Found { handle, channel }) => (handle, channel),
         Ok(super::content::PublicRssAuthorLookup::Redirect(current)) => {
-            // 旧 handle 跳转留在当前主机（当前主机有该业务面 canonical 绑定时为相对路径，否则回规范地址）。
-            let location = state.routing.current().local_location(
+            // 旧 handle 跳转到当前 handle 的租户规范入口（无租户映射时回退既有 space 绑定语义）。
+            let location = state.routing.current().space_redirect_url(
                 request_scheme(&state),
                 request_host(&headers).as_deref(),
-                Surface::Space,
-                &format!("/space/{}/feed.xml", path_segment_encode(&current)),
+                &current,
+                true,
             );
             return Response::builder()
                 .status(StatusCode::FOUND)
@@ -634,12 +634,12 @@ async fn public_space(
     let space = match super::content::public_space(&state, &handle).await {
         Ok(super::content::PublicSpaceLookup::Found(space)) => space,
         Ok(super::content::PublicSpaceLookup::Redirect(current)) => {
-            // 旧 handle 跳转留在当前主机（当前主机有该业务面 canonical 绑定时为相对路径，否则回规范地址）。
-            let location = state.routing.current().local_location(
+            // 旧 handle 跳转到当前 handle 的租户规范入口（无租户映射时回退既有 space 绑定语义）。
+            let location = state.routing.current().space_redirect_url(
                 request_scheme(&state),
                 request_host(&headers).as_deref(),
-                Surface::Space,
-                &format!("/space/{}", path_segment_encode(&current)),
+                &current,
+                false,
             );
             return Response::builder()
                 .status(StatusCode::FOUND)

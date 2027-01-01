@@ -2998,7 +2998,8 @@
         pathPrefix: b.pathPrefix || '/',
         surface: b.surface || 'public-site',
         canonical: b.canonical !== false,
-        sessionScope: b.sessionScope === 'shared-parent' ? 'shared-parent' : 'host-only'
+        sessionScope: b.sessionScope === 'shared-parent' ? 'shared-parent' : 'host-only',
+        handle: b.handle || ''
       };
     });
     return {
@@ -3019,6 +3020,7 @@
     if (kind === 'canonical-removed') return '删除或更换 canonical 绑定（该业务面规范入口会改变）';
     if (kind === 'primary-host') return '修改规范主域名 primaryHost（会影响跳转与对外链接生成）';
     if (kind === 'shared-parent') return '开启 sessionScope=shared-parent（会话 Cookie 将共享到父域）';
+    if (kind === 'tenant-domain') return '新增、变更或删除租户通配主机 / 自定义域映射（会改变租户空间入口与规范地址）';
     return String(kind || '');
   }
 
@@ -3050,7 +3052,7 @@
       primaryHost: String(draft.primaryHost || '').trim() || null,
       aliasRedirect: draft.aliasRedirect === 'permanent' ? 'permanent' : 'temporary',
       bindings: (draft.bindings || []).map(function (b) {
-        return {
+        var binding = {
           id: String(b.id || '').trim(),
           host: String(b.host || '').trim(),
           pathPrefix: String(b.pathPrefix || '/').trim(),
@@ -3058,6 +3060,8 @@
           canonical: !!b.canonical,
           sessionScope: b.sessionScope === 'shared-parent' ? 'shared-parent' : 'host-only'
         };
+        if (String(b.handle || '').trim()) binding.handle = String(b.handle || '').trim().toLowerCase();
+        return binding;
       }),
       confirmDangerous: !!confirmDangerous
     };
@@ -3155,6 +3159,9 @@
       scopeSelect.appendChild(option);
     });
     scopeSelect.addEventListener('change', function () { binding.sessionScope = scopeSelect.value; });
+    var handleInput = h('input', { class: 'input', type: 'text', maxlength: 32, placeholder: '自定义域填 handle（留空=普通/通配绑定）', autocomplete: 'off', disabled: editable ? null : true });
+    handleInput.value = binding.handle || '';
+    handleInput.addEventListener('input', function () { binding.handle = handleInput.value; });
     var canonicalInput = h('input', { type: 'checkbox', disabled: editable ? null : true });
     canonicalInput.checked = binding.canonical !== false;
     canonicalInput.addEventListener('change', function () { binding.canonical = canonicalInput.checked; });
@@ -3172,6 +3179,7 @@
       h('div', { class: 'field' }, h('label', { text: '路径前缀' }), prefixInput),
       h('div', { class: 'field' }, h('label', { text: '业务面' }), surfaceSelect),
       h('div', { class: 'field' }, h('label', { text: '会话作用域' }), scopeSelect),
+      h('div', { class: 'field' }, h('label', { text: '租户 handle' }), handleInput),
       h('div', { class: 'routing-binding-actions' },
         h('label', { class: 'check' }, canonicalInput, h('span', { text: '规范入口' })),
         removeBtn
@@ -3294,7 +3302,7 @@
         h('div', { class: 'card-head routing-bindings-head' },
           h('div', null,
             h('h2', { class: 'card-title', text: '绑定列表' }),
-            h('p', { class: 'card-desc', text: '每条绑定把 (host, pathPrefix) 映射到业务面；每业务面恰好一个 canonical；host 为 * 或精确主机（不支持 *. 通配）。' })
+            h('p', { class: 'card-desc', text: '每条绑定把 (host, pathPrefix) 映射到业务面；每业务面恰好一个站点级 canonical；host 为 *、精确主机或通配 *.domain（仅 surface=space 租户只读空间）；自定义域用精确主机 + handle。' })
           ),
           h('button', {
             class: 'btn btn-sm', type: 'button', text: '新增绑定',
@@ -3305,7 +3313,8 @@
                 pathPrefix: '/new',
                 surface: 'public-site',
                 canonical: false,
-                sessionScope: 'host-only'
+                sessionScope: 'host-only',
+                handle: ''
               });
               render();
             }

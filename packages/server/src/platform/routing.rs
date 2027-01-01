@@ -57,6 +57,64 @@ const RESERVED_SEGMENTS: &[&str] = &[
     "healthz",
 ];
 
+/// 租户子域保留 label（`{handle}.<base>` 不能用这些名字）：系统/业务既有子域、接口前缀、
+/// 常见 DNS/邮件基础设施与保留公开 handle。完整列表以代码为准。
+pub const RESERVED_TENANT_LABELS: &[&str] = &[
+    "about",
+    "account",
+    "accounts",
+    "admin",
+    "agent",
+    "api",
+    "app",
+    "apps",
+    "assets",
+    "auth",
+    "c",
+    "cdn",
+    "console",
+    "dns",
+    "favicon",
+    "feed",
+    "healthz",
+    "help",
+    "home",
+    "imap",
+    "index",
+    "install",
+    "login",
+    "logout",
+    "mail",
+    "mcp",
+    "media",
+    "metrics",
+    "ns",
+    "ns1",
+    "ns2",
+    "null",
+    "p",
+    "privacy",
+    "readyz",
+    "robots",
+    "root",
+    "security",
+    "setup",
+    "sitemap",
+    "smtp",
+    "space",
+    "static",
+    "status",
+    "studio",
+    "support",
+    "system",
+    "terms",
+    "undefined",
+    "webmail",
+    "workspace",
+    "workspaces",
+    "www",
+];
+
 /// 业务面（后端能力与权限边界）；`frontend` 预留自定义前端包，本切片只支持各业务面默认前端。
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Surface {
@@ -208,6 +266,12 @@ enum HostSpec {
     Any,
     /// 精确主机（含可选端口，小写）。
     Exact(String),
+    /// 通配主机（`*.domain[:port]`，`base_authority` 为去掉 `*.` 的主机[:端口]）：
+    /// 仅用于租户只读空间主机，子域 label 即公开 handle。
+    Wildcard {
+        base_authority: String,
+        base_host: String,
+    },
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -226,6 +290,8 @@ pub struct Binding {
     surface: Surface,
     canonical: bool,
     session_scope: SessionScope,
+    /// 自定义域绑定的租户公开 handle（仅精确主机 + `space` 只读面 + 根挂载）；通配主机留空由子域推导。
+    handle: Option<String>,
 }
 
 impl Binding {
@@ -241,16 +307,26 @@ impl Binding {
         self.canonical
     }
 
-    /// 精确主机（`None` 表示 `*` 通配主机）。
+    /// 精确主机（`None` 表示 `*` 或通配主机）。
     pub fn host(&self) -> Option<&str> {
         match &self.host {
-            HostSpec::Any => None,
             HostSpec::Exact(value) => Some(value),
+            HostSpec::Any | HostSpec::Wildcard { .. } => None,
         }
+    }
+
+    /// 自定义域绑定的租户 handle（仅精确主机绑定显式配置时存在）。
+    pub fn handle(&self) -> Option<&str> {
+        self.handle.as_deref()
     }
 
     pub fn path_prefix(&self) -> &str {
         &self.path_prefix
+    }
+
+    /// 租户主机绑定（通配 `*.base` 或显式 `handle` 的自定义域）：不计入站点级每业务面 canonical 计数。
+    fn is_tenant(&self) -> bool {
+        matches!(self.host, HostSpec::Wildcard { .. }) || self.handle.is_some()
     }
 }
 
@@ -285,6 +361,9 @@ pub struct BindingView {
     pub surface: String,
     pub canonical: bool,
     pub session_scope: String,
+    /// 自定义域绑定的租户公开 handle（普通绑定省略该字段）。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub handle: Option<String>,
 }
 
 /// 整张绑定表的对外视图（顶层 `schema`/`primaryHost`/`aliasRedirect` + `bindings[]`）。
@@ -369,6 +448,7 @@ impl RoutingTable {
                 surface,
                 canonical,
                 session_scope: scope,
+                handle: None,
             });
         }
         for (id, host, surface) in [
@@ -382,8 +462,22 @@ impl RoutingTable {
                 surface,
                 canonical: true,
                 session_scope: scope,
+                handle: None,
             });
         }
+        // 租户子域通配：`{handle}.<base>` 映射到该 handle 的只读公开空间。
+        bindings.push(Binding {
+            id: "tenant-space-host".to_string(),
+            host: HostSpec::Wildcard {
+                base_authority: base_authority.clone(),
+                base_host: base_host.clone(),
+            },
+            path_prefix: "/".to_string(),
+            surface: Surface::Space,
+            canonical: true,
+            session_scope: scope,
+            handle: None,
+        });
         Ok(Self {
             bindings,
             primary_authority: Some(base_authority),
@@ -427,6 +521,7 @@ impl RoutingTable {
                         SessionScope::HostOnly => "host-only".to_string(),
                         SessionScope::SharedParent => "shared-parent".to_string(),
                     },
+                    handle: binding.handle.clone(),
                 })
                 .collect(),
         }
@@ -474,16 +569,43 @@ impl RoutingTable {
         if shared_parent_newly_enabled {
             dangers.push("shared-parent");
         }
+        // 租户主机绑定（通配 `*.base` 或自定义域 `handle`）的新增/移除/修改：影响租户入口与自定义域归属。
+        if self.tenant_signature() != next.tenant_signature() {
+            dangers.push("tenant-domain");
+        }
         dangers
     }
 
-    /// 精确主机（含 `primaryHost`）集合；Host/Origin 守卫据此放行。
+    fn tenant_signature(&self) -> Vec<(String, String, String, String, String)> {
+        let mut signature: Vec<_> = self
+            .bindings
+            .iter()
+            .filter(|binding| binding.is_tenant())
+            .map(|binding| {
+                (
+                    binding.id.clone(),
+                    host_label(&binding.host),
+                    binding.path_prefix.clone(),
+                    binding.surface.as_str().to_string(),
+                    binding.handle.clone().unwrap_or_default(),
+                )
+            })
+            .collect();
+        signature.sort();
+        signature
+    }
+
+    /// 精确主机（含 `primaryHost`）与通配租户主机（合法 DNS label）集合；Host/Origin 守卫据此放行。
     pub fn allows_host(&self, host_lower: &str) -> bool {
         self.primary_authority.as_deref() == Some(host_lower)
             || self
                 .bindings
                 .iter()
                 .any(|b| matches!(&b.host, HostSpec::Exact(value) if value == host_lower))
+            || self.bindings.iter().any(|b| {
+                matches!(&b.host, HostSpec::Wildcard { .. })
+                    && wildcard_label(&b.host, host_lower).is_some()
+            })
     }
 
     /// 会话 Cookie 的 `Domain=` 作用域（仅当存在 `sessionScope: shared-parent` 时启用）。
@@ -506,14 +628,124 @@ impl RoutingTable {
         }
     }
 
-    /// 请求主机是否被精确绑定（受限主机：只提供其绑定业务面与共享静态/媒体资源）。
+    /// 请求主机是否被精确绑定或通配租户绑定命中（受限主机：只提供其绑定业务面或租户只读空间）。
     pub fn is_secondary_host(&self, host_header: Option<&str>) -> bool {
         let Some(host) = host_header.map(|value| value.trim().to_ascii_lowercase()) else {
             return false;
         };
-        self.bindings
+        self.bindings.iter().any(|b| match &b.host {
+            HostSpec::Exact(value) => value == &host,
+            HostSpec::Wildcard { .. } => wildcard_label(&b.host, &host).is_some(),
+            HostSpec::Any => false,
+        })
+    }
+
+    /// 主机命中的租户绑定与租户 handle（通配主机从子域 label 推导，自定义域取绑定显式 handle）。
+    fn tenant_binding_for_host(&self, host_lower: &str) -> Option<(&Binding, String)> {
+        let exact: Vec<&Binding> = self
+            .bindings
             .iter()
-            .any(|b| matches!(&b.host, HostSpec::Exact(value) if value == &host))
+            .filter(|b| matches!(&b.host, HostSpec::Exact(value) if value == host_lower))
+            .collect();
+        if !exact.is_empty() {
+            return exact.into_iter().find_map(|binding| {
+                binding
+                    .handle
+                    .clone()
+                    .map(|handle| (binding, handle.to_ascii_lowercase()))
+            });
+        }
+        self.bindings.iter().find_map(|binding| {
+            if !matches!(binding.host, HostSpec::Wildcard { .. }) {
+                return None;
+            }
+            let label = wildcard_label(&binding.host, host_lower)?;
+            let lower = label.to_ascii_lowercase();
+            valid_tenant_label(&lower).then_some((binding, lower))
+        })
+    }
+
+    fn host_matches_tenant_binding(&self, host_lower: &str) -> bool {
+        let exact: Vec<&Binding> = self
+            .bindings
+            .iter()
+            .filter(|b| matches!(&b.host, HostSpec::Exact(value) if value == host_lower))
+            .collect();
+        if !exact.is_empty() {
+            return exact.iter().any(|binding| binding.handle.is_some());
+        }
+        self.bindings.iter().any(|b| {
+            matches!(b.host, HostSpec::Wildcard { .. })
+                && wildcard_label(&b.host, host_lower).is_some()
+        })
+    }
+
+    /// 当前请求主机是租户主机（通配子域或其上配置的合法自定义域）。
+    pub fn is_tenant_host(&self, host_header: Option<&str>) -> bool {
+        let Some(host) = host_header.map(|value| value.trim().to_ascii_lowercase()) else {
+            return false;
+        };
+        self.tenant_binding_for_host(&host).is_some()
+    }
+
+    /// 请求主机的租户 handle（非租户主机 / 保留字 / 非法 handle 返回 `None`）。
+    pub fn tenant_handle_for_host(&self, host_header: Option<&str>) -> Option<String> {
+        let host = host_header?.trim().to_ascii_lowercase();
+        self.tenant_binding_for_host(&host)
+            .map(|(_, handle)| handle)
+    }
+
+    /// 某 handle 的租户规范入口（自定义域优先于通配子域；无租户映射返回 `None` 回退旧 `space` 绑定）。
+    fn tenant_space_url(&self, scheme: &str, handle: &str, feed: bool) -> Option<String> {
+        let lower = handle.to_ascii_lowercase();
+        let suffix = if feed { "/feed.xml" } else { "/" };
+        if let Some(binding) = self
+            .bindings
+            .iter()
+            .find(|b| b.handle.as_deref() == Some(lower.as_str()))
+        {
+            if let HostSpec::Exact(host) = &binding.host {
+                return Some(format!("{scheme}://{host}{suffix}"));
+            }
+        }
+        if valid_tenant_label(&lower) {
+            if let Some(binding) = self
+                .bindings
+                .iter()
+                .find(|b| matches!(b.host, HostSpec::Wildcard { .. }))
+            {
+                if let HostSpec::Wildcard { base_authority, .. } = &binding.host {
+                    return Some(format!("{scheme}://{lower}.{base_authority}{suffix}"));
+                }
+            }
+        }
+        None
+    }
+
+    /// 旧 handle 跳转目标：租户主机规范入口（或旧 `space` 绑定语义；租户主机上不回相对路径）。
+    pub fn space_redirect_url(
+        &self,
+        scheme: &str,
+        request_host: Option<&str>,
+        handle: &str,
+        feed: bool,
+    ) -> String {
+        let native = if feed {
+            format!("/space/{handle}/feed.xml")
+        } else {
+            format!("/space/{handle}")
+        };
+        if let Some(url) = self.tenant_space_url(scheme, handle, feed) {
+            return url;
+        }
+        if self.is_tenant_host(request_host)
+            || request_host
+                .map(|host| host.trim().to_ascii_lowercase())
+                .is_some_and(|host| self.host_matches_tenant_binding(&host))
+        {
+            return self.canonical_url(scheme, request_host, Surface::Space, &native);
+        }
+        self.local_location(scheme, request_host, Surface::Space, &native)
     }
 
     /// 规范主域名来源（如 `http://example.com`）；无 `primaryHost` 且无精确绑定时退回请求主机。
@@ -534,6 +766,9 @@ impl RoutingTable {
         let binding = self.canonical_binding(surface)?;
         match &binding.host {
             HostSpec::Exact(host) => Some(format!("{scheme}://{host}")),
+            HostSpec::Wildcard { base_authority, .. } => {
+                Some(format!("{scheme}://{base_authority}"))
+            }
             HostSpec::Any => self.primary_origin(scheme, request_host),
         }
     }
@@ -547,6 +782,13 @@ impl RoutingTable {
         native_path_and_query: &str,
     ) -> String {
         let (path, query) = split_query(native_path_and_query);
+        if surface == Surface::Space {
+            if let Some((handle, feed)) = parse_space_native_path(path) {
+                if let Some(url) = self.tenant_space_url(scheme, handle, feed) {
+                    return format!("{url}{query}");
+                }
+            }
+        }
         let Some(binding) = self.canonical_binding(surface) else {
             return format!("{path}{query}");
         };
@@ -567,10 +809,27 @@ impl RoutingTable {
         native_path: &str,
     ) -> String {
         let host = request_host.map(|value| value.trim().to_ascii_lowercase());
+        if surface == Surface::Space
+            && host
+                .as_deref()
+                .is_some_and(|value| self.host_matches_tenant_binding(value))
+        {
+            if let Some((handle, feed)) = parse_space_native_path(native_path) {
+                if self.tenant_handle_for_host(host.as_deref()) == Some(handle.to_ascii_lowercase())
+                {
+                    return if feed {
+                        "/feed.xml".to_string()
+                    } else {
+                        "/".to_string()
+                    };
+                }
+                return self.space_redirect_url(scheme, host.as_deref(), handle, feed);
+            }
+        }
         let bindings = self.host_bindings(host.as_deref());
         if let Some(binding) = bindings
             .iter()
-            .find(|b| b.surface == surface && b.canonical)
+            .find(|b| b.surface == surface && b.canonical && !b.is_tenant())
         {
             return external_path(binding, native_path);
         }
@@ -598,6 +857,12 @@ impl RoutingTable {
         let secondary = host
             .as_deref()
             .is_some_and(|value| self.is_secondary_host(Some(value)));
+        let tenant_match = host
+            .as_deref()
+            .and_then(|value| self.tenant_binding_for_host(value));
+        let tenant_host = host
+            .as_deref()
+            .is_some_and(|value| self.host_matches_tenant_binding(value));
         let read_only = matches!(*method, Method::GET | Method::HEAD);
         // 主机间登录交接的显式最小路径（仅两条精确 API 路径的 POST）：所有绑定主机都开放，
         // 作为主机级认证设施不归属某个业务面，也不放宽其它 `/api/*`；别名主机（无 canonical 绑定）仍拒绝写入。
@@ -662,6 +927,17 @@ impl RoutingTable {
         //（例如 `example.test/studio` → `studio.example.test/`、`example.test/console` → `admin.example.test/`）。
         let primary_host = !secondary || host.as_deref() == self.primary_authority.as_deref();
         if primary_host {
+            // 主域名上的空间只读路径若已有租户规范入口（自定义域优先于 `{handle}.<base>`），直接跳到租户主机。
+            if read_only {
+                if let Some((handle, feed)) = parse_space_native_path(path) {
+                    if let Some(url) = self.tenant_space_url(scheme, handle, feed) {
+                        return HostAction::Redirect {
+                            location: format!("{url}{query_suffix}"),
+                            status: self.alias_status,
+                        };
+                    }
+                }
+            }
             if let Some(action) = self.redirect_native_surface_path(
                 scheme,
                 host.as_deref(),
@@ -671,6 +947,35 @@ impl RoutingTable {
             ) {
                 return action;
             }
+        }
+        // 租户主机（通配 `{handle}.<base>` 或自定义域）：只提供该 handle 的只读空间根入口与作者 feed，
+        // 其余只读路径回主域名同路径、写请求 405、接口 404；保留字/非法 handle 一律 404。
+        if tenant_host {
+            let Some((_, handle)) = tenant_match else {
+                return HostAction::Reject {
+                    status: StatusCode::NOT_FOUND,
+                    code: "http.not-found",
+                    message: "该主机未绑定有效的租户空间",
+                };
+            };
+            if path == "/" {
+                return HostAction::Continue {
+                    rewritten_path: Some(format!("/space/{handle}")),
+                };
+            }
+            if path == "/feed.xml" {
+                return HostAction::Continue {
+                    rewritten_path: Some(format!("/space/{handle}/feed.xml")),
+                };
+            }
+            if !read_only {
+                return HostAction::Reject {
+                    status: StatusCode::METHOD_NOT_ALLOWED,
+                    code: "http.method-not-allowed",
+                    message: "该主机上的租户空间仅支持只读访问",
+                };
+            }
+            return self.redirect_to_primary(scheme, host.as_deref(), path, &query_suffix);
         }
         // 页面路径：在主机可用绑定里取最长挂载前缀命中者。
         let mut best: Option<(&Binding, String)> = None;
@@ -747,7 +1052,7 @@ impl RoutingTable {
     fn canonical_binding(&self, surface: Surface) -> Option<&Binding> {
         self.bindings
             .iter()
-            .find(|binding| binding.surface == surface && binding.canonical)
+            .find(|binding| binding.surface == surface && binding.canonical && !binding.is_tenant())
     }
 
     /// 主域名（`*` 绑定）上，某业务面的原生页面路径在该宿主没有绑定、且该业务面在另一台精确主机上有
@@ -807,6 +1112,17 @@ impl RoutingTable {
             if !exact.is_empty() {
                 return exact;
             }
+            let wildcard: Vec<&Binding> = self
+                .bindings
+                .iter()
+                .filter(|b| {
+                    matches!(b.host, HostSpec::Wildcard { .. })
+                        && wildcard_label(&b.host, host).is_some()
+                })
+                .collect();
+            if !wildcard.is_empty() {
+                return wildcard;
+            }
         }
         self.bindings
             .iter()
@@ -840,6 +1156,9 @@ impl RoutingTable {
     ) -> HostAction {
         let origin = match &target.host {
             HostSpec::Exact(host) => format!("{scheme}://{host}"),
+            HostSpec::Wildcard { base_authority, .. } => {
+                format!("{scheme}://{base_authority}")
+            }
             HostSpec::Any => self
                 .primary_origin(scheme, request_host)
                 .unwrap_or_default(),
@@ -869,8 +1188,83 @@ fn default_path_bindings(scope: SessionScope) -> Vec<Binding> {
         surface,
         canonical: true,
         session_scope: scope,
+        handle: None,
     })
     .collect()
+}
+
+/// 通配主机匹配：`host_lower` 必须形如 `label.<base_authority>`（单段合法 DNS label，含保留字），
+/// 返回该 label 切片；不含点号或多级子域不匹配。
+fn wildcard_label<'a>(host: &HostSpec, host_lower: &'a str) -> Option<&'a str> {
+    let HostSpec::Wildcard { base_authority, .. } = host else {
+        return None;
+    };
+    let suffix = format!(".{base_authority}");
+    let label = host_lower.strip_suffix(&suffix)?;
+    if !valid_dns_label(label) {
+        return None;
+    }
+    Some(label)
+}
+
+fn valid_dns_label(label: &str) -> bool {
+    if label.is_empty() || label.len() > 63 {
+        return false;
+    }
+    let bytes = label.as_bytes();
+    if !bytes[0].is_ascii_alphanumeric() || !bytes[bytes.len() - 1].is_ascii_alphanumeric() {
+        return false;
+    }
+    bytes
+        .iter()
+        .all(|byte| byte.is_ascii_alphanumeric() || *byte == b'-')
+}
+
+fn is_reserved_tenant_label(label: &str) -> bool {
+    RESERVED_TENANT_LABELS.contains(&label)
+}
+
+/// 租户子域 label 规则：3–32 位小写 DNS label（字母/数字/连字符、首尾字母数字），且不是保留字。
+fn valid_tenant_label(label: &str) -> bool {
+    (MIN_HANDLE_LEN..=MAX_HANDLE_LEN).contains(&label.len())
+        && valid_dns_label(label)
+        && !is_reserved_tenant_label(label)
+}
+
+/// 自定义域绑定的 handle 校验：3–32 位小写公开 handle（字母/数字/`-`/`_`，首尾字母数字），非保留字。
+fn normalize_custom_handle(raw: &str) -> Result<String, String> {
+    let lower = raw.trim().to_ascii_lowercase();
+    let len = lower.len();
+    if !(MIN_HANDLE_LEN..=MAX_HANDLE_LEN).contains(&len) {
+        return Err("handle 需为 3–32 位小写字母、数字、- 或 _".to_string());
+    }
+    let bytes = lower.as_bytes();
+    if !bytes.iter().all(|byte| {
+        byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(*byte, b'-' | b'_')
+    }) || !bytes[0].is_ascii_alphanumeric()
+        || !bytes[bytes.len() - 1].is_ascii_alphanumeric()
+    {
+        return Err("handle 只能包含小写字母、数字、- 或 _，且以字母或数字开头结尾".to_string());
+    }
+    if RESERVED_TENANT_LABELS.contains(&lower.as_str())
+        || RESERVED_SEGMENTS.contains(&lower.as_str())
+    {
+        return Err(format!("handle「{lower}」是保留名，不能绑定自定义域"));
+    }
+    Ok(lower)
+}
+
+/// 原生空间路径 `/space/{handle}` 或 `/space/{handle}/feed.xml` → `(handle, is_feed)`。
+fn parse_space_native_path(path: &str) -> Option<(&str, bool)> {
+    let rest = path.strip_prefix("/space/")?;
+    if rest.is_empty() {
+        return None;
+    }
+    match rest.split_once('/') {
+        None => Some((rest, false)),
+        Some((handle, "feed.xml")) if !handle.is_empty() => Some((handle, true)),
+        _ => None,
+    }
 }
 
 fn split_query(path_and_query: &str) -> (&str, String) {
@@ -1135,6 +1529,9 @@ struct BindingFile {
     frontend: Option<String>,
     #[serde(default)]
     session_scope: Option<String>,
+    /// 自定义域绑定的租户公开 handle（仅精确主机 + `space` 只读面 + 根挂载）。
+    #[serde(default)]
+    handle: Option<String>,
 }
 
 fn default_path_prefix() -> String {
@@ -1192,14 +1589,28 @@ impl RoutesFile {
             let host_raw = raw.host.trim();
             let host = if host_raw == "*" {
                 HostSpec::Any
+            } else if let Some(rest) = host_raw.strip_prefix("*.") {
+                let (base_authority, base_host) = parse_host_authority(rest)
+                    .map_err(|e| format!("绑定「{id}」的通配主机「{host_raw}」不合法：{e}"))?;
+                HostSpec::Wildcard {
+                    base_authority,
+                    base_host,
+                }
             } else if host_raw.starts_with('*') {
                 return Err(format!(
-                    "绑定「{id}」的主机「{host_raw}」：通配主机绑定（*.domain 或子域 handle.domain）暂不支持"
+                    "绑定「{id}」的主机「{host_raw}」不合法：通配主机只能写 *.domain[:端口]"
                 ));
             } else {
                 let (authority, _) = parse_host_authority(host_raw)
                     .map_err(|e| format!("绑定「{id}」的主机「{host_raw}」不合法：{e}"))?;
                 HostSpec::Exact(authority)
+            };
+            let handle = match raw.handle.as_deref() {
+                Some(raw_handle) => Some(
+                    normalize_custom_handle(raw_handle)
+                        .map_err(|e| format!("绑定「{id}」：{e}"))?,
+                ),
+                None => None,
             };
             let path_prefix =
                 validate_path_prefix(&raw.path_prefix).map_err(|e| format!("绑定「{id}」：{e}"))?;
@@ -1227,6 +1638,28 @@ impl RoutesFile {
                     ))
                 }
             };
+            if matches!(host, HostSpec::Wildcard { .. }) {
+                if surface != Surface::Space || path_prefix != "/" || !raw.canonical {
+                    return Err(format!(
+                        "绑定「{id}」的通配主机只能绑定 surface=space、pathPrefix=/、canonical=true（租户只读空间）"
+                    ));
+                }
+                if handle.is_some() {
+                    return Err(format!(
+                        "绑定「{id}」的通配主机不能声明 handle（租户 handle 由子域 label 推导）"
+                    ));
+                }
+            }
+            if handle.is_some()
+                && (!matches!(host, HostSpec::Exact(_))
+                    || surface != Surface::Space
+                    || path_prefix != "/"
+                    || !raw.canonical)
+            {
+                return Err(format!(
+                    "绑定「{id}」的自定义域（handle）只能用于精确主机 + surface=space + pathPrefix=/ + canonical=true"
+                ));
+            }
             if !seen_mounts.insert((host.clone(), path_prefix.clone())) {
                 return Err(format!(
                     "绑定「{id}」的挂载点（host={} pathPrefix={path_prefix}）与其它绑定重复",
@@ -1240,13 +1673,45 @@ impl RoutesFile {
                 surface,
                 canonical: raw.canonical,
                 session_scope,
+                handle,
             });
         }
-        // 每个业务面需要且只能有一个 canonical 绑定（规范地址生成与跳转目标都依赖它）。
+        if bindings
+            .iter()
+            .filter(|b| matches!(b.host, HostSpec::Wildcard { .. }))
+            .count()
+            > 1
+        {
+            return Err("当前每张绑定表最多支持一条通配主机绑定（*.domain）".to_string());
+        }
+        let mut custom_handles = BTreeSet::new();
+        for binding in &bindings {
+            if let Some(handle) = &binding.handle {
+                if !custom_handles.insert(handle.clone()) {
+                    return Err(format!(
+                        "绑定「{}」的自定义域 handle「{handle}」重复（每个 handle 只允许一个自定义域）",
+                        binding.id
+                    ));
+                }
+                if let HostSpec::Exact(host) = &binding.host {
+                    let same_host = bindings
+                        .iter()
+                        .filter(|b| matches!(&b.host, HostSpec::Exact(value) if value == host))
+                        .count();
+                    if same_host != 1 {
+                        return Err(format!(
+                            "绑定「{}」的自定义域主机 {host} 不能与其它绑定共享主机",
+                            binding.id
+                        ));
+                    }
+                }
+            }
+        }
+        // 每个业务面需要且只能有一个站点级 canonical 绑定（租户主机映射不计入；规范地址与跳转目标依赖它）。
         for surface in Surface::ALL {
             let count = bindings
                 .iter()
-                .filter(|b| b.surface == surface && b.canonical)
+                .filter(|b| b.surface == surface && b.canonical && !b.is_tenant())
                 .count();
             if count != 1 {
                 return Err(format!(
@@ -1260,17 +1725,67 @@ impl RoutesFile {
             .find(|b| b.surface == Surface::PublicSite && b.canonical)
             .and_then(|b| match &b.host {
                 HostSpec::Exact(host) => Some(host.clone()),
-                HostSpec::Any => None,
+                HostSpec::Any | HostSpec::Wildcard { .. } => None,
             });
         let primary_authority = primary_host_field.or(primary_from_bindings);
         let has_exact = bindings
             .iter()
             .any(|b| matches!(b.host, HostSpec::Exact(_)));
-        if has_exact && primary_authority.is_none() {
+        let has_tenant = bindings.iter().any(Binding::is_tenant);
+        if (has_exact || has_tenant) && primary_authority.is_none() {
             return Err(
-                "存在精确主机绑定时必须声明规范主域名（primaryHost 或 public-site 的精确主机绑定）"
+                "存在精确主机或租户主机绑定时必须声明规范主域名（primaryHost 或 public-site 的精确主机绑定）"
                     .to_string(),
             );
+        }
+        if let Some(primary) = primary_authority.as_deref() {
+            let (_, primary_host) = parse_host_authority(primary)?;
+            let primary_port = primary
+                .strip_prefix(&primary_host)
+                .unwrap_or("")
+                .to_string();
+            for binding in &bindings {
+                if let HostSpec::Wildcard {
+                    base_authority,
+                    base_host,
+                } = &binding.host
+                {
+                    let base_port = base_authority.strip_prefix(base_host).unwrap_or("");
+                    if base_port != primary_port {
+                        return Err(format!(
+                            "绑定「{}」的通配主机 {base_authority} 端口须与规范主域名一致",
+                            binding.id
+                        ));
+                    }
+                    if base_host != &primary_host
+                        && !base_host.ends_with(&format!(".{primary_host}"))
+                    {
+                        return Err(format!(
+                            "绑定「{}」的通配主机 {base_authority} 必须在规范主域名 {primary_host} 之下",
+                            binding.id
+                        ));
+                    }
+                }
+                if binding.handle.is_some() {
+                    if let HostSpec::Exact(host) = &binding.host {
+                        if host == primary {
+                            return Err(format!(
+                                "绑定「{}」的自定义域主机 {host} 不能与规范主域名相同",
+                                binding.id
+                            ));
+                        }
+                        let (_, host_only) = parse_host_authority(host)?;
+                        if let Some(label) = host_only.strip_suffix(&format!(".{primary_host}")) {
+                            if !label.contains('.') && is_reserved_tenant_label(label) {
+                                return Err(format!(
+                                    "绑定「{}」的自定义域主机 {host} 与保留子域名 {label} 冲突",
+                                    binding.id
+                                ));
+                            }
+                        }
+                    }
+                }
+            }
         }
         let shared_parent = bindings
             .iter()
@@ -1311,6 +1826,7 @@ fn host_label(host: &HostSpec) -> String {
     match host {
         HostSpec::Any => "*".to_string(),
         HostSpec::Exact(value) => value.clone(),
+        HostSpec::Wildcard { base_authority, .. } => format!("*.{base_authority}"),
     }
 }
 
@@ -1676,10 +2192,12 @@ mod tests {
         assert_eq!(table.cookie_domain(), Some("example.com"));
         assert!(table.allows_host("space.example.com:4318"));
         assert!(table.allows_host("studio.example.com:4318"));
+        assert!(table.allows_host("alice.example.com:4318"));
         assert!(table.allows_host("example.com:4318"));
         assert!(!table.allows_host("space.example.com"));
+        assert!(!table.allows_host("a.b.example.com:4318"));
 
-        // 主域名规范跳转（302 no-store 由 web 层按 FOUND 生成）。
+        // 主域名规范跳转：空间路径按租户子域规范入口直跳（302 no-store 由 web 层按 FOUND 生成）。
         assert_eq!(
             table.resolve(
                 "https",
@@ -1687,7 +2205,7 @@ mod tests {
                 &Method::GET,
                 "/space/alice"
             ),
-            redirect("https://space.example.com:4318/alice")
+            redirect("https://alice.example.com:4318/")
         );
         assert_eq!(
             table.resolve(
@@ -1696,7 +2214,7 @@ mod tests {
                 &Method::GET,
                 "/space/alice?page=2"
             ),
-            redirect("https://space.example.com:4318/alice?page=2")
+            redirect("https://alice.example.com:4318/?page=2")
         );
         assert_eq!(
             table.resolve(
@@ -1705,7 +2223,7 @@ mod tests {
                 &Method::HEAD,
                 "/space/alice/feed.xml"
             ),
-            redirect("http://space.example.com:4318/alice/feed.xml")
+            redirect("http://alice.example.com:4318/feed.xml")
         );
         assert_eq!(
             table.resolve("https", Some("example.com:4318"), &Method::GET, "/studio"),
@@ -1742,7 +2260,7 @@ mod tests {
             );
         }
 
-        // 规范地址：空间与作者订阅源在子域名，站点与内容在主域名。
+        // 规范地址：租户空间与作者订阅源在 `{handle}.<base>` 租户主机，站点与内容在主域名。
         assert_eq!(
             table.canonical_url(
                 "http",
@@ -1750,7 +2268,7 @@ mod tests {
                 Surface::Space,
                 "/space/alice"
             ),
-            "http://space.example.com:4318/alice"
+            "http://alice.example.com:4318/"
         );
         assert_eq!(
             table.canonical_url(
@@ -1759,7 +2277,7 @@ mod tests {
                 Surface::Space,
                 "/space/alice/feed.xml"
             ),
-            "http://space.example.com:4318/alice/feed.xml"
+            "http://alice.example.com:4318/feed.xml"
         );
         assert_eq!(
             table.canonical_url(
@@ -1774,7 +2292,7 @@ mod tests {
             table.canonical_url("http", Some("example.com:4318"), Surface::Studio, "/studio"),
             "http://studio.example.com:4318/"
         );
-        // 旧 handle 跳转留在当前主机：空间主机 → 相对路径；主域名 → `/space/...`。
+        // 旧 handle 跳转：空间主机 → 相对路径；主域名 / 租户主机 → 租户规范入口。
         assert_eq!(
             table.local_location(
                 "http",
@@ -1784,8 +2302,6 @@ mod tests {
             ),
             "/new"
         );
-        // 主域名上的 `space` 路径绑定是非 canonical 的（规范入口在 `space.<base>`），
-        // 因此主域名上没有可用的站内相对跳转，退回规范绝对地址（直接一跳）。
         assert_eq!(
             table.local_location(
                 "http",
@@ -1793,7 +2309,11 @@ mod tests {
                 Surface::Space,
                 "/space/new"
             ),
-            "http://space.example.com:4318/new"
+            "http://new.example.com:4318/"
+        );
+        assert_eq!(
+            table.space_redirect_url("http", Some("alice.example.com:4318"), "new", false),
+            "http://new.example.com:4318/"
         );
     }
 
@@ -2338,6 +2858,275 @@ mod tests {
     }
 
     #[test]
+    fn tenant_wildcard_and_custom_domain_routing_and_canonical_urls() {
+        let raw = r#"{
+          "schema": 1,
+          "primaryHost": "example.test",
+          "bindings": [
+            { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
+            { "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" },
+            { "id": "studio", "host": "studio.example.test", "pathPrefix": "/", "surface": "studio" },
+            { "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" },
+            { "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" },
+            { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" },
+            { "id": "tenants", "host": "*.example.test", "pathPrefix": "/", "surface": "space" },
+            { "id": "alice-custom", "host": "alice.example.org", "pathPrefix": "/", "surface": "space", "handle": "Alice" }
+          ]
+        }"#;
+        let table = table_from(raw);
+        assert_eq!(table.cookie_domain(), None);
+        assert!(table.allows_host("alice.example.test"));
+        assert!(table.allows_host("www.example.test"));
+        assert!(table.allows_host("alice.example.org"));
+        assert!(!table.allows_host("evil.org"));
+        assert!(!table.allows_host("a.b.example.test"));
+        assert!(table.is_tenant_host(Some("alice.example.test")));
+        assert!(table.is_tenant_host(Some("alice.example.org")));
+        assert!(!table.is_tenant_host(Some("studio.example.test")));
+        assert_eq!(
+            table
+                .tenant_handle_for_host(Some("Alice.Example.Test"))
+                .as_deref(),
+            Some("alice")
+        );
+        assert_eq!(
+            table
+                .tenant_handle_for_host(Some("alice.example.org"))
+                .as_deref(),
+            Some("alice")
+        );
+        assert_eq!(table.tenant_handle_for_host(Some("www.example.test")), None);
+
+        // 通配租户主机：根与作者 feed 改写为只读空间；其余只读路径回主域名；写 405；接口 404。
+        let tenant = Some("bob.example.test");
+        assert_eq!(
+            table.resolve("http", tenant, &Method::GET, "/"),
+            rewrite("/space/bob")
+        );
+        assert_eq!(
+            table.resolve("http", tenant, &Method::HEAD, "/feed.xml"),
+            rewrite("/space/bob/feed.xml")
+        );
+        assert_eq!(
+            table.resolve("http", tenant, &Method::GET, "/space/bob"),
+            redirect("http://example.test/space/bob")
+        );
+        assert_eq!(
+            table.resolve("http", tenant, &Method::GET, "/c/post/hello?a=1"),
+            redirect("http://example.test/c/post/hello?a=1")
+        );
+        assert!(reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "http.method-not-allowed"
+        )(table.resolve("http", tenant, &Method::POST, "/")));
+        assert!(reject(StatusCode::NOT_FOUND, "http.not-found")(
+            table.resolve("http", tenant, &Method::GET, "/api/studio/content")
+        ));
+        assert!(reject(StatusCode::NOT_FOUND, "http.not-found")(
+            table.resolve("http", tenant, &Method::GET, "/api/auth/me")
+        ));
+        // 显式最小交接路径仍在所有绑定主机可用。
+        assert_eq!(
+            table.resolve("http", tenant, &Method::POST, "/api/auth/handoff"),
+            pass()
+        );
+        assert_eq!(
+            table.resolve("http", tenant, &Method::GET, "/assets/app.css"),
+            pass()
+        );
+        assert_eq!(
+            table.resolve("http", tenant, &Method::GET, "/media/deadbeef"),
+            pass()
+        );
+        // 保留字 / 非法 handle 子域拒绝 404（不当作租户空间，也不回退 * 全量路由）。
+        for blocked in ["www.example.test", "admin.example.test", "ab.example.test"] {
+            assert!(
+                reject(StatusCode::NOT_FOUND, "http.not-found")(table.resolve(
+                    "http",
+                    Some(blocked),
+                    &Method::GET,
+                    "/"
+                )),
+                "{blocked}"
+            );
+        }
+        // 精确主机绑定优先于通配：studio 仍是 studio 面，不当作租户。
+        assert_eq!(
+            table.resolve("http", Some("studio.example.test"), &Method::GET, "/"),
+            rewrite("/studio")
+        );
+        assert_eq!(
+            table.resolve(
+                "http",
+                Some("studio.example.test"),
+                &Method::GET,
+                "/api/auth/me"
+            ),
+            pass()
+        );
+
+        // 自定义域主机：同一租户只读语义，精确主机绑定。
+        let custom = Some("alice.example.org");
+        assert_eq!(
+            table.resolve("http", custom, &Method::GET, "/"),
+            rewrite("/space/alice")
+        );
+        assert_eq!(
+            table.resolve("http", custom, &Method::GET, "/feed.xml"),
+            rewrite("/space/alice/feed.xml")
+        );
+        assert!(reject(
+            StatusCode::METHOD_NOT_ALLOWED,
+            "http.method-not-allowed"
+        )(table.resolve("http", custom, &Method::POST, "/")));
+        assert_eq!(
+            table.resolve("http", custom, &Method::GET, "/login"),
+            redirect("http://example.test/login")
+        );
+
+        // 主域名空间路径直达租户规范入口（自定义域优先于通配子域）。
+        assert_eq!(
+            table.resolve("http", Some("example.test"), &Method::GET, "/space/alice"),
+            redirect("http://alice.example.org/")
+        );
+        assert_eq!(
+            table.resolve(
+                "http",
+                Some("example.test"),
+                &Method::GET,
+                "/space/alice/feed.xml"
+            ),
+            redirect("http://alice.example.org/feed.xml")
+        );
+        assert_eq!(
+            table.resolve("http", Some("example.test"), &Method::GET, "/space/bob"),
+            redirect("http://bob.example.test/")
+        );
+
+        // 规范地址：自定义域优先，其次 `{handle}.<base>`，站点内容仍在主域名。
+        assert_eq!(
+            table.canonical_url(
+                "https",
+                Some("example.test"),
+                Surface::Space,
+                "/space/alice"
+            ),
+            "https://alice.example.org/"
+        );
+        assert_eq!(
+            table.canonical_url(
+                "https",
+                Some("example.test"),
+                Surface::Space,
+                "/space/bob/feed.xml"
+            ),
+            "https://bob.example.test/feed.xml"
+        );
+        assert_eq!(
+            table.canonical_url(
+                "https",
+                Some("example.test"),
+                Surface::PublicSite,
+                "/c/post/hello"
+            ),
+            "https://example.test/c/post/hello"
+        );
+        // 旧 handle 跳转：租户主机与旧主机都指向当前 handle 的租户规范入口。
+        assert_eq!(
+            table.space_redirect_url("http", Some("old.example.test"), "bob", false),
+            "http://bob.example.test/"
+        );
+        assert_eq!(
+            table.space_redirect_url("http", Some("old.example.test"), "alice", true),
+            "http://alice.example.org/feed.xml"
+        );
+
+        // 危险变更：新增/移除租户主机或自定义域映射都需要二次确认。
+        let without_tenant = r#"{
+          "primaryHost": "example.test",
+          "bindings": [
+            { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
+            { "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" },
+            { "id": "studio", "host": "studio.example.test", "pathPrefix": "/", "surface": "studio" },
+            { "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" },
+            { "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" },
+            { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" }
+          ]
+        }"#;
+        let plain = table_from(without_tenant);
+        let added = plain.dangerous_changes(&table);
+        assert!(added.contains(&"tenant-domain"), "{added:?}");
+        let removed = table.dangerous_changes(&plain);
+        assert!(removed.contains(&"tenant-domain"), "{removed:?}");
+    }
+
+    #[test]
+    fn tenant_binding_config_validation_fails_closed() {
+        let base_prefix = r#"
+          { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
+          { "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" },
+          { "id": "studio", "host": "studio.example.test", "pathPrefix": "/", "surface": "studio" },
+          { "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" },
+          { "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" },
+          { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" }
+        "#;
+        let invalid_tables = [
+            // 通配主机只能绑定只读 space 面、根挂载、canonical=true，且不能声明 handle。
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t","host":"*.example.test","pathPrefix":"/","surface":"studio" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t","host":"*.example.test","pathPrefix":"/t","surface":"space" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t","host":"*.example.test","pathPrefix":"/","surface":"space","canonical":false }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t","host":"*.example.test","pathPrefix":"/","surface":"space","handle":"alice" }} ] }}"#
+            ),
+            // 通配 base 必须在规范主域名之下且端口一致。
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t","host":"*.other.test","pathPrefix":"/","surface":"space" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t","host":"*.example.test:4318","pathPrefix":"/","surface":"space" }} ] }}"#
+            ),
+            // 每张表最多一条通配绑定。
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"t1","host":"*.example.test","pathPrefix":"/","surface":"space" }}, {{ "id":"t2","host":"*.sites.example.test","pathPrefix":"/","surface":"space" }} ] }}"#
+            ),
+            // 自定义域：handle 格式/保留字/重复、不能与主域名相同、不能与其它绑定共享主机、不能非 canonical。
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c","host":"alice.example.org","pathPrefix":"/","surface":"space","handle":"ab" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c","host":"alice.example.org","pathPrefix":"/","surface":"space","handle":"Admin" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c1","host":"a.example.org","pathPrefix":"/","surface":"space","handle":"alice" }}, {{ "id":"c2","host":"b.example.org","pathPrefix":"/","surface":"space","handle":"alice" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c","host":"example.test","pathPrefix":"/","surface":"space","handle":"alice" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c","host":"studio.example.test","pathPrefix":"/","surface":"space","handle":"alice" }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c","host":"alice.example.org","pathPrefix":"/","surface":"space","handle":"alice","canonical":false }} ] }}"#
+            ),
+            format!(
+                r#"{{ "primaryHost":"example.test","bindings":[ {base_prefix}, {{ "id":"c","host":"www.example.test","pathPrefix":"/","surface":"space","handle":"alice" }} ] }}"#
+            ),
+        ];
+        for raw in invalid_tables {
+            assert!(
+                RoutingTable::from_json(&raw).is_err(),
+                "应拒绝非法租户/自定义域配置：{raw}"
+            );
+        }
+    }
+
+    #[test]
     fn invalid_route_configs_fail_closed() {
         let base_bindings = r#"
           { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
@@ -2453,7 +3242,7 @@ mod tests {
         assert_eq!(table.cookie_domain(), Some("example.com"));
         assert_eq!(
             table.canonical_url("http", None, Surface::Space, "/space/alice"),
-            "http://space.example.com:4318/alice"
+            "http://alice.example.com:4318/"
         );
     }
 

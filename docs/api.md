@@ -76,7 +76,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 ### 2.1 路由绑定表（`config/routes.json`，后置配置）
 
 安装后由运维在站点 `config/routes.json` 写入（或由控制台写入，热加载、无需重启）；未配置时使用内置默认绑定，等价于上表的纯路径模型。
-**一台后端、多个主机/路径入口绑定不同业务面与前端**：每条绑定 `{ id, host, pathPrefix, surface, canonical?, frontend?, sessionScope? }` 把 `(host, pathPrefix)` 挂载点映射到 `surface`（`public-site` / `space` / `studio` / `account` / `workspace` / `console`）。顶层可写 `schema`（必须 `1`）、`primaryHost`（规范主域名）、`aliasRedirect`（`temporary` 默认 → `302` + `no-store`；`permanent` → `301`）。
+**一台后端、多个主机/路径入口绑定不同业务面与前端**：每条绑定 `{ id, host, pathPrefix, surface, canonical?, frontend?, sessionScope?, handle? }` 把 `(host, pathPrefix)` 挂载点映射到 `surface`（`public-site` / `space` / `studio` / `account` / `workspace` / `console`）。顶层可写 `schema`（必须 `1`）、`primaryHost`（规范主域名）、`aliasRedirect`（`temporary` 默认 → `302` + `no-store`；`permanent` → `301`）。`host` 可为 `*`、精确主机或通配租户主机 `*.domain[:端口]`（仅 `surface=space`、`pathPrefix=/`、`canonical=true`，每表最多一条）；`handle` 只用于精确主机自定义域（`surface=space`、`pathPrefix=/`、`canonical=true`），详见 [tenant-hosts.md](tenant-hosts.md)。
 
 ```json
 {
@@ -88,7 +88,9 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
     { "id": "studio",  "host": "studio.example.com","pathPrefix": "/",         "surface": "studio" },
     { "id": "account", "host": "example.com",       "pathPrefix": "/account",  "surface": "account" },
     { "id": "workspace","host": "example.com",      "pathPrefix": "/workspace","surface": "workspace" },
-    { "id": "console", "host": "example.com",       "pathPrefix": "/console",  "surface": "console" }
+    { "id": "console", "host": "example.com",       "pathPrefix": "/console",  "surface": "console" },
+    { "id": "tenants", "host": "*.example.com",     "pathPrefix": "/",         "surface": "space" },
+    { "id": "shop",    "host": "shop.example.org",  "pathPrefix": "/",         "surface": "space", "handle": "alice" }
   ]
 }
 ```
@@ -98,7 +100,9 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | 默认/未配置 | 上表全部路径 | 直通（`*` 绑定、全部 canonical、Cookie 主机绑定） |
 | 主域名（已把业务面绑定到精确主机） | `GET/HEAD /space/{handle}`（及 `/feed.xml`）、`/studio`、`/console` 等 | `302`（或 `aliasRedirect: permanent` 时 `301`）→ 对应业务面 canonical 绑定的绝对地址（挂载前缀替换原生基路径） |
 | 主域名（路径模型） | `/space/{handle}`、`/studio`、`/workspace` 等 | 命中该主机上对应原生前缀绑定，直通 |
-| 精确主机（如 `space.example.com`） | `GET/HEAD /{handle}`、`/{handle}/feed.xml` | 改写为 `/space/{handle}`（旧 handle 留当前主机 `302` → `/{current}`）；根 `/` → 主域名 `/`；其余 GET/HEAD → 主域名同路径；非 GET/HEAD → `405` |
+| 租户通配子域（`{handle}.<base>`） | `GET/HEAD /`、`/feed.xml` | 改写为 `/space/{handle}` 与 `/space/{handle}/feed.xml`（canonical 指向租户根，作者 feed 指向租户 `/feed.xml`）；其它 GET/HEAD → 主域名同路径；写请求 `405`；`/api/*` → `404`（最小 handoff POST 除外）；保留字/非法 handle 子域 → `404` |
+| 自定义域精确主机（`host` + `handle`） | `GET/HEAD /`、`/feed.xml` | 同租户主机只读语义，固定映射到该 `handle` 的公开空间；规范入口（canonical / feed / 站点地图 / 主域名旧路径跳转）优先取自定义域，其次 `{handle}.<base>` |
+| 精确主机（如 `space.example.com`） | `GET/HEAD /{handle}`、`/{handle}/feed.xml` | 改写为 `/space/{handle}`（旧 handle 留当前主机 `302` → `/{current}`）；根 `/` → 主域名 `/`；其余 GET/HEAD → 主域名同路径；非 GET/HEAD → `405`（有通配/自定义域时页面 canonical 指向租户主机） |
 | 精确主机（`studio.example.com` / `admin.example.com`） | `GET/HEAD /`（及原生 `/studio`、`/console`） | 改写为 `/studio` 或 `/console` |
 | 任意绑定主机 | `GET /assets/*`、`/media/*` | 直通（共享静态资源/媒体） |
 | 精确主机 | `/api/studio/*`、`/api/console/*`、`/api/auth/me` 等该主机绑定业务面的接口 | 直通（写请求仍须同站 `Origin` + CSRF；非 canonical 别名主机拒绝写入 `405`） |
@@ -108,13 +112,13 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | 别名绑定（`canonical: false`，如 `www.example.com` → `public-site`） | GET/HEAD | 跳转（302/301）到该业务面 canonical 绑定的规范地址 |
 | 未绑定任何主机 | 任意 | Host 守卫 `403 auth.host`（精确主机绑定会动态加入允许集合）；若因精确绑定存在而该主机无可用绑定 → `404 http.not-found` |
 
-- **Host/Origin 守卫**：允许集合 = 基础集合（回环、绑定地址、`HIVEPOST_ALLOWED_HOSTS`）∪ 绑定表精确主机 ∪ `primaryHost`，热加载即时生效。`Origin` 与 `Host` 使用同一集合。
+- **Host/Origin 守卫**：允许集合 = 基础集合（回环、绑定地址、`HIVEPOST_ALLOWED_HOSTS`）∪ 绑定表精确主机 ∪ 通配租户主机（`*.domain` 下单 label 合法 DNS 主机）∪ `primaryHost`，热加载即时生效。`Origin` 与 `Host` 使用同一集合。
 - **Cookie 作用域**：`sessionScope: shared-parent` 才在会话/清除 Cookie 上追加 `Domain=<primaryHost 去掉端口>`（要求所有精确主机都在该主域名之下）；默认 `host-only`。需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时可直接使用 `host-only`，由下方的主机间登录交接（一次性 code）完成跨主机登录，无需共享父域 Cookie；仅在需要父域自动共享登录态时显式启用 `shared-parent`（控制台保存视为危险变更）。
-- **校验（fail-closed）**：每业务面恰好一个 canonical 绑定；`(host, pathPrefix)` 唯一；`host` 只能 `*` 或 `主机[:端口]`（通配 `*.domain` 暂不支持）；`pathPrefix` 不能与 `/api`、`/assets`、`/media` 冲突；`frontend` 目前只接受业务面默认前端；存在精确主机绑定时必须能确定规范主域名；启动期非法拒绝启动（`routing.config`）；运行期非法更新保留上一份有效表并在 stderr 报告，删除文件恢复内置默认。
-- **对外链接**：`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml` 全部按绑定表 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`）；维护模式在公开空间主机返回 503 维护页、在创作台/控制台主机对非管理员返回 503。
-- **兼容写法**：`HIVEPOST_BASE_DOMAIN=<主域名>` 展开为内置绑定表（`*` 路径绑定中 `space`/`studio` 为非 canonical 跳转 + `space.<base>`、`studio.<base>` 精确主机绑定 + `shared-parent`）；与 `config/routes.json` 互斥。
+- **校验（fail-closed）**：每个业务面恰好一个**站点级** canonical 绑定（租户通配/自定义域绑定不计入该计数）；`(host, pathPrefix)` 唯一；`host` 可为 `*`、`主机[:端口]` 或通配 `*.主机[:端口]`（通配限定 `surface=space`、`pathPrefix=/`、`canonical=true`、`base` 在 `primaryHost` 之下且端口一致、每表最多一条、不得声明 `handle`）；自定义域精确主机 + `handle` 限定 `surface=space`、`pathPrefix=/`、`canonical=true`，`handle` 合法非保留且每表唯一、主机不与其它绑定共享/不等于主域名/不为主域名下保留子域；`pathPrefix` 不能与 `/api`、`/assets`、`/media` 冲突；`frontend` 目前只接受业务面默认前端；存在精确/租户主机绑定时必须能确定规范主域名；启动期非法拒绝启动（`routing.config`）；运行期非法更新保留上一份有效表并在 stderr 报告，删除文件恢复内置默认。
+- **对外链接**：`canonical`、RSS 频道/自链接、订阅源自动发现、`robots.txt`、`sitemap.xml` 全部按绑定表 canonical 入口生成（站点与内容页取 `public-site`，个人空间与作者订阅源取 `space`；个人空间有自定义域时优先自定义域，其次 `{handle}.<base>` 通配租户主机，否则既有 `space` 绑定）；租户主机公开页 canonical 在租户根、feed 在租户 `/feed.xml`，RSS 条目仍指向主域名内容页；维护模式在公开空间/租户主机返回 503 维护页、在创作台/控制台主机对非管理员返回 503。
+- **兼容写法**：`HIVEPOST_BASE_DOMAIN=<主域名>` 展开为内置绑定表（`*` 路径绑定中 `space`/`studio` 为非 canonical 跳转 + `space.<base>`、`studio.<base>` 精确主机绑定 + `*.base` 租户通配只读空间绑定 + `shared-parent`）；与 `config/routes.json` 互斥；精确 `space.<base>`/`studio.<base>` 优先于通配，主域名 `/space/{handle}` 直接跳到 `{handle}.<base>`，保留字子域 `404`。
 - **主机间登录交接（host-only + 一次性 code）**：`POST /api/auth/handoff`（登录态 + `X-Hivepost-CSRF`，请求体 `{ targetHost, nextPath? }`）在当前主机为目标主机签发一次性 code：`targetHost` 必须是当前生效绑定表的精确主机绑定或规范主域名（大小写规范化、拒绝协议/路径/IP/当前主机/未绑定主机，失败 `400 auth.handoff-target`）；`nextPath` 仅接受既有登录 next 白名单（`/workspace`、`/console`、`/account`、`/studio`），拒绝 `//`、`scheme://`、反斜杠、控制字符与白名单外路径（`400 auth.handoff-next`）；响应 `{ code, targetHost, expiresInSec: 90, expiresAtMs, nextPath }` 且 `Cache-Control: no-store`，明文 code 仅本次回显。`POST /api/auth/handoff/exchange` 为公开路由（`protected_guard` 之外，仍经 Host/Origin 守卫；请求体 `{ code, nextPath? }`）：迁移 16 的 `auth_handoff_codes` 表只存 code 的 SHA-256 哈希、`account_id`、`target_host`、可选 `next_path`、`expires_at` 与 `consumed_at`，以 `UPDATE ... WHERE consumed_at IS NULL AND expires_at > now() AND target_host = $host` 原子单次消费（防并发重放），过期/已用/主机不符/伪造/空 code 统一 `401 auth.handoff-invalid`；消费成功后签发目标主机 host-only 会话（`Set-Cookie` 永不带 `Domain`，`Cache-Control: no-store`，响应会话 JSON 与登录一致并带 `redirectTo`），会话语义与正常登录一致（停用账号拒绝、受限会话/强制改密保持、TOTP 账号必须已在原主机完成 MFA）；`next` 仍仅允许上述白名单（`400 auth.handoff-next`）。审计 `auth.handoff.issue` / `auth.handoff.exchange`（成功与失败）只记 `accountId`、`targetHost`、`reason`、`ttlSecs`（签发）与 `requestId`，不落明文 code 或 next 路径值；过期/已消费记录在后续签发/兑换时机会式清理；账号停用时兑换拒绝，改密/重置口令/确认 TOTP 时未消费交接码同步失效。
-- **控制台编辑与预览**：控制台「系统 → 路由与域名」接口 `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`（实例管理员 + CSRF）只读写 `config/routes.json`：`GET` 返回来源（`routes-file` / `base-domain-env` / `builtin-default`）、`canEdit`、`envLocked`、`lastError` 与当前绑定表；`POST` 先按 `RoutingTable::from_json` 校验，危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`）返回 `409 routing.confirm-required` 与 `dangers[]`，携带 `confirmDangerous: true` 才落盘（原子写、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时 `409 routing.env-conflict`）；`DELETE` 删除 `config/routes.json` 恢复内置默认（未使用文件时 `409 routing.not-configured`）；`preview` 接收 `{ host, method?, path }`，先判 Host 守卫（`403 auth.host`），再返回 `continue`（含 `rewrittenPath`）/ `redirect`（`status`/`location`/`cacheControl`）/ `reject`（`status`/`code`/`message`）。审计 `routing.binding.update` / `routing.binding.delete` 仅记元信息（绑定数量、增删改计数、变更字段键、主域名、别名重定向、危险类型），不落整表。
+- **控制台编辑与预览**：控制台「系统 → 路由与域名」接口 `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`（实例管理员 + CSRF）只读写 `config/routes.json`：`GET` 返回来源（`routes-file` / `base-domain-env` / `builtin-default`）、`canEdit`、`envLocked`、`lastError` 与当前绑定表；`POST` 先按 `RoutingTable::from_json` 校验，危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`、新增/变更/删除租户通配或自定义域映射 `tenant-domain`）返回 `409 routing.confirm-required` 与 `dangers[]`，携带 `confirmDangerous: true` 才落盘（原子写、Unix `0600`，热加载立即生效；`HIVEPOST_BASE_DOMAIN` 生效时 `409 routing.env-conflict`）；`DELETE` 删除 `config/routes.json` 恢复内置默认（未使用文件时 `409 routing.not-configured`）；`preview` 接收 `{ host, method?, path }`，先判 Host 守卫（`403 auth.host`），再返回 `continue`（含 `rewrittenPath`，租户主机根为 `/space/{handle}`）/ `redirect`（`status`/`location`/`cacheControl`）/ `reject`（`status`/`code`/`message`）。审计 `routing.binding.update` / `routing.binding.delete` 仅记元信息（绑定数量、增删改计数、变更字段键含 `handle`、主域名、别名重定向、`dangerousKinds`），不落整表。
 
 ## 3. API 分组
 

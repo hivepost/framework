@@ -52,17 +52,18 @@
 | `schema` | number | 否 | 只支持 `1` |
 | `primaryHost` | string | 否 | 规范主域名（`主机[:端口]`，小写主机名，拒绝协议/路径/IP 字面量/IPv6）。省略时取 `public-site` 的精确 canonical 绑定主机；存在精确主机绑定时必须能确定 |
 | `aliasRedirect` | string | 否 | `temporary`（默认，302 + `Cache-Control: no-store`）或 `permanent`（301，允许缓存）；用于非 canonical 绑定跳转与未归属路径回主域名 |
-| `bindings[]` | array | 是 | 非空；每项 `{ id, host, pathPrefix, surface, canonical, frontend, sessionScope }` |
+| `bindings[]` | array | 是 | 非空；每项 `{ id, host, pathPrefix, surface, canonical, frontend, sessionScope, handle }` |
 | `bindings[].id` | string | 是 | 1–64 位 ASCII 字母/数字/`-`/`_`，全表唯一 |
-| `bindings[].host` | string | 是 | `*`（任意基础允许主机）或精确主机（`example.com`、`example.com:4318`）。精确主机自动加入 Host/Origin 允许集合；`*.domain` 通配主机暂不支持 |
+| `bindings[].host` | string | 是 | `*`（任意基础允许主机）、精确主机（`example.com`、`example.com:4318`）或通配租户主机（`*.example.com`，可带端口须与 `primaryHost` 一致）。精确主机与通配租户主机自动加入 Host/Origin 允许集合；通配主机只允许 `surface=space`、`pathPrefix=/`、`canonical=true`，每表最多一条 |
 | `bindings[].pathPrefix` | string | 否 | 默认 `/`；以 `/` 开头、不以 `/` 结尾（`/` 除外）、不含 `..`/空白/百分号；不能是 `/api`、`/assets`、`/media` 保留前缀；同一主机内 `(host, pathPrefix)` 唯一 |
 | `bindings[].surface` | string | 是 | `public-site` / `space` / `studio` / `account` / `workspace` / `console` |
-| `bindings[].canonical` | bool | 否 | 默认 `true`；每个业务面**恰好一个** canonical 绑定；`false` 为别名入口（跳转到该业务面 canonical 地址） |
+| `bindings[].canonical` | bool | 否 | 默认 `true`；每个业务面**恰好一个站点级** canonical 绑定（租户通配/自定义域绑定不计入该计数，但自身必须为 `true`）；`false` 为别名入口（跳转到该业务面 canonical 地址） |
 | `bindings[].frontend` | string | 否 | 预留给业务面自定义前端；当前必须省略或等于该业务面默认前端（`theme` / `public` / `studio` / `account` / `workspace` / `console`） |
 | `bindings[].sessionScope` | string | 否 | `host-only`（默认，会话 Cookie 不带 `Domain`）或 `shared-parent`（会话与清除 Cookie 追加 `Domain=<规范主域名去端口>`）。需要登录态的业务面（`studio`/`account`/`workspace`/`console`）绑到独立精确主机时默认 `host-only`，跨主机登录走一次性 code 登录交接（`POST /api/auth/handoff` → 目标主机 `POST /api/auth/handoff/exchange`，详见 [api.md](api.md) §2.1）；仅当需要父域自动共享登录态时才显式启用 `shared-parent`（且精确主机须位于规范主域名之下，控制台保存需二次确认） |
+| `bindings[].handle` | string | 否 | 仅自定义域绑定：配合精确主机 + `surface=space` + `pathPrefix=/` + `canonical=true`，把该主机只映射到指定公开 handle 的只读空间；3–32 位小写字母/数字/`-`/`_`、首尾字母数字、非保留字、每表每 handle 唯一；主机不能等于 `primaryHost`、不与其它绑定共享、不为主域名下保留子域 |
 
-- 语义与分发规则见 [api.md](api.md) §2.1；示例见该节 JSON。主机间登录交接（`POST /api/auth/handoff`、`POST /api/auth/handoff/exchange`）只需绑定表中有精确主机绑定或规范主域名即可使用，不要求 `shared-parent`；一次性 code 表 `auth_handoff_codes`（迁移 16）只存 SHA-256 哈希、TTL 90s、单次消费，不进平台备份清单。
-- 控制台「系统 → 路由与域名」可查看当前生效表与来源、编辑保存写回该文件（保存前校验、临时文件原子替换、Unix `0600`、热加载立即生效）、恢复内置默认（删除文件），并做 Host + method + path 解析预览；危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`）需二次确认；保存与恢复记审计 `routing.binding.update` / `routing.binding.delete`（仅元信息）。`HIVEPOST_BASE_DOMAIN` 生效时该页面只读（写接口返回 `409 routing.env-conflict`）。
+- 语义与分发规则见 [api.md](api.md) §2.1，租户子域/自定义域设计约定见 [tenant-hosts.md](tenant-hosts.md)；示例见 API 文档该节 JSON。主机间登录交接（`POST /api/auth/handoff`、`POST /api/auth/handoff/exchange`）只需绑定表中有精确主机绑定或规范主域名即可使用，不要求 `shared-parent`；一次性 code 表 `auth_handoff_codes`（迁移 16）只存 SHA-256 哈希、TTL 90s、单次消费，不进平台备份清单。
+- 控制台「系统 → 路由与域名」可查看当前生效表与来源、编辑保存写回该文件（保存前校验、临时文件原子替换、Unix `0600`、热加载立即生效）、恢复内置默认（删除文件），并做 Host + method + path 解析预览；危险变更（删除/更换 canonical 绑定、修改 `primaryHost`、开启 `shared-parent`、新增/变更/删除租户通配或自定义域 `tenant-domain`）需二次确认；保存与恢复记审计 `routing.binding.update` / `routing.binding.delete`（仅元信息，字段键含 `handle`）。`HIVEPOST_BASE_DOMAIN` 生效时该页面只读（写接口返回 `409 routing.env-conflict`）。
 - 环境变量模式（未使用站点目录）下该文件路径为 `<data-dir>/config/routes.json`。
 - 与 `HIVEPOST_BASE_DOMAIN` 互斥（同时配置启动 fail-closed）。若同时存在，请删除其一（推荐 `routes.json`）。
 
@@ -93,7 +94,7 @@
 | `HIVEPOST_DATABASE_URL` | 无 | 平台/运维进程在未从站点配置或 `--database-url` 取得连接串时读取；校验规则同 `databaseUrl`（必须显式 `sslmode=disable`） |
 | `HIVEPOST_LOG_LEVEL` | `info` | 只能是 `error` / `warn` / `info` / `debug`；其他值 fail-closed |
 | `HIVEPOST_ALLOWED_HOSTS` | 无 | 逗号分隔的额外 `Host` 请求头白名单项（小写），补充 Host 守卫的派生允许项 |
-| `HIVEPOST_BASE_DOMAIN` | 无（关闭） | `config/routes.json` 的内置便捷写法：给定规范站点主机（如 `example.com` 或带端口的 `localhost:4318`）时展开为内置绑定表（`*` 主机上 `/`、`/account`、`/workspace`、`/console` canonical 直通，`/space`、`/studio` 路径非 canonical 跳转，另加 `space.<base>` / `studio.<base>` 精确主机 canonical 绑定，会话 `shared-parent`）。只接受主机名（可带 `:端口`），拒绝协议前缀、路径、凭据、IP 字面量与 IPv6；非法值启动期 fail-closed（`routing.config`）；与 `config/routes.json` 互斥。路由规则见 [api.md](api.md) §2.1 |
+| `HIVEPOST_BASE_DOMAIN` | 无（关闭） | `config/routes.json` 的内置便捷写法：给定规范站点主机（如 `example.com` 或带端口的 `localhost:4318`）时展开为内置绑定表（`*` 主机上 `/`、`/account`、`/workspace`、`/console` canonical 直通，`/space`、`/studio` 路径非 canonical 跳转，另加 `space.<base>` / `studio.<base>` 精确主机 canonical 绑定与 `*.base` 租户通配只读空间绑定，会话 `shared-parent`）。只接受主机名（可带 `:端口`），拒绝协议前缀、路径、凭据、IP 字面量与 IPv6；非法值启动期 fail-closed（`routing.config`）；与 `config/routes.json` 互斥。`{handle}.<base>` 租户子域与精确主机优先级见 [api.md](api.md) §2.1 与 [tenant-hosts.md](tenant-hosts.md) |
 | `HIVEPOST_COOKIE_SECURE` | 关闭 | 为会话 Cookie 强制附加 `Secure`。非回环绑定或显式开启时附加 `Secure`（要求 HTTPS 反向代理） |
 | `HIVEPOST_PLATFORM_HSM_KEY` | 自动生成 | 32 字节 hex 平台密钥；与 `data/host/platform-hsm.key` 二选一（显式优先） |
 | `HIVEPOST_PUBLISHER_REGISTRY` | 无 | 发布者信任根文件路径 |

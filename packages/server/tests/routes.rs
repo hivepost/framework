@@ -1358,10 +1358,18 @@ async fn console_routing_readonly_when_base_domain_env_active() {
     assert_eq!(view["canEdit"], false);
     assert_eq!(view["table"]["primaryHost"], "example.test");
     let bindings = view["table"]["bindings"].as_array().unwrap();
-    assert_eq!(bindings.len(), 8);
+    assert_eq!(bindings.len(), 9);
     assert!(bindings
         .iter()
         .all(|binding| binding["sessionScope"] == "shared-parent"));
+    assert!(
+        bindings
+            .iter()
+            .any(|binding| binding["host"] == "*.example.test"
+                && binding["surface"] == "space"
+                && binding["canonical"] == true),
+        "BASE_DOMAIN 展开应包含租户通配绑定：{bindings:?}"
+    );
     // 环境变量模式下保存与恢复默认均被拒绝，且不会创建 routes.json。
     let save_body = view["table"].to_string();
     let (status, _, body) = json_request(
@@ -1399,5 +1407,5 @@ async fn console_routing_readonly_when_base_domain_env_active() {
     assert_eq!(status, 200, "{body}");
     let parsed = json_body(&body);
     assert_eq!(parsed["action"], "redirect");
-    assert_eq!(parsed["location"], "http://space.example.test/alice");
+    assert_eq!(parsed["location"], "http://alice.example.test/");
 }
