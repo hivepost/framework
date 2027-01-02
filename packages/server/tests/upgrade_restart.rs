@@ -611,18 +611,19 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
     }
 
     // 旧进程退出。
-    let old_exit = guard.wait_exit(Duration::from_secs(20));
+    let old_exit = guard.wait_exit(Duration::from_secs(30));
     assert!(old_exit.is_some(), "旧服务进程应在切换后退出");
 
     // 新进程接管同一端口。
     assert!(
-        wait_tcp(port, Duration::from_secs(25)),
+        wait_tcp(port, Duration::from_secs(30)),
         "新版本服务应重新监听同一端口"
     );
 
     // 新进程启动收尾：事务清除、lastRestart 完成标记、current 指向 0.6.0、审计 restarted。
-    // 端口先于收尾逻辑可用（高负载 CI 下存在短窗口），对收尾完成做有界等待。
-    let deadline = Instant::now() + Duration::from_secs(10);
+    // 端口先于收尾逻辑可用（高负载 CI runner 下该窗口可能超过 10 秒），对收尾完成做有界轮询：
+    // 同时等待 `inProgress == false` 与 `lastRestart.finalizedAtMs > 0`，上限 30 秒。
+    let deadline = Instant::now() + Duration::from_secs(30);
     let view = loop {
         let (status, body) = http(
             port,
@@ -633,7 +634,11 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
         );
         assert_eq!(status, 200, "{body}");
         let view = json_body(&body);
-        if view["upgrade"]["inProgress"] == false || Instant::now() >= deadline {
+        let finalized = view["upgrade"]["lastRestart"]["finalizedAtMs"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0;
+        if (view["upgrade"]["inProgress"] == false && finalized) || Instant::now() >= deadline {
             break view;
         }
         thread::sleep(Duration::from_millis(100));

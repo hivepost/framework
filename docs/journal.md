@@ -3,6 +3,12 @@
 > 约定：每完成一个切片，在最上方追加一条（做了什么 / 验证 / 提交 / 下一步，4–5 行）。
 > 不搞版本号、快照与文档门禁；HivePost 的切片只提交 hivepost，不往其它仓库写进度记录。
 
+## 2027-01-02 · CI 稳定化：upgrade_restart 启动收尾等待放宽并轮询完成标记
+- 做了什么：`packages/server/tests/upgrade_restart.rs` 端到端切换重启测试将旧进程退出/新进程监听/启动收尾等待由 20s/25s/10s 统一放宽到 30s，并把收尾完成条件改为同时满足 `upgrade.inProgress == false` 与 `upgrade.lastRestart.finalizedAtMs > 0`（仍为 100ms 轮询的有界等待），消除 Linux GitHub Actions runner 高负载下新进程已监听端口但启动收尾未完成导致的偶发假红（历史 4 次失败均为此用例）；仅测试改动、不改产品代码，不 bump 版本、不打 tag（`v0.5.0` 已发布，随下次发行带上）。
+- 验证：`cargo fmt --all -- --check`、`CARGO_TARGET_DIR=E:/hivepost-target HIVEPOST_TEST_PG_BIN=D:/Software/pg17/pgsql/bin cargo test -p hivepost-server --test upgrade_restart -j 1`（2 passed）、`CARGO_TARGET_DIR=E:/hivepost-target cargo clippy --workspace --all-targets -- -D warnings`、`git diff --check` 全绿。
+- 提交：hivepost（main）。
+- 下一步：发版等用户口令；跟进本次 main push 的 CI 结果。
+
 ## 2027-01-02 · 发版 0.5.0：五包统一 bump + 版本敏感夹具顺延 + 文档同步 + 收口门禁
 - 做了什么：五个包 Cargo.toml（core/host/server/workspace-core/workspace-wasm）与内部精确依赖统一从 0.4.0 bump 到 0.5.0，同步 Cargo.lock（xtask 默认从 packages/server/Cargo.toml 读取版本，无其他版本源）；顺延依赖“当前版本”的测试夹具：升级/更新测试未来目标版本 0.5.x 顺延为 0.6.x（updates/upgrade_prepare/upgrade_apply/upgrade_auto/upgrade_restart/upgrade_stage/upgrade_switch_request/rollback_points）、锁定宿主兼容门控插件改为 `hostVersion ^0.5.0`（允许当前 0.5.0、阻断目标 0.6.0）、最低来源版本门控夹具改为 0.5.5、平台应用 `platformVersion` 区间夹具由 `>=0.3.0 <0.5.0` 放宽为 `>=0.3.0 <0.6.0`（support/apps、s2b 兼容断言、consent/package/backup 单测夹具）；无功能改动。`docs/architecture-baseline.md` 状态刷新为 2027-01-02 · 0.5.0；README 中英更新 `v0.5.0` 发版示例与包含内容（热加载路由绑定表、host-only 主机间登录交接、租户子域/自定义域、租户自定义域申请单、路由/租户域站点健康检查与管理员同步 handle、RSS 2.0 订阅源、公开首页/个人空间/资料页/创作台路由拆分）。
 - 验证：定向 `-p hivepost-server --lib --test updates --test upgrade_prepare --test platform_server_apps_s2b` 全绿（146 + 10 + 1 + 1 passed）；全量 `CARGO_TARGET_DIR=E:/hivepost-target HIVEPOST_TEST_PG_BIN=D:/Software/pg17/pgsql/bin cargo test --workspace -j 1 --no-fail-fast`（真实 PostgreSQL 17，退出码 0，91 个测试目标，529 passed / 0 failed / 1 ignored）；`cargo fmt --all -- --check`、`CARGO_TARGET_DIR=E:/hivepost-target cargo clippy --workspace --all-targets -- -D warnings`、`CARGO_TARGET_DIR=E:/hivepost-target cargo run -p xtask -- verify-template`（9 个内置插件）、`node --check console.js/i18n.js`、`git diff --check` 全绿。
