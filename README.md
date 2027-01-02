@@ -1018,11 +1018,15 @@ non-instance-admins.
   PostgreSQL 17 service (the real-PG integration tests run instead of being skipped), and
   `xtask verify-template`.
 - `.github/workflows/release.yml`: builds the server zip on Linux, Windows and macOS. Manual
-  dispatch uploads the artifacts; pushing a tag such as `v0.4.0` additionally publishes a GitHub
+  dispatch uploads the artifacts; pushing a tag such as `v0.5.0` additionally publishes a GitHub
   Release with `hivepost-server-<version>-<platform>.zip` and its `.sha256` for every platform
   (the macOS arm64 leg is optional so runner capacity outages do not block publishing the other
-  platforms). Release `v0.4.0` ships the complete upgrade system (stages 4A–4G), typed content,
-  the media library with public caching/SEO, backup integration and the external-user contract.
+  platforms). Release `v0.5.0` ships the hot-reloaded route binding table (`config/routes.json`
+  multi-host/multi-entry routing with console editor, preview and audit), host-only cross-host
+  login handoff, tenant subdomains `{handle}.<base>` and custom domains, the tenant custom-domain
+  request workflow (DNS TXT verification + admin approval), the routing/tenant-domain site health
+  check with admin handle sync, RSS 2.0 feeds, and the public home/personal-space/profile/studio
+  split.
 
 ## License
 
@@ -1135,7 +1139,7 @@ zip 解压即是可运行站点目录：`hivepost-server` / `hivepost-server-ops
 ### CI 与发布
 
 - `.github/workflows/ci.yml`（推 `main` / PR）：`cargo fmt --all -- --check`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（接 PostgreSQL 17 service，注入 `HIVEPOST_TEST_ADMIN_DATABASE_URL`，真实 PG 用例全部实跑）、`xtask verify-template`。
-- `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip（macOS arm64 臂为可选，runner 容量不足时不阻塞其余平台发布）；手动触发只上传产物，推 `v*` tag（如 `v0.4.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。`v0.4.0` 包含完整升级系统（4A–4G）、类型化内容、媒体库与公开缓存/SEO、备份衔接及外部用户契约。
+- `.github/workflows/release.yml`：在 Linux / Windows / macOS 三平台构建服务器 zip（macOS arm64 臂为可选，runner 容量不足时不阻塞其余平台发布）；手动触发只上传产物，推 `v*` tag（如 `v0.5.0`）时额外创建 GitHub Release，附三平台的 `hivepost-server-<版本>-<平台>.zip` 与 `.sha256`。`v0.5.0` 包含热加载路由绑定表（`config/routes.json` 一后端多主机/多入口与路由控制台编辑/预览/审计）、host-only 主机间登录交接、租户子域 `{handle}.<base>` 与自定义域、租户自定义域申请单（DNS TXT 验证 + 管理员审批）、路由/租户域站点健康检查与管理员同步 handle、RSS 2.0 订阅源，以及公开首页/个人空间/资料页/创作台路由拆分。
 
 只有一个登录页 `/login`：实例管理员登录后进入站点控制台 `/console`（仅实例管理员可进，普通成员访问会被送回自己的公开个人空间 `/space/{handle}`），普通成员登录后进入自己的公开个人空间 `/space/{handle}`（handle 默认由登录用户名生成、可自定义；本人登录时页面显示「进入工作区」「创作台」与「账户设置」入口）。账号与安全已从旧工作区应用拆出到登录后可访问的 `/account`（账户设置：修改口令、TOTP 两步验证、隐私与数据导出；管理员与普通成员均可访问且仅本人数据；沿用严格 CSP 外置脚本/样式、`no-store`，未登录 302 `/login?next=%2Faccount`）；`/workspace` 承载工作区、Agent 工作台、首次体验与保险柜视图，不再显示账号与安全面板，并提供 `/workspace` ↔ `/account` ↔ `/studio` 导航（控制台侧栏、总览账号卡与命令面板同步提供「账户设置」入口）。`/studio` 为登录后可用的成员创作台（页面与 `/api/studio/*` 作者权限 API，仅本人内容，详见「类型化内容与公开内容页」）。公开站点首页为 `/`（主题渲染，展示最新已发布内容；`/c/*` 内容页与 `/p/*` 插件公开页继续作为公开服务面），无需登录即可访问；`/workspace` 与 `/account` 需要登录；登录 `next` 白名单为 `/workspace`、`/console`、`/account`、`/studio`；强制改密跳转 `/account?onboarding=password`（受限会话可打开 `/account` 页面，其他接口仍返回 403 `auth.password-change-required`）；旧 `/app` 与 `/admin` 保持 404。控制台左栏 总览 / 内容 / 媒体 / 外观 / 扩展 / 设置；插件视图支持只读桥与受控写桥（如「用户管理」的 `users.manage`：仅实例管理员可用，每次写操作由宿主弹出确认对话框并沿用平台审计）；「扩展」页对已安装插件展示来源（官方内置/市场/侧载/自建）、验签状态与判定、发布者、产物 SHA-256 摘要、自动更新开关、下架/安全公告与降级标记，提供权限与授权面板（逐项授予/拒绝/撤销，授予时由内核按推荐档位处理）以及带确认对话框的卸载（撤销所有工作区启用/授权、保留数据）；设置含站点资料、使用模式（个人/团队/空白三档，带界面预览卡片，默认个人，可随时切换且不删除迁移数据）、邮件（SMTP 服务器/端口/加密方式/用户名与密码/发件人，密码只写不回显，可发送纯文本测试邮件）、维护模式、备份（定时备份计划与部署配置生成、备份状态、立即生成加密整站备份、下载已有备份 zip、恢复向导：导入备份 zip / 口令校验 / 安排恢复，仅实例管理员）、账号与安全（可选 2FA：TOTP 二维码绑定/重新绑定/停用，启用后登录需输入验证码）、关于；系统另有「站点健康」页：一键检查 PostgreSQL、数据目录可写性、SMTP 与通知接收邮箱、定时备份状态与维护模式，给出总体状态（正常/需要留意/存在异常）、各检查项摘要与处理建议，响应不泄露连接串/口令/配置细节；「任务」页：展示内置宿主任务、启用/到期状态、最近运行与统一外部定时器命令并列出最近事件；「审计」页：查看实例与当前工作区的管理操作记录（时间、范围、操作者、动作、结果、目标、详情），支持动作前缀筛选与按 id 倒序分页加载，仅实例管理员可见；`Ctrl/⌘ K` 命令面板与亮/暗切换；控制台样式收敛为亮/暗语义设计令牌（颜色、间距、圆角、字号、阴影与层级），主要数据视图（总览、内容、媒体、备份、设置等）统一使用骨架屏加载态并支持完成/错误重试切换；设置页支持分类与设置项关键词搜索（中英词条同步匹配、分类命中提示与空态提示），不影响原有分类切换与保存流程；内容、媒体与备份列表支持批量操作（当前列表多选/全选与批量工具栏，批量发布/撤回/归档/删除，删除类操作二次确认与恢复前安全备份二次确认，逐项顺序执行、失败汇总弹窗并复用既有单项接口与审计）；外观页为主题列表展示服务端生成的无脚本 SVG 缩略图（`GET /api/themes/{id}/screenshot`），并提供「预览」入口打开候选主题预览（`GET /api/themes/{id}/preview`，按该主题的 `publicLayout` 与已保存设置渲染示例内容，不切换当前启用主题，带 noindex、no-store 与严格 CSP）。旧 `/admin` 与 `/app` 页面及资源已移除（旧地址 404），静态资源位于 `/assets/`。维护模式开启后，非实例管理员访问页面返回 503 维护提示页、调用接口返回 503 `site.maintenance`、登录页显示维护公告（仅实例管理员可切换）。站点名称（安装向导写入 `config/hivepost.json` 的 `siteName`，可在控制台设置里覆盖）统一显示在登录页、工作区页面与控制台标题。
 

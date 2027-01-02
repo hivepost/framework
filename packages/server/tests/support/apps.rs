@@ -160,7 +160,7 @@ pub fn write_minimal_package_version(
         "name": "Test App",
         "version": version,
         "publisher": { "id": "hivepost", "namespace": "hivepost" },
-        "platformVersion": ">=0.3.0 <0.5.0",
+        "platformVersion": ">=0.3.0 <0.6.0",
         "runtimeClass": "first-party",
         "dataDomains": { "appData": true, "vault": false, "publicMedia": false },
         "collections": collections,
@@ -304,7 +304,7 @@ pub fn write_ref_catalog_package(dir: &Path, version: &str) -> Result<(), String
         "name": "参考目录",
         "version": version,
         "publisher": { "id": "hivepost", "namespace": "hivepost" },
-        "platformVersion": ">=0.3.0 <0.5.0",
+        "platformVersion": ">=0.3.0 <0.6.0",
         "runtimeClass": "first-party",
         "dataDomains": { "appData": true, "vault": false, "publicMedia": false },
         "collections": [

@@ -1214,7 +1214,7 @@ dependencies = [
 
 [[package]]
 name = "hivepost-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1238,7 +1238,7 @@ dependencies = [
 
 [[package]]
 name = "hivepost-host"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "hivepost-core",
@@ -1250,7 +1250,7 @@ dependencies = [
 
 [[package]]
 name = "hivepost-server"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1282,7 +1282,7 @@ dependencies = [
 
 [[package]]
 name = "hivepost-workspace-core"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "aes-gcm",
  "argon2",
@@ -1302,7 +1302,7 @@ dependencies = [
 
 [[package]]
 name = "hivepost-workspace-wasm"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "getrandom 0.2.17",

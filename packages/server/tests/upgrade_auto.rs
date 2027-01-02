@@ -384,7 +384,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
         json_body(&body)
     };
 
-    let pkg = release_package("0.5.0");
+    let pkg = release_package("0.6.0");
     pkg_server.set(pkg.clone());
     let tx_path = site.join("data/ops/upgrade-transaction.json");
     let switch_request_path = site.join("data/ops/upgrade-switch-request.json");
@@ -399,7 +399,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
         .expect("任务视图应包含 update.auto");
     assert_eq!(task["enabled"], false);
     assert_eq!(task["intervalHours"], 1);
-    let feed_manifest = signed_manifest(&signer, "security", "0.5.0", &pkg, &pkg_url);
+    let feed_manifest = signed_manifest(&signer, "security", "0.6.0", &pkg, &pkg_url);
     feed_server.set(serde_json::to_vec(&feed_manifest).unwrap());
     let (ok, stdout, stderr) = run_auto_task(&site, key, &feed_url);
     assert!(ok, "未开启时任务应跳过：{stderr}\n{stdout}");
@@ -430,7 +430,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(status, 200, "{body}");
 
     // 3) 只自动安装 security 通道：官方源返回 stable 清单 → 跳过，不准备、不建回滚点、不开维护。
-    let stable_manifest = signed_manifest(&signer, "stable", "0.5.0", &pkg, &pkg_url);
+    let stable_manifest = signed_manifest(&signer, "stable", "0.6.0", &pkg, &pkg_url);
     feed_server.set(serde_json::to_vec(&stable_manifest).unwrap());
     let (ok, stdout, stderr) = run_auto_task(&site, key, &feed_url);
     assert!(ok, "stable 清单应安全跳过：{stderr}\n{stdout}");
@@ -451,7 +451,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
         .is_empty());
 
     // 4) 错签名拒绝（fail-closed）：任务失败、无事务/维护/回滚点，lastError 记录 update.signature。
-    let forged = signed_manifest(&attacker, "security", "0.5.0", &pkg, &pkg_url);
+    let forged = signed_manifest(&attacker, "security", "0.6.0", &pkg, &pkg_url);
     feed_server.set(serde_json::to_vec(&forged).unwrap());
     let (ok, stdout, stderr) = run_auto_task(&site, key, &feed_url);
     assert!(!ok, "错签名清单应导致任务失败：{stderr}\n{stdout}");
@@ -518,7 +518,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(task_report["ok"], true, "{stdout}");
     assert_eq!(task_report["detail"]["status"], "applied", "{stdout}");
     assert_eq!(task_report["detail"]["trigger"], "auto");
-    assert_eq!(task_report["detail"]["toVersion"], "0.5.0");
+    assert_eq!(task_report["detail"]["toVersion"], "0.6.0");
     assert_eq!(task_report["detail"]["channel"], "security");
     assert_eq!(task_report["detail"]["restartPending"], true);
     let rollback_point_id = task_report["detail"]["rollbackPointId"]
@@ -534,13 +534,13 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(tx["rollbackPointId"], rollback_point_id.as_str());
     assert_eq!(tx["maintenancePrevEnabled"], false);
     assert_eq!(task_report["detail"]["switchRequested"], true, "{stdout}");
-    assert!(site.join("releases/0.5.0").is_dir());
+    assert!(site.join("releases/0.6.0").is_dir());
     // 应用成功后写入切换请求（schema 1、0600、含事务令牌/目标版本/时间/来源），不含多余字段。
     let request_raw = fs::read_to_string(&switch_request_path).expect("应写入切换请求文件");
     let switch_request: Value = serde_json::from_str(&request_raw).unwrap();
     assert_eq!(switch_request["schema"], 1);
     assert_eq!(switch_request["token"], tx["token"]);
-    assert_eq!(switch_request["toVersion"], "0.5.0");
+    assert_eq!(switch_request["toVersion"], "0.6.0");
     assert_eq!(switch_request["source"], "auto");
     assert!(
         switch_request["requestedAtMs"].as_u64().unwrap() > 0,
@@ -558,7 +558,7 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     }
     let version = fs::read_to_string(site.join("VERSION")).unwrap_or_default();
     if !version.is_empty() {
-        assert!(version.contains("0.5.0"), "{version}");
+        assert!(version.contains("0.6.0"), "{version}");
     }
     assert_eq!(
         http_get("/api/console/settings")["maintenance"]["enabled"],
@@ -572,9 +572,9 @@ async fn auto_security_update_runs_only_security_channel_with_gates_and_rollback
     assert_eq!(view["upgrade"]["transaction"]["stage"], "applied");
     assert_eq!(view["upgrade"]["transaction"]["trigger"], "auto");
     assert_eq!(view["autoUpdate"]["lastAttempt"]["outcome"], "applied");
-    assert_eq!(view["autoUpdate"]["lastAttempt"]["version"], "0.5.0");
+    assert_eq!(view["autoUpdate"]["lastAttempt"]["version"], "0.6.0");
     assert_eq!(view["upgrade"]["switchRequest"]["pending"], true);
-    assert_eq!(view["upgrade"]["switchRequest"]["toVersion"], "0.5.0");
+    assert_eq!(view["upgrade"]["switchRequest"]["toVersion"], "0.6.0");
     assert_eq!(view["upgrade"]["switchRequest"]["source"], "auto");
     let (status, _, body) = http(
         port,

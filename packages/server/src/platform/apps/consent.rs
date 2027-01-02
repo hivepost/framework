@@ -85,7 +85,7 @@ mod tests {
         let base = br#"{
           "format":"hivepost-app","schema":1,"id":"app-demo-one","name":"Demo",
           "version":"1.0.0","publisher":{"id":"hivepost","namespace":"hivepost"},
-          "platformVersion":">=0.3.0 <0.5.0","runtimeClass":"first-party",
+          "platformVersion":">=0.3.0 <0.6.0","runtimeClass":"first-party",
           "dataDomains":{"appData":true,"vault":false,"publicMedia":false},
           "collections":[{"name":"items","domain":"app-data","containsPersonalData":false,"exportable":true,"retention":{"policy":"workspace-policy"}}],
           "capabilities":[{"id":"db.query","why":"demo","scope":"workspace","params":{"collections":["items"],"operations":["list"]}}],

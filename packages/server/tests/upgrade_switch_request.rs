@@ -427,9 +427,9 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
     let pkg_url = format!("http://127.0.0.1:{}/package.zip", pkg_server.port);
     let feed_url = format!("http://127.0.0.1:{}/feed.json", feed_server.port);
     let key = signer.public_key_spki();
-    let pkg = release_package("0.5.0");
+    let pkg = release_package("0.6.0");
     pkg_server.set(pkg.clone());
-    let feed_manifest = signed_manifest(&signer, "security", "0.5.0", &pkg, &pkg_url);
+    let feed_manifest = signed_manifest(&signer, "security", "0.6.0", &pkg, &pkg_url);
     feed_server.set(serde_json::to_vec(&feed_manifest).unwrap());
 
     // 1) 先以关闭 watcher 的服务端完成安装/开启自动安全更新；ops 只负责写切换请求。
@@ -485,7 +485,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
     let request: Value = serde_json::from_str(&fs::read_to_string(&request_path).unwrap()).unwrap();
     assert_eq!(request["schema"], 1);
     assert_eq!(request["token"], tx_token.as_str());
-    assert_eq!(request["toVersion"], "0.5.0");
+    assert_eq!(request["toVersion"], "0.6.0");
     assert_eq!(request["source"], "auto");
     let (status, _, body) = http(
         port,
@@ -497,7 +497,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
     assert_eq!(status, 200, "{body}");
     let view = json_body(&body);
     assert_eq!(view["upgrade"]["switchRequest"]["pending"], true, "{view}");
-    assert_eq!(view["upgrade"]["switchRequest"]["toVersion"], "0.5.0");
+    assert_eq!(view["upgrade"]["switchRequest"]["toVersion"], "0.6.0");
     assert_eq!(view["upgrade"]["switchRequest"]["source"], "auto");
     assert!(!view.to_string().contains(&tx_token));
 
@@ -509,7 +509,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
         &json!({
             "schema": 1,
             "token": "0".repeat(32),
-            "toVersion": "0.5.0",
+            "toVersion": "0.6.0",
             "requestedAtMs": now_ms,
             "source": "auto",
         }),
@@ -549,7 +549,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
         &json!({
             "schema": 1,
             "token": tx_token.as_str(),
-            "toVersion": "0.5.0",
+            "toVersion": "0.6.0",
             "requestedAtMs": now_unix_ms().saturating_sub(25 * 3_600_000),
             "source": "auto",
         }),
@@ -581,8 +581,8 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
     );
     assert!(tx_path.exists());
 
-    // 5) 有效请求：先把真实服务端程序放入 releases/0.5.0/（测试包内为占位文件），再写请求。
-    let release_exe = site.join("releases/0.5.0").join(server_binary_name());
+    // 5) 有效请求：先把真实服务端程序放入 releases/0.6.0/（测试包内为占位文件），再写请求。
+    let release_exe = site.join("releases/0.6.0").join(server_binary_name());
     assert!(release_exe.is_file(), "apply 应安装发布目录");
     fs::copy(env!("CARGO_BIN_EXE_hivepost-server"), &release_exe).unwrap();
     #[cfg(unix)]
@@ -595,7 +595,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
         &json!({
             "schema": 1,
             "token": tx_token.as_str(),
-            "toVersion": "0.5.0",
+            "toVersion": "0.6.0",
             "requestedAtMs": now_unix_ms(),
             "source": "auto",
         }),
@@ -616,7 +616,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
     assert_eq!(status, 200, "{body}");
     let view = json_body(&body);
     assert_eq!(view["upgrade"]["inProgress"], false, "{view}");
-    assert_eq!(view["deployment"]["currentRelease"], "0.5.0", "{view}");
+    assert_eq!(view["deployment"]["currentRelease"], "0.6.0", "{view}");
     assert_eq!(view["upgrade"]["lastRestart"]["ok"], true, "{view}");
     assert!(
         view["upgrade"]["lastRestart"]["finalizedAtMs"]
@@ -634,7 +634,7 @@ async fn watcher_switches_restarts_on_valid_request_and_drops_stale_ones() {
         events.iter().any(|event| {
             event["outcome"] == "success"
                 && event["actorType"] == "system"
-                && event["detail"]["toVersion"] == "0.5.0"
+                && event["detail"]["toVersion"] == "0.6.0"
                 && event["detail"]["auto"] == true
         }),
         "缺少切换请求成功消费审计：{events:?}"

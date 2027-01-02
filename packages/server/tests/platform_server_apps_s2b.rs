@@ -542,19 +542,19 @@ async fn sap_02_manifest_schema_strictness_and_package_structure_limits() {
     );
     expect_code(
         mutate_and_parse(&base, |v| {
-            v["platformVersion"] = json!(">=0.3.0 <0.5.0 <0.6.0")
+            v["platformVersion"] = json!(">=0.3.0 <0.6.0 <0.7.0")
         }),
         "app.install-invalid",
     );
     expect_code(
-        mutate_and_parse(&base, |v| v["platformVersion"] = json!(">=0.5.0")),
+        mutate_and_parse(&base, |v| v["platformVersion"] = json!(">=0.6.0")),
         "app.compat",
     );
     expect_code(
         mutate_and_parse(&base, |v| v["platformVersion"] = json!(">=0.1.0 <0.3.0")),
         "app.compat",
     );
-    assert!(mutate_and_parse(&base, |v| v["platformVersion"] = json!(">=0.3.0 <0.5.0")).is_ok());
+    assert!(mutate_and_parse(&base, |v| v["platformVersion"] = json!(">=0.3.0 <0.6.0")).is_ok());
     expect_code(
         mutate_and_parse(&base, |v| v["runtimeClass"] = json!("sandbox")),
         "app.compat",

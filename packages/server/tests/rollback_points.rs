@@ -396,7 +396,7 @@ async fn rollback_points_create_verify_restore_and_audit_end_to_end() {
             "token": "t".repeat(32),
             "stage": "applied",
             "fromVersion": "0.3.2",
-            "toVersion": "0.5.0",
+            "toVersion": "0.6.0",
             "channel": "security",
             "trigger": "auto",
             "sha256": "a".repeat(64),
@@ -413,7 +413,7 @@ async fn rollback_points_create_verify_restore_and_audit_end_to_end() {
         json!({
             "schema": 1,
             "token": "t".repeat(32),
-            "toVersion": "0.5.0",
+            "toVersion": "0.6.0",
             "requestedAtMs": 1,
             "source": "auto"
         })

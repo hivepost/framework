@@ -378,7 +378,7 @@ fn updater_helper_waits_for_lock_switches_current_and_launches() {
             "token": "t",
             "stage": "switched",
             "fromVersion": "0.3.0",
-            "toVersion": "0.5.1",
+            "toVersion": "0.6.1",
             "channel": "stable",
             "sha256": "aa",
             "keyFingerprint": "bb",
@@ -396,8 +396,8 @@ fn updater_helper_waits_for_lock_switches_current_and_launches() {
         json!({
             "schema": 1,
             "siteRoot": root.to_string_lossy(),
-            "targetVersion": "0.5.1",
-            "exe": format!("releases/0.5.1/{}", server_binary_name()),
+            "targetVersion": "0.6.1",
+            "exe": format!("releases/0.6.1/{}", server_binary_name()),
             "args": ["--help"],
             "waitPid": 0,
             "waitTimeoutMs": 500,
@@ -431,7 +431,7 @@ fn updater_helper_waits_for_lock_switches_current_and_launches() {
     );
 
     // 成功路径：旧进程持有重启锁；helper 等待锁释放后再切换 current 并拉起新程序。
-    let release_dir = root.join("releases/0.5.0");
+    let release_dir = root.join("releases/0.6.0");
     fs::create_dir_all(&release_dir).unwrap();
     let target_exe = release_dir.join(server_binary_name());
     fs::copy(env!("CARGO_BIN_EXE_hivepost-server"), &target_exe).unwrap();
@@ -442,7 +442,7 @@ fn updater_helper_waits_for_lock_switches_current_and_launches() {
             "token": "t",
             "stage": "switched",
             "fromVersion": "0.3.0",
-            "toVersion": "0.5.0",
+            "toVersion": "0.6.0",
             "channel": "stable",
             "sha256": "aa",
             "keyFingerprint": "bb",
@@ -462,8 +462,8 @@ fn updater_helper_waits_for_lock_switches_current_and_launches() {
         json!({
             "schema": 1,
             "siteRoot": root.to_string_lossy(),
-            "targetVersion": "0.5.0",
-            "exe": format!("releases/0.5.0/{}", server_binary_name()),
+            "targetVersion": "0.6.0",
+            "exe": format!("releases/0.6.0/{}", server_binary_name()),
             "args": ["--help"],
             "waitPid": 0,
             "waitTimeoutMs": 15000,
@@ -506,15 +506,15 @@ fn updater_helper_waits_for_lock_switches_current_and_launches() {
     let result: Value = serde_json::from_str(&fs::read_to_string(&result_path).unwrap()).unwrap();
     assert_eq!(result["ok"], true, "{result}");
     assert_eq!(result["mode"], "helper");
-    assert_eq!(result["targetVersion"], "0.5.0");
+    assert_eq!(result["targetVersion"], "0.6.0");
     assert!(result["launchedPid"].as_u64().unwrap() > 0);
     assert!(!plan_path.exists(), "完成后清理重启计划");
     assert!(root.join("logs/upgrade-restart.log").is_file());
-    // current 已切换到 0.5.0（Unix 符号链接 / Windows 目录联接）。
+    // current 已切换到 0.6.0（Unix 符号链接 / Windows 目录联接）。
     let link_target = fs::read_link(root.join("current")).unwrap();
     assert_eq!(
         link_target.file_name().and_then(|v| v.to_str()),
-        Some("0.5.0")
+        Some("0.6.0")
     );
     if let Some(pid) = result["launchedPid"].as_u64() {
         kill_pid(pid as u32);
@@ -555,9 +555,9 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
         ("X-Hivepost-CSRF", csrf.as_str()),
     ];
 
-    let pkg = release_package("0.5.0");
+    let pkg = release_package("0.6.0");
     pkg_server.set(pkg.clone());
-    let manifest = signed_manifest(&signer, "0.5.0", &pkg, &pkg_url);
+    let manifest = signed_manifest(&signer, "0.6.0", &pkg, &pkg_url);
     let payload = json!({ "manifest": manifest }).to_string();
     let (status, _, body) = post_json(
         port,
@@ -576,8 +576,8 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
     assert_eq!(parsed["upgrade"]["transaction"]["stage"], "applied");
 
     // 用真实服务端程序替换测试包里的占位程序（避免在测试包中携带 70MB 调试二进制）。
-    let release_exe = site.join("releases/0.5.0").join(server_binary_name());
-    assert!(release_exe.is_file(), "apply 应安装发布目录 releases/0.5.0");
+    let release_exe = site.join("releases/0.6.0").join(server_binary_name());
+    assert!(release_exe.is_file(), "apply 应安装发布目录 releases/0.6.0");
     fs::copy(env!("CARGO_BIN_EXE_hivepost-server"), &release_exe).unwrap();
 
     // 切换发布：Unix 自重启 / Windows updater helper；旧进程响应后优雅退出。
@@ -601,7 +601,7 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
         );
         assert!(parsed["upgrade"]["transaction"]["restart"]["planFile"].is_string());
     } else {
-        assert_eq!(parsed["deployment"]["currentRelease"], "0.5.0");
+        assert_eq!(parsed["deployment"]["currentRelease"], "0.6.0");
         assert!(
             parsed["upgrade"]["transaction"]["restart"]["launchedPid"]
                 .as_u64()
@@ -620,7 +620,7 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
         "新版本服务应重新监听同一端口"
     );
 
-    // 新进程启动收尾：事务清除、lastRestart 完成标记、current 指向 0.5.0、审计 restarted。
+    // 新进程启动收尾：事务清除、lastRestart 完成标记、current 指向 0.6.0、审计 restarted。
     // 端口先于收尾逻辑可用（高负载 CI 下存在短窗口），对收尾完成做有界等待。
     let deadline = Instant::now() + Duration::from_secs(10);
     let view = loop {
@@ -639,7 +639,7 @@ async fn switch_restarts_server_and_new_process_finalizes_upgrade() {
         thread::sleep(Duration::from_millis(100));
     };
     assert_eq!(view["upgrade"]["inProgress"], false, "{view}");
-    assert_eq!(view["deployment"]["currentRelease"], "0.5.0");
+    assert_eq!(view["deployment"]["currentRelease"], "0.6.0");
     assert_eq!(view["upgrade"]["lastRestart"]["ok"], true, "{view}");
     assert_eq!(view["upgrade"]["lastRestart"]["mode"], expected_mode);
     assert!(
