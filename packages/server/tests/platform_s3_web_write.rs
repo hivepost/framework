@@ -9,7 +9,7 @@ use hivepost_core::workspace_vault::*;
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -43,10 +43,7 @@ fn seed_hex(byte: u8) -> String {
 }
 
 fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    port
+    support::free_port()
 }
 
 async fn test_database(test_name: &str) -> Option<TestDatabase> {

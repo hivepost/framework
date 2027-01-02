@@ -9,7 +9,7 @@ use hivepost_server::platform::totp::{base32_decode, totp_code_at_step};
 use serde_json::{json, Value};
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::TcpStream;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -21,10 +21,7 @@ const ADMIN_PASSWORD: &str = "Maple-Vault-Pass-Auth-2026";
 const ADMIN_PASSWORD_NEW: &str = "New-Maple-Vault-2026!";
 
 fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    port
+    support::free_port()
 }
 
 fn now_ms() -> u64 {

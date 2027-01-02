@@ -44,10 +44,7 @@ impl Drop for ServerGuard {
 }
 
 fn free_port() -> u16 {
-    let probe = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = probe.local_addr().unwrap().port();
-    drop(probe);
-    port
+    support::free_port()
 }
 
 fn wait_tcp(port: u16, timeout: Duration, label: &str) {
@@ -1072,7 +1069,7 @@ async fn webhooks_reuse_host_and_plugin_events_sign_retry_rotate_and_audit() {
     assert!(task_body["payload"].is_object());
 
     let delivered = wait_for_delivery(port, &admin_cookie, Duration::from_secs(8), |item| {
-        item["deliveryId"] == task_delivery_id
+        item["deliveryId"] == task_delivery_id && item["status"] == "delivered"
     });
     assert_eq!(delivered["status"], "delivered");
     assert_eq!(delivered["attempt"], 1);
@@ -1142,7 +1139,7 @@ async fn webhooks_reuse_host_and_plugin_events_sign_retry_rotate_and_audit() {
         .all(|attempt| attempt["httpStatus"] == 500));
     let healthy_plugin_delivery =
         wait_for_delivery(port, &admin_cookie, Duration::from_secs(8), |item| {
-            item["deliveryId"] == plugin_delivery_id
+            item["deliveryId"] == plugin_delivery_id && item["status"] == "delivered"
         });
     assert_eq!(healthy_plugin_delivery["status"], "delivered");
 
