@@ -149,9 +149,105 @@ WantedBy=timers.target
   5. **切换重启**：把 `current` 指向 `releases/<版本>/`（Unix 原子符号链接 / Windows 目录联接），Unix 自重启、Windows updater helper 重启；新进程启动时收尾并审计 `stage: restarted`。
   - **自动安全更新**：默认关闭，管理员在更新页显式开启并可设 UTC 维护窗口；`update.auto` 任务在窗口内只认官方源 `HIVEPOST_UPDATE_FEED_URL` 且仅接受 `security` 通道，应用到 `applied` 后经 `data/ops/upgrade-switch-request.json` 由服务端 watcher 自动切换重启（`HIVEPOST_SWITCH_REQUEST_POLL_MS`，默认 2000ms）。
   - **扩展更新（插件 / 主题 / 应用）**：`GET /api/console/updates/extensions` 与 `check/stage/upload/apply` 接口，签名 `extension-update-manifest` v1（同一官方更新公钥）；应用插件新增权限或信任重置需 `confirmPermissions: true`。
-  - **回滚点**：创建 / 校验 / 恢复 / 删除（最多 5 个）。恢复会先完整校验、自动进入维护模式、按快照覆盖站点文件并在单事务内重建数据库 schema，完成后建议重启；升级准备、回滚点与恢复都会相互清理/失效旧的升级事务与待切换请求。
+  - **回滚点**：创建 / 校验 / 恢复 / 删除（最多 5 个）。恢复会先完整校验、自动进入维护模式、按快照覆盖站点文件并在单事务内重建数据库 schema，完成后建议重启；恢复后按快照内的 `VERSION` 重新对齐发布指针（有对应 `releases/<版本>/` 时指向它，对应发布不存在时移除陈旧 `current`，避免继续指向被回滚掉的较新发布）。升级准备、回滚点与恢复都会相互清理/失效旧的升级事务与待切换请求。回滚到旧版本后，运行中的新版本进程在重启前做数据库健康检查会因 schema 版本不符报告数据库不可用（`restartRecommended: true`），用恢复出的程序重启后即恢复。
 - **运维 CLI 扩展管理**：`hivepost-server-ops` 还提供 `app-install / app-upgrade / app-list / app-disable / app-enable / app-uninstall / app-purge-schema` 与 `plugin-list / plugin-install / plugin-enable / plugin-disable / plugin-uninstall / plugin-grant / plugin-revoke / plugin-deny / admin-reset-totp`（破坏性应用迁移需 `--confirm-destructive`，配合 `--pre-upgrade-backup`）。
 - **发版**：版本号与 tag 只在明确发版时统一升级并打 `v*` tag；`.github/workflows/release.yml` 产出三平台 zip + `.sha256` 并创建 GitHub Release；`.github/workflows/ci.yml` 与本地门禁一致（fmt / clippy `-D warnings` / `cargo test --workspace` + PostgreSQL 17 / `xtask verify-template`）。
+
+### 6.1 实机升级/回滚演练 runbook（0.4.0 → 0.5.0）
+
+目标：在真实 PostgreSQL 17 上用真实发行包走完控制台升级链路（`prepare → stage → unpack → apply → switch` 重启），确认升级后数据保留、事务收尾与回滚点可恢复到 0.4.0 并再次服务；环境某步不可行时应停下记录卡点，不用单元测试代替实机结论。以下命令以 Windows Git Bash 为例，`$WORK` 为演练目录、`$PG_BIN` 为 PostgreSQL 17 的 `bin`（`initdb`/`pg_ctl`/`psql`）、`$CARGO_TARGET_DIR` 指向构建缓存目录。
+
+1. **构建并打包 0.4.0（只读 worktree，不提交）**：
+
+   ```bash
+   git worktree add --detach "$WORK/wt-040" v0.4.0
+   (cd "$WORK/wt-040" && cargo build -p hivepost-server --bins --release)
+   (cd "$WORK/wt-040" && cargo run -p xtask --release -- package-server \
+     --profile release --skip-build --bin-dir "$CARGO_TARGET_DIR/release" \
+     --out-dir "$WORK/packages/040")
+   ```
+
+   注意 `--skip-build` 时 `xtask` 不感知 `CARGO_TARGET_DIR`，必须显式给 `--bin-dir`。
+2. **构建并打包 0.5.0（当前源码）**：
+
+   ```bash
+   cargo build -p hivepost-server --bins --release
+   cargo run -p xtask --release -- package-server --profile release --skip-build \
+     --bin-dir "$CARGO_TARGET_DIR/release" --out-dir "$WORK/packages/050"
+   ```
+
+3. **启动独立的 PostgreSQL 17 集群并建非超级用户库**：
+
+   ```bash
+   "$PG_BIN/initdb" -D "$WORK/pg" -U postgres -E UTF8 --no-locale --auth=trust
+   "$PG_BIN/pg_ctl" -D "$WORK/pg" -l "$WORK/pg.log" -w -t 30 \
+     -o "-p 55432 -h 127.0.0.1 -c listen_addresses=127.0.0.1" start
+   "$PG_BIN/psql" -h 127.0.0.1 -p 55432 -U postgres -d postgres -v ON_ERROR_STOP=1 \
+     -c "CREATE ROLE hivepost_drill LOGIN NOSUPERUSER NOCREATEDB NOCREATEROLE NOBYPASSRLS PASSWORD '<口令>';" \
+     -c "CREATE DATABASE hivepost_drill OWNER hivepost_drill;"
+   ```
+
+4. **安装 0.4.0 真实站点并写入业务数据**：解压 0.4.0 包到 `$WORK/site-040`，用 `HIVEPOST_DEPLOYMENT=site HIVEPOST_UPDATE_PUBLIC_KEY=<更新公钥> ./hivepost-server --site-dir ... --host 127.0.0.1 --port 43100` 启动，`POST /api/install/run` 传入 `databaseUrl`（`postgres://hivepost_drill:<口令>@127.0.0.1:55432/hivepost_drill?sslmode=disable`）、`siteName`、`adminUsername`、`adminEmail`、`adminPassword` 完成安装；登录后通过 API 准备可核对的数据：发布一条公开内容（`POST /api/console/content/entries`）、上传一张 PNG 媒体（`POST /api/console/content/media/upload`，`application/octet-stream`）、放置并激活自定义主题（`POST /api/themes/active`）+ 主题设置（`POST /api/themes/settings`）、安装并启用 `notes` 插件、保存 SMTP 设置（`POST /api/console/smtp`）、初始化保险柜并创建手动备份（`POST /api/vault/create` → `POST /api/console/backups`）；记录关键文件 SHA-256 与平台 schema 版本（本次实测 0.4.0 为 v13）。
+5. **生成并签名离线更新清单**：用本地演练 Ed25519 密钥（**不要用官方生产私钥**）对 `update-manifest` v1 签名：`schema=1`、`channel=stable`、`version=0.5.0`、`minFromVersion=0.4.0`、`schemaRange={min:1,max:1}`、`package={sha256,sizeBytes}`（离线 `stage/upload` 可省略 `url`）、`releaseNotes`、`publishedAt`、`platforms`；`signature` 为去掉该字段后 JCS 规范化 JSON 的 Ed25519 base64url 签名。站点进程的 `HIVEPOST_UPDATE_PUBLIC_KEY` 必须为对应 SPKI 公钥（base64url）。
+6. **控制台升级链路（实例管理员 + CSRF；以下为 API 语义）**：
+
+   | 步骤 | 请求 | 预期 |
+   |---|---|---|
+   | 准备 | `POST /api/console/updates/upgrade/prepare`，body `{"manifest": <清单>}` | `200`；事务 `rollback-point-ready`、自动创建 `trigger: upgrade` 回滚点、自动开启维护模式；已是最新/不兼容/验签失败分别 `409 upgrade.not-available` / `409 update.incompatible` / `400 update.signature` |
+   | 暂存（离线包上传） | `POST /api/console/updates/upgrade/stage/upload`，body 为 zip 原始字节，`Content-Type: application/zip`（或 `POST .../stage` 走清单 `package.url`） | `200`；事务 `package-staged`，校验包大小/SHA-256/ZIP 结构，落盘 `updates/staging/0.5.0/package.zip` |
+   | 解包校验 | `POST /api/console/updates/upgrade/unpack`，body `{}` | `200`；事务 `package-unpacked`，解包到 `updates/unpacked/0.5.0/`，校验 `VERSION`/内置插件清单/示例主题配置 |
+   | 应用 | `POST /api/console/updates/upgrade/apply`，body `{}` | `200`；事务 `applied`，站点文件覆盖（跳过 `config/hivepost.json`、`data/`、`backups/`、`logs/`、`updates/`），安装 `releases/0.5.0/`，健康检查通过 |
+   | 切换重启 | `POST /api/console/updates/upgrade/switch`，body `{}` | `200`；事务 `switched`；Windows 为 `restart.mode=helper`（`helperPid`/`planFile`），Unix 为 `self`；旧进程退出，新进程监听同一端口 |
+   | 启动收尾 | 轮询 `GET /api/console/updates` | `currentVersion=0.5.0`、`deployment.currentRelease=0.5.0`、`upgrade.inProgress=false`、`upgrade.lastRestart.finalizedAtMs>0 && ok=true`、`data/ops/upgrade-transaction.json` 已清理；审计 `system.upgrade.success` 出现 `stage: restarted` |
+7. **回滚验证**：`POST /api/console/updates/rollback-points/{id}/verify`（`200 ok:true`）→ `POST .../{id}/restore`（body `{}`，`200 ok:true`）。按返回的 `restored` 核对文件/数据库恢复计数与 schema 版本；`VERSION` 与 `data/site-state.json` 回到 0.4.0，`current` 不再指向较新发布；停掉仍在运行的 0.5.0 进程，用站点根目录恢复出的 0.4.0 程序重启，`/readyz` 为 `200`，内容/媒体/主题/插件/设置/备份均可继续访问。**说明**：恢复响应中的健康摘要在仍运行的 0.5.0 进程上计算，数据库检查会因 schema 已回到旧版本（13 ≠ 17）报告 `error` 并建议重启，这是预期的版本不一致信号；重启为恢复出的程序后即恢复正常。
+8. **本次（2027-01-02，Windows + PostgreSQL 17.2）实测结果**：
+   - 0.4.0 包 50 条目 / 21,640,732 字节（SHA-256 `3d550566…78e74`）；0.5.0 包 50 条目 / 24,233,213 字节（修复后 SHA-256 `4afc20ce…5e60f`）。
+   - 0.4.0 站点安装后平台 schema v13；升级 0.5.0 启动后自动迁移到 v17（新增 `auth_handoff_codes`、`tenant_domain_requests` 等），`site-state` 记录 `version=0.5.0`、`previousVersion=0.4.0`。
+   - `prepare → stage/upload → unpack → apply → switch` 全部 `200`，阶段依次 `rollback-point-ready → package-staged → package-unpacked → applied → switched`；Windows updater helper 拉起新进程并收尾成功（`lastRestart.ok=true`、`mode=helper`），旧进程退出，同一端口恢复服务。
+   - 升级后核对：公开内容 200 且正文标记保留；媒体 200 `image/png`；自定义主题 `drill-theme` 仍激活且设置生效；`notes` 插件仍启用；SMTP 配置仍在；备份可通过口令校验；`config/hivepost.json`、自定义主题清单、自定义插件清单、`data/themes/state.json` 的 SHA-256 与升级前一致。
+   - 回滚点（`trigger=upgrade`）快照 71 文件 / 30 表 / 53 行；恢复返回 `filesRestored=71`、`filesRemoved=7`、`database.schemaVersion=13`；`current` 目录联接被移除（不再指向 0.5.0）；用恢复出的 0.4.0 程序重启后启动日志显示 schema v13、0 项迁移，`/readyz` 200，登录/内容/媒体/主题/SMTP/备份/插件全部可用。
+   - 演练发现的缺陷已修复：回滚点恢复到升级前版本时，原 `deployment::repair_current_link` 因较新发布目录仍存在而保留 `current → releases/0.5.0`，与恢复出的 `VERSION=0.4.0` 不一致且会让按发布指针启动的进程继续跑回滚掉的版本；现改为始终以恢复出的 `VERSION` 为准（存在对应发布则对齐，不存在则移除 `current`），并补 `deployment::tests` 回归单测；修复后用同流程重跑升级+回滚，确认 `current` 被移除且 0.4.0 正常服务。
+
+### 6.2 部署冒烟 runbook（租户域路由绑定与 `HIVEPOST_BASE_DOMAIN` 兼容模式）
+
+1. **准备**：按 §2 用 0.5.0 发行包解压出 `$WORK/site-050`（或用同一 0.5.0 程序建独立库），`POST /api/install/run` 安装；在 `config/routes.json` 写入绑定表（示例占位域名）：
+
+   ```json
+   {
+     "schema": 1,
+     "primaryHost": "example.test",
+     "bindings": [
+       { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
+       { "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" },
+       { "id": "studio", "host": "studio.example.test", "pathPrefix": "/", "surface": "studio" },
+       { "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" },
+       { "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" },
+       { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" },
+       { "id": "tenants", "host": "*.example.test", "pathPrefix": "/", "surface": "space", "canonical": true },
+       { "id": "shop", "host": "shop.example.org", "pathPrefix": "/", "surface": "space", "canonical": true, "handle": "tenant-alice" }
+     ]
+   }
+   ```
+
+   仅在本地用 `Host` 头访问即可（无需真实 DNS/TLS），如 `curl -s -H 'Host: shop.example.org' http://127.0.0.1:43101/`。登录管理员后创建成员 `tenant-alice`，发一篇公开内容用于核对页面/feed。
+2. **验收项与本次实测结果**：
+
+   | 场景 | 请求（`Host` + 路径） | 预期 / 实测 |
+   |---|---|---|
+   | 自定义域根 | `shop.example.org` `GET /` | `200`；canonical 为 `http://shop.example.org/`，渲染 `@tenant-alice` |
+   | 通配租户根 | `tenant-alice.example.test` `GET /` | `200`；canonical 指向自定义域 `http://shop.example.org/`（自定义域优先于通配） |
+   | 租户 feed | 上述两主机 `GET /feed.xml` | `200` `application/rss+xml`；频道/自链接指向 `http://shop.example.org/` 与 `/feed.xml` |
+   | 租户只读 | `shop.example.org` `POST /`、`/api/auth/me`、`/api/studio/content`、`/api/console/overview` | 写 `405 http.method-not-allowed`；接口 `404 http.not-found` |
+   | 其他只读路径 | `shop.example.org` `GET /c/post/tenant-smoke-post` | `302` 回主域名同路径 `http://example.test/c/post/tenant-smoke-post` |
+   | 保留/非法主机 | `www.example.test`、`bad_label.example.test` | `404`；语法非法 `403 auth.host` |
+   | 主域名空间入口 | `example.test` `GET /space/tenant-alice`、`/space/tenant-alice/feed.xml` | `302` 到 `http://shop.example.org/` 与 `/feed.xml` |
+   | 站点地图 | `example.test` `GET /sitemap.xml` | 含 `<loc>http://shop.example.org/</loc>`，不含主域名旧路径 |
+   | 健康页 | `GET /api/console/health` | `checks[id=routing].status=ok`；总体 `warning` 来自未配置 SMTP 通知等既有项 |
+   | 改名 | 成员 `POST /api/account/profile` 把 handle 改为 `tenant-bob` | `200`；旧通配主机 `tenant-alice.example.test` 的 `/` 与 `/feed.xml` 均 `302` 到 `http://tenant-bob.example.test/…`；`shop.example.org/` 因绑定 handle 陈旧 `302` 离开到 `http://tenant-bob.example.test/` |
+   | 陈旧告警 | `GET /api/console/health` | 总体降级；`routing.status=warning`、`summary` 含失效数量与首个 host `shop.example.org`；`staleBindings[0]={bindingId:"shop",kind:"custom-domain",handle:"tenant-alice",host:"shop.example.org",syncHandle:"tenant-bob"}` |
+   | 同步 handle | `POST /api/console/routing/tenant-bindings/sync-handle` `{"bindingId":"shop"}` → 加 `"confirmDangerous":true` 重试 | 未确认 `409 routing.confirm-required` 且 `config/routes.json` 不改；确认后 `200`，磁盘 `handle` 改为 `tenant-bob`，热加载后 `shop.example.org/` 恢复 `200` 且 canonical 为自身、通配主机 canonical 指向 `shop.example.org`、主域名 `/space/tenant-bob` `302` 到自定义域、健康 `routing=ok` |
+   | 审计 | `GET /api/console/audit?action=routing.binding.update` | `detail`: `{"via":"tenant-handle-sync","bindingId":"shop","host":"shop.example.org","bindingFieldKeys":["handle"],"bindingCount":8,"previousBindingCount":8,"updatedCount":1,"addedCount":0,"removedCount":0,"changedFields":["bindings"],"dangerousKinds":["tenant-domain"],"confirmDangerous":true,"primaryHost":"example.test","aliasRedirect":"temporary"}`，仅元信息、不含整张绑定表 |
+   | 兼容模式 | 移走 `config/routes.json`，以 `HIVEPOST_BASE_DOMAIN=example.test` 重启 | 启动正常，`/readyz` `200`；`tenant-bob.example.test/` `200` 且 canonical 为自身；主域名 `/space/tenant-bob` `302` 到通配主机；精确 `space.example.test/tenant-bob` `200`；`www.example.test` `404`；`studio.example.test/api/auth/me` `200`；控制台路由视图 `source=base-domain-env`、`envLocked=true`、保存 `409 routing.env-conflict` |
 
 ## 7. 监控与故障排查
 
@@ -159,7 +255,7 @@ WantedBy=timers.target
 |---|---|
 | `GET /readyz` | 就绪探针（无需登录）：`{"checks":{"database":"ok","disk":"ok"},"status":"ready"}`；数据库或数据目录不可用时返回非 ready |
 | `GET /metrics` | Prometheus 文本指标（`text/plain; version=0.0.4`，无 CORS、`no-store`）。回环可直接访问；非回环需要 `Authorization: Bearer <HIVEPOST_METRICS_TOKEN>`；未配置令牌时非回环 403。只含低基数标签（路由模板、状态类），**不含**用户/工作区 id、IP、查询串、错误消息 |
-| 控制台「系统 → 站点健康」 | 数据库可写、数据目录可写、SMTP 与通知邮箱、定时备份状态、维护模式五项检查与总体状态 |
+| 控制台「系统 → 站点健康」 | 数据库可写、数据目录可写、SMTP 与通知邮箱、定时备份状态、维护模式、路由与租户域六项检查与总体状态 |
 | `logs/` 与标准输出 | 结构化 JSONL；请求日志含 `request_id`、`actor`、`status`、`latency_ms` |
 | 控制台「系统 → 审计」 | 实例与工作区管理操作审计（动作、结果、目标、元信息），不含正文与密钥 |
 | 控制台「系统 → 任务 / 事件」 | 内置任务到期与最近运行；宿主与插件事件记录 |

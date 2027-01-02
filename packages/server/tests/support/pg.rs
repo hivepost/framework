@@ -100,8 +100,6 @@ impl PgCluster {
     fn start(bin_dir: &Path) -> Result<Self, String> {
         let temp = tempfile::tempdir().map_err(|error| format!("创建临时目录失败：{error}"))?;
         let data_dir = temp.path().join("data");
-        let log_file = temp.path().join("pg.log");
-        let port = free_port()?;
         let init_output = Command::new(bin_dir.join(exe("initdb")))
             .arg("-D")
             .arg(&data_dir)
@@ -121,33 +119,48 @@ impl PgCluster {
                 String::from_utf8_lossy(&init_output.stderr)
             ));
         }
-        let status = Command::new(bin_dir.join(exe("pg_ctl")))
-            .arg("-D")
-            .arg(&data_dir)
-            .arg("-l")
-            .arg(&log_file)
-            .arg("-o")
-            .arg(format!(
-                "-p {port} -h 127.0.0.1 -c listen_addresses=127.0.0.1"
-            ))
-            .arg("-w")
-            .arg("-t")
-            .arg("30")
-            .arg("start")
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status()
-            .map_err(|error| format!("启动临时 PostgreSQL 失败：{error}"))?;
-        if !status.success() {
+        // 同一测试二进制内的用例并行运行，`free_port` 释放探针后到 PostgreSQL 真正绑定之间
+        // 可能被其它用例抢到同一端口；遇到端口占用时换一个端口重试（最多 5 次）。
+        let mut last_error = String::new();
+        for attempt in 0..5 {
+            let port = free_port()?;
+            let log_file = temp.path().join(format!("pg-{attempt}.log"));
+            let status = Command::new(bin_dir.join(exe("pg_ctl")))
+                .arg("-D")
+                .arg(&data_dir)
+                .arg("-l")
+                .arg(&log_file)
+                .arg("-o")
+                .arg(format!(
+                    "-p {port} -h 127.0.0.1 -c listen_addresses=127.0.0.1"
+                ))
+                .arg("-w")
+                .arg("-t")
+                .arg("30")
+                .arg("start")
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status()
+                .map_err(|error| format!("启动临时 PostgreSQL 失败：{error}"))?;
+            if status.success() {
+                return Ok(Self {
+                    _temp: temp,
+                    bin_dir: bin_dir.to_path_buf(),
+                    data_dir,
+                    port,
+                });
+            }
             let log = std::fs::read_to_string(&log_file).unwrap_or_default();
-            return Err(format!("启动临时 PostgreSQL 失败：{log}"));
+            last_error = format!("启动临时 PostgreSQL 失败：{log}");
+            let port_conflict = log.contains("could not bind")
+                || log.contains("could not create any TCP/IP sockets")
+                || log.contains("Address already in use")
+                || log.contains("通常每个套接字地址");
+            if !port_conflict {
+                break;
+            }
         }
-        Ok(Self {
-            _temp: temp,
-            bin_dir: bin_dir.to_path_buf(),
-            data_dir,
-            port,
-        })
+        Err(last_error)
     }
 
     fn url(&self) -> String {

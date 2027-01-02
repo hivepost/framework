@@ -527,11 +527,26 @@ pub(crate) fn switch_current(root: &Path, version: &str) -> Result<(), String> {
     result
 }
 
-/// 回滚点恢复站点文件后对齐 `current`：指向存在的发布；发布不存在时按恢复出的 `VERSION`
-/// 尝试回到对应发布，仍不存在则移除悬空链接。
+/// 回滚点恢复站点文件后按恢复出的 `VERSION` 对齐 `current`：存在对应发布时指向它；
+/// 对应发布不存在（例如恢复到升级前版本、只有较新版本发布目录）时移除 `current`，
+/// 避免继续指向被回滚掉的较新发布；读不到 `VERSION` 时仅清理悬空/不完整链接。
 pub(crate) fn repair_current_link(root: &Path) {
     let link = current_link_path(root);
     if fs::symlink_metadata(&link).is_err() {
+        return;
+    }
+    let restored_version = fs::read_to_string(root.join("VERSION"))
+        .ok()
+        .and_then(|text| parse_version_file(&text));
+    if let Some(version) = restored_version {
+        if release_dir(root, &version).is_dir() && release_has_server(&release_dir(root, &version))
+        {
+            if read_current_version(root).as_deref() != Some(version.as_str()) {
+                let _ = switch_current(root, &version);
+            }
+            return;
+        }
+        remove_current_link(root);
         return;
     }
     if let Some(version) = read_current_version(root) {
@@ -540,20 +555,7 @@ pub(crate) fn repair_current_link(root: &Path) {
             return;
         }
     }
-    let version = fs::read_to_string(root.join("VERSION"))
-        .ok()
-        .and_then(|text| parse_version_file(&text));
-    match version {
-        Some(version)
-            if release_dir(root, &version).is_dir()
-                && release_has_server(&release_dir(root, &version)) =>
-        {
-            let _ = switch_current(root, &version);
-        }
-        _ => {
-            remove_current_link(root);
-        }
-    }
+    remove_current_link(root);
 }
 
 fn parse_version_file(text: &str) -> Option<String> {
@@ -1167,6 +1169,26 @@ mod tests {
         fs::write(release_09.join("hivepost-server"), b"x").unwrap();
         switch_current(&root, "0.9.0").unwrap();
         fs::remove_dir_all(&release_09).unwrap();
+        repair_current_link(&root);
+        assert_eq!(read_current_version(&root), Some("0.4.0".to_string()));
+        assert!(current_link_path(&root).join("hivepost-server").is_file());
+
+        // current 指向仍存在的较新发布（0.5.0），但恢复出的 VERSION 是没有发布目录的 0.4.0
+        // （升级后回滚到升级前版本）→ 移除 current，避免继续指向被回滚掉的较新发布。
+        fs::remove_dir_all(&release_04).unwrap();
+        let release_05 = release_dir(&root, "0.5.0");
+        fs::create_dir_all(&release_05).unwrap();
+        fs::write(release_05.join("hivepost-server"), b"y").unwrap();
+        switch_current(&root, "0.5.0").unwrap();
+        repair_current_link(&root);
+        assert_eq!(read_current_version(&root), None);
+        assert!(!current_link_path(&root).exists());
+
+        // 恢复到存在对应发布目录的版本（0.4.0）→ current 回到 0.4.0（即使 0.5.0 仍存在）。
+        let release_04 = release_dir(&root, "0.4.0");
+        fs::create_dir_all(&release_04).unwrap();
+        fs::write(release_04.join("hivepost-server"), b"x").unwrap();
+        switch_current(&root, "0.5.0").unwrap();
         repair_current_link(&root);
         assert_eq!(read_current_version(&root), Some("0.4.0".to_string()));
         assert!(current_link_path(&root).join("hivepost-server").is_file());

@@ -707,7 +707,13 @@ fn walk_site_files(
         .collect();
     children.sort();
     for path in children {
-        let meta = fs::symlink_metadata(&path).map_err(|e| format!("读取站点文件信息失败：{e}"))?;
+        // 运行中的站点会原子替换/清理运行时文件：目录项在列举后消失（NotFound）时跳过，
+        // 其它读取错误仍 fail-closed。
+        let meta = match fs::symlink_metadata(&path) {
+            Ok(meta) => meta,
+            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(error) => return Err(format!("读取站点文件信息失败：{error}")),
+        };
         if meta.file_type().is_symlink() {
             continue;
         }
@@ -736,7 +742,13 @@ fn walk_site_files(
             .filter(|value| *value <= MAX_TOTAL_BYTES)
             .ok_or_else(|| "站点文件总大小超过回滚点上限".to_string())?;
         let data = if with_content {
-            fs::read(&path).map_err(|e| format!("读取站点文件失败（{rel_str}）：{e}"))?
+            match fs::read(&path) {
+                Ok(data) => data,
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(error) => {
+                    return Err(format!("读取站点文件失败（{rel_str}）：{error}"));
+                }
+            }
         } else {
             Vec::new()
         };
