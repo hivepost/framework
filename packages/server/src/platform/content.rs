@@ -3050,6 +3050,73 @@ pub async fn active_public_handle_exists(
         .map_err(|_| "读取账号状态失败".to_string())
 }
 
+/// 某旧 handle 对应的**启用**账号当前公开 handle 列表（`previous_handles` 匹配，
+/// `lower(COALESCE(public_handle, username))` 去重排序）：供控制台把陈旧自定义域绑定的
+/// `handle` 同步到账号改名后的当前 handle（0 个=账号停用/不存在，>1 个=歧义，均不自动同步）。
+pub async fn current_handles_for_previous(
+    state: &PlatformWebState,
+    previous: &str,
+) -> Result<Vec<String>, String> {
+    let normalized = previous.trim().to_ascii_lowercase();
+    if normalized.is_empty() || normalized.chars().count() > 128 {
+        return Ok(Vec::new());
+    }
+    state
+        .db
+        .run(move |client| {
+            let normalized = normalized.clone();
+            Box::pin(async move {
+                let rows = client
+                    .query(
+                        "SELECT DISTINCT lower(COALESCE(public_handle, username)) AS handle
+                         FROM hivepost_platform.accounts
+                         WHERE status = 'active' AND $1 = ANY(previous_handles)
+                         ORDER BY handle",
+                        &[&normalized],
+                    )
+                    .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect())
+            })
+        })
+        .await
+        .map_err(|_| "读取账号状态失败".to_string())
+}
+
+/// 停用（非 `active`）账号的公开 handle 列表（`lower(COALESCE(public_handle, username))`），
+/// 排除已被任一启用账号当前占用的 handle：用于通配租户子域健康检查（`{handle}.<base>` 将 404）。
+pub async fn inactive_public_handles(state: &PlatformWebState) -> Result<Vec<String>, String> {
+    state
+        .db
+        .run(|client| {
+            Box::pin(async move {
+                let rows = client
+                    .query(
+                        "SELECT DISTINCT lower(COALESCE(a.public_handle, a.username)) AS handle
+                         FROM hivepost_platform.accounts a
+                         WHERE a.status <> 'active'
+                           AND NOT EXISTS (
+                             SELECT 1 FROM hivepost_platform.accounts b
+                             WHERE b.status = 'active'
+                               AND lower(COALESCE(b.public_handle, b.username))
+                                   = lower(COALESCE(a.public_handle, a.username))
+                           )
+                         ORDER BY handle",
+                        &[],
+                    )
+                    .await?;
+                Ok(rows
+                    .into_iter()
+                    .map(|row| row.get::<_, String>(0))
+                    .collect())
+            })
+        })
+        .await
+        .map_err(|_| "读取账号状态失败".to_string())
+}
+
 /// 公开个人空间：按公开 handle（大小写不敏感）查启用账号及其已发布内容；
 /// 未命中时查历史 handle（`previous_handles`），命中且账号启用则返回 302 目标；
 /// 账号停用或不存在一律 NotFound（不区分，避免泄露停用账号）。

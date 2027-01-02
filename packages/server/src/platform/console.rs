@@ -473,7 +473,13 @@ async fn tasks_get(
     .into_response()
 }
 
-fn health_check(id: &str, label: &str, status: &str, summary: String, detail: &str) -> Value {
+pub(crate) fn health_check(
+    id: &str,
+    label: &str,
+    status: &str,
+    summary: String,
+    detail: &str,
+) -> Value {
     json!({
         "id": id,
         "label": label,
@@ -483,7 +489,7 @@ fn health_check(id: &str, label: &str, status: &str, summary: String, detail: &s
     })
 }
 
-/// 站点健康检查（仅实例管理员）：数据库、数据目录、SMTP/通知、定时备份、维护模式。
+/// 站点健康检查（仅实例管理员）：数据库、数据目录、SMTP/通知、定时备份、维护模式、路由与租户域。
 /// 只做只读探针与写后即删的磁盘探针，不返回连接串、口令或路径。
 async fn health_view(
     State(state): State<PlatformWebState>,
@@ -497,7 +503,8 @@ async fn health_view(
 }
 
 /// 站点健康检查（宿主内置工具与控制台共用；调用方负责鉴权）：数据库、数据目录、
-/// SMTP/通知、定时备份、维护模式。只做只读探针与写后即删的磁盘探针，不返回连接串、口令或路径。
+/// SMTP/通知、定时备份、维护模式、路由与租户域。只做只读探针与写后即删的磁盘探针，
+/// 不返回连接串、口令或路径。
 pub(crate) async fn collect_site_health(state: &PlatformWebState) -> Value {
     let now_ms = site_backup::now_unix_ms();
     let settings = load_settings(&state.data_dir);
@@ -635,6 +642,9 @@ pub(crate) async fn collect_site_health(state: &PlatformWebState) -> Value {
             "",
         )
     });
+
+    // 路由与租户域：具体判定与 DB 校验口径见 `routing_console::routing_health_check`。
+    checks.push(super::routing_console::routing_health_check(state).await);
 
     let has_error = checks.iter().any(|check| check["status"] == "error");
     let has_warning = checks.iter().any(|check| check["status"] == "warning");

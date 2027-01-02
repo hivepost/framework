@@ -182,7 +182,7 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 |---|---|---|
 | 总览 / 区块 | `GET /api/console/overview`、`GET /api/console/sections` | 总览（含 `updateBadge`、待切换提示）；插件控制台槽位 |
 | 站点设置 | `GET/POST /api/console/maintenance`、`GET/POST /api/console/smtp`、`POST /api/console/smtp/test`、`GET/POST /api/console/updates/settings` | 维护模式、SMTP 配置与测试发信（口令只写不回显）、更新通道/自动安全更新/维护窗口 |
-| 路由与域名 | `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview` | 路由绑定表只读视图（来源/热加载错误）、编辑保存写回 `config/routes.json`（校验 + 原子写 0600 + 危险变更二次确认）、恢复内置默认、Host+method+path 解析预览；审计 `routing.binding.update`/`routing.binding.delete` 仅元信息 |
+| 路由与域名 | `GET/POST/DELETE /api/console/routing`、`POST /api/console/routing/preview`、`POST /api/console/routing/tenant-bindings/sync-handle` | 路由绑定表只读视图（来源/热加载错误）、编辑保存写回 `config/routes.json`（校验 + 原子写 0600 + 危险变更二次确认）、恢复内置默认、Host+method+path 解析预览；`sync-handle`（`{ bindingId, confirmDangerous? }`）将失效自定义域绑定的 `handle` 同步为原账号改名后的当前公开 handle（复用同一原子写/热加载/危险确认/审计，`via: "tenant-handle-sync"`；错误 `404 routing.binding-not-found`、`409 routing.sync-not-applicable|routing.handle-current|routing.handle-sync-unavailable|routing.handle-sync-conflict|routing.confirm-required|routing.not-configured`）；审计 `routing.binding.update`/`routing.binding.delete` 仅元信息 |
 | 用户与账号安全 | `POST /api/console/users/manage`、`POST /api/console/privacy/export`、插件 `user-admin` 的 `users.manage` | 账号管理（创建/重置/停用等，见 `console.rs`）、按用户名代导出隐私归档、初始邀请/口令重置 |
 | 内容与媒体 | `/api/console/content`、`/api/console/content/entries*`、`/api/console/content/preview`、`/api/console/content/types*`、`/api/console/content/terms*`、`/api/console/content/media*` | 类型化内容、字段契约、分类标签、媒体库、结构化块预览校验 |
 | 主题与扩展 | `/api/themes*`、`/api/themes/{id}/preview|screenshot`、`/api/platform/admin/plugins*`、`/api/platform/admin/apps*`、`/api/console/capabilities*` | 主题列表/设置/预览/缩略图；插件与应用安装、启用、授权/拒绝/撤销、卸载；能力动作目录与待确认调用批准/执行/拒绝 |
@@ -191,7 +191,13 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 | 备份与恢复 | `/api/console/backups*`（含 `{name}/download|verify`）、`/api/console/backup-retention`、`/api/console/backup-retention/{preview,cleanup}` | 备份列表/创建/下载/删除、备份校验、保留策略与清理 |
 | 任务、事件、提醒 | `/api/console/tasks`、`/api/console/events`、`/api/console/events/publish`、`/api/console/notices/{id}/read`、`/api/console/notices/read-all` | 内置任务与到期状态、事件目录/发布/最近事件、站内系统提醒 |
 | 自定义域申请 | `GET /api/console/routing/domain-requests`、`POST /api/console/routing/domain-requests/{id}/approve`、`POST /api/console/routing/domain-requests/{id}/reject` | 列出申请（默认仅 `pending`/`verified`，`?status=all` 含终态；字段不含 token/token_hash）；批准 `verified` 申请（复用路由控制台同一写盘/热加载流程，向 `config/routes.json` 追加 `{ id: "tenant-domain-<requestId>", host, pathPrefix: "/", surface: "space", canonical: true, handle }`）；拒绝（可选 `{ reason? }` ≤ 500 字去控制字符）；仅实例管理员 + CSRF；审计 `tenant.domain.approve` / `tenant.domain.reject` 仅元信息 |
-| 健康与审计 | `GET /api/console/health`、`GET /api/console/audit` | 五项站点健康检查、实例/工作区审计分页查询 |
+| 健康与审计 | `GET /api/console/health`、`GET /api/console/audit` | 六项站点健康检查（`database`/`disk`/`smtp`/`backup`/`maintenance`/`routing`）、实例/工作区审计分页查询 |
+
+**站点健康检查（`GET /api/console/health`）**：返回 `{ status, version, checkedAtMs, checks[] }`；`status` 为所有检查项的最高级别（`error` > `warning` > `ok`），`checks[]` 固定六项并将 `id`/`label`/`status`/`summary`/`detail` 呈现给控制台。新增第六项 `routing`（标签「路由与租户域」，只读）：
+- `config/routes.json` 运行期热加载失败（`lastError`，仍沿用上一份有效绑定表、重启会拒绝启动）→ `error`（不附 `staleBindings`）；
+- 现存租户绑定中 `handle` 已不是启用账号当前公开 handle → `warning`：`summary` 含失效数量与首个示例 `host`（如 `发现 2 个失效租户绑定（首个：shop.example.org）`），`detail` 指引到「系统 → 路由与域名」，并附 `staleBindings: [{ bindingId, host, kind: "custom-domain"|"wildcard", handle, syncHandle }]`；`kind: "custom-domain"` 为精确自定义域绑定（绑定里的 `handle` 失效，`syncHandle` 仅在旧 handle 唯一对应某启用账号改名后的当前合法 handle 且未被占用时给出，否则 `null`）；`kind: "wildcard"` 为通配 `*.base` 下停用账号（未被启用账号占用）的当前 handle 子域（会 404）；启用账号改名后的旧 handle 子域仍 302 到新规范入口，不算失效；
+- 全部有效或未启用租户绑定 → `ok`。
+响应仍不返回连接串、口令、密钥或路径；`host__system-health` 复用同一输出。
 | 集成 | `/api/console/integrations/tokens*`、`/api/console/integrations/webhooks*` | API Token 与 Webhook 管理 |
 
 ### 3.6 集成接口（Bearer Token / Webhook）
@@ -237,6 +243,6 @@ Agent 的消息发送、继续、重试支持 `?stream=1`：响应 `Content-Type
 
 **审计动作**：`tenant.domain.request`（`accountId`、`host`、`requestId`）、`tenant.domain.verify`（成功 `reason=matched` / 失败 `reason=failed|rate-limit`）、`tenant.domain.approve`、`tenant.domain.reject`、`tenant.domain.cancel`；均为实例审计元信息，绝不记录明文 token 或 `token_hash`。
 
-**已知限制**：已批准并写入 `routes.json` 的绑定不会随 handle 改名或账号停用自动回收/更新；撤销方式是由管理员在「系统 → 路由与域名」删除或替换该绑定。HivePost 不做验证即生效与自动 TLS 签发，上线前需自行配置该域名的 DNS A/AAAA/CNAME 与证书（见 [deployment.md](deployment.md) §3.1.1）。
+**已知限制**：已批准并写入 `routes.json` 的绑定不会随 handle 改名或账号停用自动回收/更新；撤销方式是由管理员在「系统 → 路由与域名」删除或替换该绑定，或对失效自定义域绑定执行 `POST /api/console/routing/tenant-bindings/sync-handle` 同步 handle（站点健康 `routing` 项告警并指引，见 [tenant-hosts.md](tenant-hosts.md) §10）。HivePost 不做验证即生效与自动 TLS 签发，上线前需自行配置该域名的 DNS A/AAAA/CNAME 与证书（见 [deployment.md](deployment.md) §3.1.1）。
 
 工作区端到端加密相关接口（`/api/workspaces*`、`/api/vault*`、`/api/plugins*`、`/api/facts`、`/api/actions*`、`/api/jobs*` 等）属于 `/workspace` 内的普通工作区与保险柜运行时，按工作区成员角色与设备签名校验，详见 README「工作区与保险柜」与 `packages/server/src/platform/workspace*.rs`。

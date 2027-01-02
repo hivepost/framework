@@ -4155,7 +4155,7 @@
   }
 
   function viewHealth() {
-    var wrap = h('div', null, pageHead('系统', '站点健康', '数据库、磁盘、邮件通知、定时备份与对外服务的快速体检。'));
+    var wrap = h('div', null, pageHead('系统', '站点健康', '数据库、磁盘、邮件通知、定时备份、对外服务与路由租户域绑定的快速体检。'));
     if (state.healthError) {
       wrap.appendChild(h('div', { class: 'notice error', text: state.healthError }));
     }
@@ -4199,6 +4199,34 @@
         h('p', { class: 'item-desc', text: check.summary || '' })
       );
       if (check.detail) body.appendChild(h('div', { class: 'item-meta', text: check.detail }));
+      if (check.id === 'routing' && Array.isArray(check.staleBindings) && check.staleBindings.length) {
+        var staleList = h('div', { class: 'item-list', id: 'health-stale-tenant-bindings' });
+        check.staleBindings.forEach(function (item) {
+          var staleBody = h('div', { class: 'item-body' },
+            h('div', { class: 'item-title-row' },
+              h('h4', { class: 'item-title mono', text: item.host || '—' }),
+              h('span', { class: 'badge warn', text: item.kind === 'wildcard' ? '通配子域' : '自定义域' })
+            ),
+            h('p', { class: 'item-desc', text: 'handle「' + (item.handle || '—') + '」已不是启用账号的当前公开 handle' })
+          );
+          if (item.syncHandle) {
+            staleBody.appendChild(h('div', { class: 'card-foot' },
+              h('button', {
+                class: 'btn btn-sm', type: 'button',
+                text: '同步 handle 为「' + item.syncHandle + '」',
+                onclick: function () { syncTenantBindingHandle(item, this); }
+              })
+            ));
+          }
+          staleList.appendChild(h('div', { class: 'item' }, staleBody));
+        });
+        body.appendChild(staleList);
+      }
+      if (check.id === 'routing' && (st === 'warning' || st === 'error')) {
+        body.appendChild(h('div', { class: 'card-foot' },
+          h('button', { class: 'btn btn-sm', type: 'button', text: '前往路由与域名', onclick: function () { navigate('routing'); } })
+        ));
+      }
       list.appendChild(h('div', { class: 'item' }, body));
     });
     wrap.appendChild(h('section', { class: 'card' },
@@ -4207,6 +4235,34 @@
       list
     ));
     return wrap;
+  }
+
+  async function syncTenantBindingHandle(item, button) {
+    if (!item || !item.syncHandle) return;
+    var confirmed = await showConfirmDialog({
+      title: '同步租户绑定 handle',
+      desc: '将把 config/routes.json 中该自定义域绑定的旧 handle 改写为账号改名后的当前公开 handle，并立即热加载生效；此变更属于危险变更（租户域映射），会改变该自定义域的规范入口与对外内容。',
+      rows: [
+        ['主机', item.host || '—'],
+        ['原 handle', item.handle || '—'],
+        ['同步为', item.syncHandle]
+      ],
+      confirmText: '确认同步',
+      danger: true
+    });
+    if (!confirmed) return;
+    if (button) button.disabled = true;
+    try {
+      await api('POST', '/api/console/routing/tenant-bindings/sync-handle', {
+        bindingId: item.bindingId,
+        confirmDangerous: true
+      });
+      toast('已同步租户绑定 handle 并热加载生效', 'success');
+      await refreshHealth();
+    } catch (err) {
+      if (button) button.disabled = false;
+      toast((err && err.message) || String(err), 'error');
+    }
   }
 
   /* -------------------- 视图：更新 -------------------- */

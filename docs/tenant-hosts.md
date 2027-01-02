@@ -152,6 +152,31 @@
 
 **已知限制**
 
-- 已批准并写入 `routes.json` 的绑定不会随 handle 改名或账号停用自动回收或改写 `handle`；需要撤销/更换时由管理员在控制台「系统 → 路由与域名」删除或替换该绑定（删除/更换租户绑定会触发危险变更二次确认）。
+- 已批准并写入 `routes.json` 的绑定不会随 handle 改名或账号停用自动回收或改写 `handle`；需要撤销/更换时由管理员在控制台「系统 → 路由与域名」删除或替换该绑定（删除/更换租户绑定会触发危险变更二次确认）。切片 ⑥ 起由站点健康检查「路由与租户域」项告警，并提供管理员显式「同步 handle」动作（见 §10）。
 - 审批前需运维自行把该域名 DNS（`A`/`AAAA`/`CNAME`）指向反代并准备 TLS 证书；DNS 验证使用 TXT `_hivepost.<host>`；审批不校验 A/AAAA 记录是否存在。
 - 测试：`tests/tenant_domains.rs`（真实 PG 17 + 站点进程 + 本地 UDP 假 DNS 应答器）覆盖迁移 16→17、成员鉴权/CSRF、创建与哈希存储、host 校验矩阵、handle 要求、配额/冲突、DNS 匹配/错值/无记录/畸形应答/超时/重复幂等/限流、审批写盘与热加载、前置条件（env/内置默认/无 primaryHost/handle 失效/停用/等待期冲突）、拒绝/取消、并发审批仅一次与审计元信息。
+
+## 10. 租户域收口（切片 ⑥：绑定与账号状态一致性 + 站点健康检查）
+
+**问题**：`routes.json` 中的租户绑定是静态记录（精确自定义域 `handle`、通配 `*.base`），`resolve` 纯内存解析、不查库；账号改公开 handle 或停用后，绑定里的 `handle` 变陈旧：租户主机 `/` 仍改写为 `/space/<旧 handle>`，随后旧 handle 302 离开（跳到新 handle 的规范入口，自定义域静默失效）或 404。
+
+**站点健康检查（`GET /api/console/health` 第六项 `routing`，标签「路由与租户域」）**
+
+- 只读探针：`routing_health_check`（`platform/routing_console.rs`）复用 `RoutingTable::tenant_custom_domains` / `tenant_wildcard_bases`、`content::active_public_handle_exists`（`lower(COALESCE(public_handle, username))` 且 `status='active'`）、`content::inactive_public_handles` 与 `routing::valid_tenant_handle`；不新造判定口径，不在 `resolve` 中查库，不改 `resolve` 优先级与只读语义。
+- `lastError`（`config/routes.json` 运行期热加载失败、仍沿用上一份有效表）→ 该项 `error`（文件非法时重启会拒绝启动），并指引到「系统 → 路由与域名」修复/重新保存。
+- 陈旧绑定 → `warning`：`summary` 给数量与首个示例 `host`；`detail` 指引到「系统 → 路由与域名」处理；附 `staleBindings[]`（`bindingId`、`host`、`kind: "custom-domain"|"wildcard"`、`handle`、`syncHandle`）供控制台渲染处理按钮：
+  - **精确自定义域绑定**：绑定 `handle` 不是任何启用账号的当前公开 handle（账号改名/停用/不存在）→ 失效，示例 host 即该自定义域主机；若旧 handle 仅对应唯一启用账号改名后的当前 handle（合法租户 label 且未被其它绑定占用）则 `syncHandle` 给出可同步目标，否则为 `null`。
+  - **通配 `*.base` 绑定**：表内不存固定 `handle`；仅停用账号（且未被启用账号占用）的公开 handle 推导出的 `{handle}.<base>` 会 404，记为失效通配子域。启用账号改名后的旧 handle 子域仍按 §4 设计 302 到新规范入口，不算失效（不误报）。
+- 全部有效或未启用租户绑定 → `ok`；总体健康状态随该项降级（`warning`/`error` 参与聚合）。
+
+**管理员处理动作（`POST /api/console/routing/tenant-bindings/sync-handle`）**
+
+- 仅实例管理员 + CSRF；仅在 `routes.json` 模式可用（`HIVEPOST_BASE_DOMAIN` → `409 routing.env-conflict`；内置默认未落盘 → `409 routing.not-configured`）。
+- 请求 `{ bindingId, confirmDangerous? }`；仅对带 `handle` 的精确自定义域绑定有效（非自定义域 → `409 routing.sync-not-applicable`；不存在 → `404 routing.binding-not-found`）。
+- 服务端重新校验：绑定 handle 必须已失效（仍有效 → `409 routing.handle-current`）；旧 handle 必须只对应唯一启用账号的改名后当前 handle（停用/歧义/新 handle 不合法或被占用 → `409 routing.handle-sync-unavailable`）；新表仍走 `RoutingTable::from_json` 校验（冲突 → `409 routing.handle-sync-conflict`）。
+- 危险确认：变更命中 `tenant-domain`，未带 `confirmDangerous: true` → `409 routing.confirm-required`（附 `dangers[]`），不改文件。
+- 写盘复用 `routing_console::write_routing_table`（原子写、Unix `0600`、热加载）与 `record_routing_change_audit`（`routing.binding.update`，`via: "tenant-handle-sync"`、`bindingId`、`host`、`bindingFieldKeys` 含 `handle`、`dangerousKinds` 含 `tenant-domain`；不落整表）。不改 `routes.json` 字段结构、不加迁移（schema 仍 v17）、不加新表、不新增依赖；停用账号只告警，由管理员在路由页删除/替换绑定或在账号管理恢复启用。
+
+**控制台提示**：站点健康页「路由与租户域」项展示失效绑定列表；可同步条目提供「同步 handle 为「<新 handle>」」按钮（二次确认后调用同步接口并刷新健康），并提供「前往路由与域名」入口；`i18n.js` 同步中英词条。
+
+**测试**：`tests/tenant_domains.rs` 新增 `tenant_binding_health_sync_handle_stale_detection_and_audit`（真实 PostgreSQL 17 + 站点进程）：正常绑定不误报且总体 `ok`；改名后陈旧自定义域绑定告警（数量/首个 host/总体降级/自定义域 302 失效）；未确认 409 不改文件、确认后写盘热加载恢复并审计（`via=tenant-handle-sync`、不落整表）；成员 403；已有效再同步 409 `routing.handle-current`；停用账号自定义域与通配子域双双告警（同步不可用 409、非自定义域 409、缺失绑定 404、正常启用账号不误报）；运行期非法 `routes.json` 健康项 `error` 且保留上一份有效表，修复后恢复。

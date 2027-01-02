@@ -732,6 +732,35 @@ impl RoutingTable {
         )
     }
 
+    /// 租户自定义域精确绑定摘要 `(binding_id, host, handle)`（纯内存，与控制台/健康检查共用）：
+    /// 仅精确主机 + 显式 `handle` 的绑定；通配绑定不含固定 handle。
+    pub fn tenant_custom_domains(&self) -> Vec<(String, String, String)> {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match (&binding.host, &binding.handle) {
+                (HostSpec::Exact(host), Some(handle)) => Some((
+                    binding.id.clone(),
+                    host.clone(),
+                    handle.to_ascii_lowercase(),
+                )),
+                _ => None,
+            })
+            .collect()
+    }
+
+    /// 通配租户绑定摘要 `(binding_id, base_authority)`（`*.base[:端口]` 的 `base_authority`，纯内存）。
+    pub fn tenant_wildcard_bases(&self) -> Vec<(String, String)> {
+        self.bindings
+            .iter()
+            .filter_map(|binding| match &binding.host {
+                HostSpec::Wildcard { base_authority, .. } => {
+                    Some((binding.id.clone(), base_authority.clone()))
+                }
+                _ => None,
+            })
+            .collect()
+    }
+
     /// 请求主机是否被精确绑定或通配租户绑定命中（受限主机：只提供其绑定业务面或租户只读空间）。
     pub fn is_secondary_host(&self, host_header: Option<&str>) -> bool {
         let Some(host) = host_header.map(|value| value.trim().to_ascii_lowercase()) else {
@@ -3665,5 +3694,40 @@ mod tests {
                 .resolve("http", Some("127.0.0.1:4318"), &Method::GET, "/workspace"),
             pass()
         );
+    }
+
+    #[test]
+    fn tenant_binding_summaries_match_tenant_scope() {
+        let table = table_from(
+            r#"{
+              "schema": 1,
+              "primaryHost": "example.test",
+              "bindings": [
+                { "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" },
+                { "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" },
+                { "id": "studio", "host": "studio.example.test", "pathPrefix": "/", "surface": "studio" },
+                { "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" },
+                { "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" },
+                { "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" },
+                { "id": "tenants", "host": "*.example.test", "pathPrefix": "/", "surface": "space" },
+                { "id": "shop", "host": "shop.example.org", "pathPrefix": "/", "surface": "space", "handle": "Alice" }
+              ]
+            }"#,
+        );
+        assert_eq!(
+            table.tenant_custom_domains(),
+            vec![(
+                "shop".to_string(),
+                "shop.example.org".to_string(),
+                "alice".to_string()
+            )]
+        );
+        assert_eq!(
+            table.tenant_wildcard_bases(),
+            vec![("tenants".to_string(), "example.test".to_string())]
+        );
+        let plain = RoutingTable::built_in_defaults();
+        assert!(plain.tenant_custom_domains().is_empty());
+        assert!(plain.tenant_wildcard_bases().is_empty());
     }
 }

@@ -28,6 +28,10 @@ pub fn routes() -> Router<PlatformWebState> {
             get(routing_get).post(routing_save).delete(routing_reset),
         )
         .route("/api/console/routing/preview", post(routing_preview))
+        .route(
+            "/api/console/routing/tenant-bindings/sync-handle",
+            post(routing_sync_tenant_handle),
+        )
 }
 
 fn require_admin(session: &PlatformSession, message: &'static str) -> Result<(), Response> {
@@ -331,6 +335,294 @@ pub(crate) async fn record_routing_change_audit(
             .await;
     }
     metadata
+}
+
+/// 站点健康检查「路由与租户域」项（只读探针；控制台与宿主内置工具共用，不修改配置与账号）：
+/// - `routes.json` 运行期热加载失败（`last_error`）：`error`（仍沿用上一份有效绑定表，但重启会拒绝启动）；
+/// - 现存租户绑定中 `handle` 已不是启用账号的当前公开 handle：`warning`，给出数量、首个示例 `host`
+///   与结构化 `staleBindings`。精确自定义域绑定按绑定里的 `handle` 判定；通配 `*.base` 绑定不含固定
+///   `handle`，仅停用账号（且未被启用账号占用）的公开 handle 会推导为 `{handle}.<base>` 并 404，记为失效；
+///   启用账号改名后的旧 handle 子域仍按既有设计 302 到当前规范入口，不算失效（不误报）；
+/// - 全部有效或未启用租户绑定：`ok`。
+///
+/// 判定口径复用 `content::active_public_handle_exists` / `inactive_public_handles` 与
+/// `routing::valid_tenant_handle`，不新造口径，不在 `resolve` 中查库。
+pub(crate) async fn routing_health_check(state: &PlatformWebState) -> Value {
+    let table = state.routing.current();
+    if let Some(error) = state.routing.last_error() {
+        return super::console::health_check(
+            "routing",
+            "路由与租户域",
+            "error",
+            "config/routes.json 热加载失败，仍沿用上一份有效绑定表（重启将无法启动）".into(),
+            &format!(
+                "{error}。请在「系统 → 路由与域名」检查并重新保存，或修复 config/routes.json 后自动热加载。"
+            ),
+        );
+    }
+    let custom = table.tenant_custom_domains();
+    let wildcards = table.tenant_wildcard_bases();
+    let mut stale: Vec<Value> = Vec::new();
+    let mut stale_hosts: Vec<String> = Vec::new();
+
+    for (binding_id, host, handle) in &custom {
+        match super::content::active_public_handle_exists(state, handle).await {
+            Ok(true) => {}
+            Ok(false) => {
+                let sync_handle = sync_target_handle(state, &custom, handle)
+                    .await
+                    .ok()
+                    .flatten();
+                stale_hosts.push(host.clone());
+                stale.push(json!({
+                    "bindingId": binding_id,
+                    "host": host,
+                    "kind": "custom-domain",
+                    "handle": handle,
+                    "syncHandle": sync_handle,
+                }));
+            }
+            Err(_) => return routing_account_check_incomplete(),
+        }
+    }
+    if !wildcards.is_empty() {
+        let handles = match super::content::inactive_public_handles(state).await {
+            Ok(handles) => handles,
+            Err(_) => return routing_account_check_incomplete(),
+        };
+        for (binding_id, base) in &wildcards {
+            for handle in &handles {
+                if !super::routing::valid_tenant_handle(handle) {
+                    continue;
+                }
+                let host = format!("{handle}.{base}");
+                stale_hosts.push(host.clone());
+                stale.push(json!({
+                    "bindingId": binding_id,
+                    "host": host,
+                    "kind": "wildcard",
+                    "handle": handle,
+                    "syncHandle": Value::Null,
+                }));
+            }
+        }
+    }
+
+    if stale.is_empty() {
+        let summary = if custom.is_empty() && wildcards.is_empty() {
+            "路由绑定表正常（未启用租户绑定）".to_string()
+        } else {
+            "路由绑定表正常，租户绑定全部有效".to_string()
+        };
+        return super::console::health_check("routing", "路由与租户域", "ok", summary, "");
+    }
+    let first_host = stale_hosts.first().cloned().unwrap_or_default();
+    let mut check = super::console::health_check(
+        "routing",
+        "路由与租户域",
+        "warning",
+        format!(
+            "发现 {} 个失效租户绑定（首个：{first_host}）",
+            stale.len()
+        ),
+        "失效绑定中的 handle 已不是启用账号的当前公开 handle（账号改名、停用或不存在），对应租户主机会继续改写为 /space/{旧 handle} 后 302 或 404。请到「系统 → 路由与域名」处理：自定义域可同步 handle 或删除/替换对应绑定；停用账号子域需在账号管理恢复启用或调整账号 handle。",
+    );
+    check["staleBindings"] = Value::Array(stale);
+    check
+}
+
+fn routing_account_check_incomplete() -> Value {
+    super::console::health_check(
+        "routing",
+        "路由与租户域",
+        "warning",
+        "无法读取账号状态，租户绑定校验未完成".into(),
+        "请先确认「数据库」检查项正常；修复后重新检查站点健康。",
+    )
+}
+
+/// 陈旧自定义域绑定的同步目标：旧 handle 仅对应唯一启用账号的当前公开 handle（合法租户 label、
+/// 不等于旧 handle、未被其它绑定占用）时才可自动同步；否则返回 `None`（由管理员手动编辑或删除）。
+async fn sync_target_handle(
+    state: &PlatformWebState,
+    custom: &[(String, String, String)],
+    old_handle: &str,
+) -> Result<Option<String>, String> {
+    let candidates = super::content::current_handles_for_previous(state, old_handle).await?;
+    let unique: BTreeSet<String> = candidates
+        .into_iter()
+        .map(|value| value.trim().to_ascii_lowercase())
+        .filter(|value| !value.is_empty())
+        .collect();
+    if unique.len() != 1 {
+        return Ok(None);
+    }
+    let candidate = unique.into_iter().next().unwrap_or_default();
+    if candidate == old_handle || !super::routing::valid_tenant_handle(&candidate) {
+        return Ok(None);
+    }
+    if custom.iter().any(|(_, _, handle)| handle == &candidate) {
+        return Ok(None);
+    }
+    Ok(Some(candidate))
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+struct SyncTenantHandleRequest {
+    binding_id: String,
+    #[serde(default)]
+    confirm_dangerous: bool,
+}
+
+/// 管理员显式动作（仅实例管理员 + CSRF）：把失效自定义域绑定的 `handle` 同步为原账号改名后的
+/// 当前公开 handle。仅在 `routes.json` 模式可用；写盘复用 `write_routing_table`（原子写 Unix 0600 +
+/// 热加载），危险变更（`tenant-domain`）需 `confirmDangerous: true`，审计复用
+/// `record_routing_change_audit`（仅元信息、`via: "tenant-handle-sync"`，不落整表）。
+async fn routing_sync_tenant_handle(
+    State(state): State<PlatformWebState>,
+    Extension(session): Extension<PlatformSession>,
+    Extension(request_ctx): Extension<RequestContext>,
+    Json(request): Json<SyncTenantHandleRequest>,
+) -> Response {
+    if let Err(response) = require_admin(&session, "仅实例管理员可同步租户绑定 handle")
+    {
+        return response;
+    }
+    if state.routing.env_locked() {
+        return env_lock_error();
+    }
+    if state.routing.source() != RoutingSource::RoutesFile {
+        return json_error(
+            StatusCode::CONFLICT,
+            "routing.not-configured",
+            "当前未使用 config/routes.json（内置默认或环境变量模式），没有可同步的自定义域绑定",
+        );
+    }
+    let old_table = state.routing.current();
+    let old_view = old_table.to_view();
+    let custom = old_table.tenant_custom_domains();
+    let Some((_, host, old_handle)) = custom
+        .iter()
+        .find(|(id, _, _)| id == &request.binding_id)
+        .cloned()
+    else {
+        if old_view
+            .bindings
+            .iter()
+            .any(|binding| binding.id == request.binding_id)
+        {
+            return json_error(
+                StatusCode::CONFLICT,
+                "routing.sync-not-applicable",
+                "仅带 handle 的精确自定义域绑定支持同步 handle",
+            );
+        }
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "routing.binding-not-found",
+            "路由绑定不存在",
+        );
+    };
+    match super::content::active_public_handle_exists(&state, &old_handle).await {
+        Ok(true) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "routing.handle-current",
+                "该绑定的 handle 已是启用账号的当前公开 handle，无需同步",
+            )
+        }
+        Ok(false) => {}
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "routing.db",
+                "读取账号状态失败，未修改 config/routes.json",
+            )
+        }
+    }
+    let candidate = match sync_target_handle(&state, &custom, &old_handle).await {
+        Ok(Some(candidate)) => candidate,
+        Ok(None) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "routing.handle-sync-unavailable",
+                "找不到唯一的当前 handle（账号可能已停用、当前 handle 不能作为租户映射，或新 handle 已被其它绑定占用）；请在「系统 → 路由与域名」手动编辑 handle 或删除该绑定",
+            )
+        }
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "routing.db",
+                "读取账号状态失败，未修改 config/routes.json",
+            )
+        }
+    };
+    let mut next_view = old_view.clone();
+    let Some(binding) = next_view
+        .bindings
+        .iter_mut()
+        .find(|binding| binding.id == request.binding_id)
+    else {
+        return json_error(
+            StatusCode::NOT_FOUND,
+            "routing.binding-not-found",
+            "路由绑定不存在",
+        );
+    };
+    binding.handle = Some(candidate);
+    let raw = match serde_json::to_string_pretty(&next_view) {
+        Ok(raw) => raw,
+        Err(_) => {
+            return json_error(
+                StatusCode::INTERNAL_SERVER_ERROR,
+                "routing.io",
+                "序列化路由绑定表失败",
+            )
+        }
+    };
+    let next_table = match RoutingTable::from_json(&raw) {
+        Ok(table) => table,
+        Err(message) => {
+            return json_error(
+                StatusCode::CONFLICT,
+                "routing.handle-sync-conflict",
+                format!("同步后的绑定表未通过校验：{message}"),
+            )
+        }
+    };
+    let dangers = old_table.dangerous_changes(&next_table);
+    if !dangers.is_empty() && !request.confirm_dangerous {
+        return (
+            StatusCode::CONFLICT,
+            Json(json!({
+                "code": "routing.confirm-required",
+                "error": "同步 handle 属于危险变更，请二次确认后再提交（confirmDangerous=true）",
+                "dangers": dangers,
+            })),
+        )
+            .into_response();
+    }
+    if let Err(message) = write_routing_table(&state, &next_table) {
+        return json_error(StatusCode::INTERNAL_SERVER_ERROR, "routing.io", message);
+    }
+    let new_view = next_table.to_view();
+    let mut extra = Map::new();
+    extra.insert("via".to_string(), json!("tenant-handle-sync"));
+    extra.insert("bindingId".to_string(), json!(request.binding_id));
+    extra.insert("host".to_string(), json!(host));
+    record_routing_change_audit(
+        &state,
+        &session,
+        &request_ctx,
+        &old_view,
+        &new_view,
+        &dangers,
+        request.confirm_dangerous,
+        Some(extra),
+    )
+    .await;
+    Json(routing_view(&state)).into_response()
 }
 
 async fn routing_reset(

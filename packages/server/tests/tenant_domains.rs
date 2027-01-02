@@ -383,6 +383,33 @@ fn main_routes() -> String {
     .to_string()
 }
 
+/// `main_routes()` 的绑定 + 额外租户绑定（用于健康检查/同步 handle 测试）。
+fn routes_with_tenant_bindings(extra_bindings: &[&str]) -> String {
+    let mut bindings = vec![
+        r#"{ "id": "site", "host": "example.test", "pathPrefix": "/", "surface": "public-site" }"#,
+        r#"{ "id": "space", "host": "example.test", "pathPrefix": "/space", "surface": "space" }"#,
+        r#"{ "id": "studio", "host": "studio.example.test", "pathPrefix": "/", "surface": "studio" }"#,
+        r#"{ "id": "account", "host": "example.test", "pathPrefix": "/account", "surface": "account" }"#,
+        r#"{ "id": "workspace", "host": "example.test", "pathPrefix": "/workspace", "surface": "workspace" }"#,
+        r#"{ "id": "console", "host": "example.test", "pathPrefix": "/console", "surface": "console" }"#,
+        r#"{ "id": "tenants", "host": "*.example.test", "pathPrefix": "/", "surface": "space" }"#,
+    ];
+    bindings.extend_from_slice(extra_bindings);
+    format!(
+        "{{\n  \"schema\": 1,\n  \"primaryHost\": \"example.test\",\n  \"bindings\": [\n    {}\n  ]\n}}",
+        bindings.join(",\n    ")
+    )
+}
+
+fn health_check<'a>(health: &'a Value, id: &str) -> &'a Value {
+    health["checks"]
+        .as_array()
+        .unwrap_or_else(|| panic!("健康响应缺少 checks：{health}"))
+        .iter()
+        .find(|check| check["id"] == id)
+        .unwrap_or_else(|| panic!("缺少健康检查项 {id}：{health}"))
+}
+
 fn write_routes(site: &Path, raw: &str) {
     thread::sleep(Duration::from_millis(20));
     fs::write(site.join("config").join("routes.json"), raw).unwrap();
@@ -1672,4 +1699,319 @@ async fn migration_v16_to_v17_creates_tenant_domain_requests_table() {
         )
         .await
         .unwrap();
+}
+
+// -------------------- 测试 6：租户域收口（健康检查 + 同步 handle + 审计） --------------------
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn tenant_binding_health_sync_handle_stale_detection_and_audit() {
+    let db = match TestDatabase::create().await {
+        Ok(Some(db)) => db,
+        Ok(None) => {
+            eprintln!(
+                "跳过 tenant_binding_health_sync_handle_stale_detection_and_audit：未配置 PostgreSQL 测试环境"
+            );
+            return;
+        }
+        Err(error) => panic!("准备 PostgreSQL 测试环境失败：{error}"),
+    };
+    let tmp = tempdir().unwrap();
+    let site: PathBuf = tmp.path().join("site");
+    let (_guard, port) = spawn_site_env(&site, &[], None);
+    install_site(port, &db, ADMIN_USERNAME, ADMIN_PASSWORD);
+    // 租户绑定：通配 *.example.test + 自定义域 shop.example.org（handle=alice）；先落盘再以主域名登录。
+    let routes_with_custom = routes_with_tenant_bindings(&[
+        r#"{ "id": "tenant-domain-shop", "host": "shop.example.org", "pathPrefix": "/", "surface": "space", "canonical": true, "handle": "alice" }"#,
+    ]);
+    write_routes(&site, &routes_with_custom);
+    let admin = login(port, APEX, ADMIN_USERNAME, ADMIN_PASSWORD);
+    create_member(port, &admin, "alice", MEMBER_PASSWORD);
+    create_member(port, &admin, "bob", MEMBER_PASSWORD);
+    let alice = login(port, APEX, "alice", MEMBER_PASSWORD);
+
+    // 配置完整 SMTP，使总体健康状态可达到 ok（便于观察路由项引发的降级）。
+    let smtp_body = json!({
+        "host": "127.0.0.1",
+        "port": 2525,
+        "security": "none",
+        "username": "mailer",
+        "password": "Health-Smtp-Pass-2026",
+        "clearPassword": false,
+        "fromAddress": "noreply@example.com",
+        "fromName": "",
+        "notifyAddress": "alerts@example.com",
+    });
+    let (status, _, body) = admin_post(port, "/api/console/smtp", &smtp_body, &admin);
+    assert_eq!(status, 200, "{body}");
+
+    // 1) 初始：正常租户绑定不误报（alice/bob 均为启用账号，自定义域 handle 为 alice 当前 handle）。
+    let (status, _, body) = admin_get(port, "/api/console/health", &admin);
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    let routing = health_check(&health, "routing");
+    assert_eq!(routing["label"], "路由与租户域", "{routing}");
+    assert_eq!(routing["status"], "ok", "{routing}");
+    assert!(routing.get("staleBindings").is_none(), "{routing}");
+    assert_eq!(health_check(&health, "database")["status"], "ok");
+    assert_eq!(health_check(&health, "disk")["status"], "ok");
+    assert_eq!(health_check(&health, "smtp")["status"], "ok");
+    assert_eq!(health_check(&health, "backup")["status"], "ok");
+    assert_eq!(health_check(&health, "maintenance")["status"], "ok");
+    assert_eq!(health["status"], "ok", "{body}");
+    let (status, _, _) = get(port, "shop.example.org", "/", &[]);
+    assert_eq!(status, 200, "初始自定义域应正常服务");
+
+    // 2) alice 改名为 alice-new：绑定仍是旧 handle → 自定义域静默失效（302 离开自定义域）。
+    let (status, _, body) = member_post(
+        port,
+        APEX,
+        "/api/account/profile",
+        &json!({ "handle": "alice-new", "displayName": "Alice", "bio": "" }),
+        &alice,
+    );
+    assert_eq!(status, 200, "改名失败：{body}");
+    let (status, head, _) = get(port, "shop.example.org", "/", &[]);
+    assert_eq!(status, 302, "旧 handle 的自定义域应 302 离开：{head}");
+    assert!(
+        header_line(&head, "location").contains("alice-new.example.test"),
+        "旧 handle 应跳到新 handle 的租户入口：{head}"
+    );
+
+    // 健康检查：routing 项 warning + 数量/首个示例 host + 结构化 staleBindings（含可同步目标）。
+    let (status, _, body) = admin_get(port, "/api/console/health", &admin);
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    let routing = health_check(&health, "routing");
+    assert_eq!(routing["status"], "warning", "{routing}");
+    assert_eq!(
+        health["status"], "warning",
+        "总体状态应随路由告警降级：{body}"
+    );
+    let summary = routing["summary"].as_str().unwrap();
+    assert!(
+        summary.contains('1') && summary.contains("shop.example.org"),
+        "摘要应给出数量与首个示例 host：{summary}"
+    );
+    let detail = routing["detail"].as_str().unwrap();
+    assert!(
+        detail.contains("系统 → 路由与域名"),
+        "处理建议应指引到路由与域名页：{detail}"
+    );
+    let stale = routing["staleBindings"].as_array().unwrap();
+    assert_eq!(
+        stale.len(),
+        1,
+        "仅陈旧自定义域绑定告警，bob 正常不误报：{routing}"
+    );
+    assert_eq!(stale[0]["bindingId"], "tenant-domain-shop");
+    assert_eq!(stale[0]["host"], "shop.example.org");
+    assert_eq!(stale[0]["kind"], "custom-domain");
+    assert_eq!(stale[0]["handle"], "alice");
+    assert_eq!(stale[0]["syncHandle"], "alice-new");
+
+    // 3) 管理员同步动作：成员 403、缺确认 409、确认后写盘（0600/原子写由 write_routing_table 复用）+ 热加载。
+    let sync_body = json!({ "bindingId": "tenant-domain-shop", "confirmDangerous": true });
+    let (status, _, body) = member_post(
+        port,
+        APEX,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &sync_body,
+        &alice,
+    );
+    assert_eq!(status, 403, "{body}");
+    assert_eq!(json_body(&body)["code"], "console.forbidden");
+    let (status, _, body) = admin_post(
+        port,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &json!({ "bindingId": "tenant-domain-shop", "confirmDangerous": false }),
+        &admin,
+    );
+    assert_eq!(status, 409, "{body}");
+    let parsed = json_body(&body);
+    assert_eq!(parsed["code"], "routing.confirm-required", "{parsed}");
+    assert!(
+        parsed["dangers"]
+            .as_array()
+            .is_some_and(|dangers| dangers.iter().any(|kind| kind == "tenant-domain")),
+        "{parsed}"
+    );
+    let before = fs::read_to_string(site.join("config").join("routes.json")).unwrap();
+    assert!(
+        before.contains("\"handle\": \"alice\""),
+        "未确认时不得改写文件：{before}"
+    );
+    let (status, _, body) = admin_post(
+        port,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &sync_body,
+        &admin,
+    );
+    assert_eq!(status, 200, "同步 handle 失败：{body}");
+    let parsed = json_body(&body);
+    let synced = parsed["table"]["bindings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|binding| binding["id"] == "tenant-domain-shop")
+        .unwrap_or_else(|| panic!("响应缺少绑定：{parsed}"));
+    assert_eq!(synced["handle"], "alice-new", "{synced}");
+    let after = fs::read_to_string(site.join("config").join("routes.json")).unwrap();
+    assert!(after.contains("\"handle\": \"alice-new\""), "{after}");
+    assert!(!after.contains("\"handle\": \"alice\""), "{after}");
+    // 热加载：自定义域立即恢复服务且 canonical 指向自定义域。
+    let (status, head, body) = get(port, "shop.example.org", "/", &[]);
+    assert_eq!(status, 200, "同步后自定义域应热加载恢复：{head}");
+    assert!(
+        body.contains("shop.example.org"),
+        "自定义域页面 canonical 应指向自定义域：{body}"
+    );
+    // 再次查询健康：恢复正常（通配下启用账号改名后的旧子域按设计 302，不算失效）。
+    let (status, _, body) = admin_get(port, "/api/console/health", &admin);
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    assert_eq!(health_check(&health, "routing")["status"], "ok", "{body}");
+    assert_eq!(health["status"], "ok", "{body}");
+    // 幂等：已有效的绑定再同步返回 409 routing.handle-current，不改文件。
+    let (status, _, body) = admin_post(
+        port,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &sync_body,
+        &admin,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.handle-current");
+
+    // 审计：复用 record_routing_change_audit，仅元信息（via=tenant-handle-sync、不落整表）。
+    let (status, _, body) = admin_get(
+        port,
+        "/api/console/audit?action=routing.binding.&limit=50",
+        &admin,
+    );
+    assert_eq!(status, 200, "{body}");
+    let events = json_body(&body)["events"]
+        .as_array()
+        .cloned()
+        .unwrap_or_default();
+    let sync_event = events
+        .iter()
+        .find(|event| {
+            event["action"] == "routing.binding.update"
+                && event["detail"]["via"] == "tenant-handle-sync"
+        })
+        .unwrap_or_else(|| panic!("缺少同步 handle 审计：{events:?}"));
+    assert_eq!(sync_event["detail"]["bindingId"], "tenant-domain-shop");
+    assert_eq!(sync_event["detail"]["host"], "shop.example.org");
+    assert_eq!(sync_event["detail"]["updatedCount"], 1);
+    assert_eq!(sync_event["detail"]["confirmDangerous"], true);
+    assert!(
+        sync_event["detail"]["bindingFieldKeys"]
+            .as_array()
+            .is_some_and(|keys| keys.iter().any(|key| key == "handle")),
+        "{sync_event}"
+    );
+    assert!(
+        sync_event["detail"]["dangerousKinds"]
+            .as_array()
+            .is_some_and(|kinds| kinds.iter().any(|kind| kind == "tenant-domain")),
+        "{sync_event}"
+    );
+    let detail_obj = sync_event["detail"].as_object().unwrap();
+    assert!(!detail_obj.contains_key("table"));
+    assert!(!detail_obj.contains_key("bindings"));
+    let event_text = serde_json::to_string(sync_event).unwrap();
+    assert!(
+        !event_text.contains("studio.example.test") && !event_text.contains("*.example.test"),
+        "审计不得落整表：{event_text}"
+    );
+
+    // 4) 停用 alice-new：自定义域绑定 + 通配下停用账号子域均告警；同步目标不可用。
+    let (status, _, body) = admin_post(
+        port,
+        "/api/platform/admin/accounts/alice/disabled",
+        &json!({ "disabled": true }),
+        &admin,
+    );
+    assert_eq!(status, 200, "停用账号失败：{body}");
+    let (status, _, _) = get(port, "shop.example.org", "/", &[]);
+    assert_eq!(status, 404, "账号停用后自定义域应 404");
+    let (status, _, body) = admin_get(port, "/api/console/health", &admin);
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    let routing = health_check(&health, "routing");
+    assert_eq!(routing["status"], "warning", "{routing}");
+    assert_eq!(health["status"], "warning", "{body}");
+    let summary = routing["summary"].as_str().unwrap();
+    assert!(
+        summary.contains('2') && summary.contains("shop.example.org"),
+        "停用后应计 2 个失效绑定且首个为自定义域：{summary}"
+    );
+    let stale = routing["staleBindings"].as_array().unwrap();
+    assert_eq!(stale.len(), 2, "{routing}");
+    assert_eq!(stale[0]["kind"], "custom-domain");
+    assert_eq!(stale[0]["host"], "shop.example.org");
+    assert_eq!(stale[0]["handle"], "alice-new");
+    assert!(stale[0]["syncHandle"].is_null(), "{stale:?}");
+    assert_eq!(stale[1]["kind"], "wildcard");
+    assert_eq!(stale[1]["bindingId"], "tenants");
+    assert_eq!(stale[1]["host"], "alice-new.example.test");
+    assert_eq!(stale[1]["handle"], "alice-new");
+    assert!(stale[1]["syncHandle"].is_null());
+    // 停用账号对应的通配子域确实 404；正常启用账号 bob 的子域仍 200（不误报）。
+    let (status, _, _) = get(port, "alice-new.example.test", "/", &[]);
+    assert_eq!(status, 404);
+    let (status, _, _) = get(port, "bob.example.test", "/", &[]);
+    assert_eq!(status, 200);
+    // 同步动作：账号停用无唯一当前 handle → 409 routing.handle-sync-unavailable；非自定义域绑定 → 409/404。
+    let (status, _, body) = admin_post(
+        port,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &sync_body,
+        &admin,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.handle-sync-unavailable");
+    let (status, _, body) = admin_post(
+        port,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &json!({ "bindingId": "tenants", "confirmDangerous": true }),
+        &admin,
+    );
+    assert_eq!(status, 409, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.sync-not-applicable");
+    let (status, _, body) = admin_post(
+        port,
+        "/api/console/routing/tenant-bindings/sync-handle",
+        &json!({ "bindingId": "missing-binding", "confirmDangerous": true }),
+        &admin,
+    );
+    assert_eq!(status, 404, "{body}");
+    assert_eq!(json_body(&body)["code"], "routing.binding-not-found");
+
+    // 5) routes.json 运行期非法：健康项 error（仍沿用上一份有效表），修复后恢复 warning。
+    let saved = fs::read_to_string(site.join("config").join("routes.json")).unwrap();
+    thread::sleep(Duration::from_millis(30));
+    fs::write(site.join("config").join("routes.json"), "{ not valid json").unwrap();
+    let (status, _, body) = admin_get(port, "/api/console/health", &admin);
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    let routing = health_check(&health, "routing");
+    assert_eq!(routing["status"], "error", "{routing}");
+    assert_eq!(health["status"], "error", "{body}");
+    assert!(
+        routing["summary"].as_str().unwrap().contains("热加载失败"),
+        "{routing}"
+    );
+    assert!(routing.get("staleBindings").is_none(), "{routing}");
+    let (status, _, _) = get(port, "bob.example.test", "/", &[]);
+    assert_eq!(status, 200, "运行期非法配置应保留上一份有效绑定表");
+    thread::sleep(Duration::from_millis(30));
+    fs::write(site.join("config").join("routes.json"), &saved).unwrap();
+    let (status, _, body) = admin_get(port, "/api/console/health", &admin);
+    assert_eq!(status, 200, "{body}");
+    let health = json_body(&body);
+    assert_eq!(
+        health_check(&health, "routing")["status"],
+        "warning",
+        "{body}"
+    );
 }

@@ -3354,6 +3354,9 @@ mod tests {
             "'路由绑定已保存并热加载生效': 'Route bindings saved and hot-reloaded'",
             "'删除或更换 canonical 绑定（该业务面规范入口会改变）': 'Remove or replace a canonical binding (the surface canonical entry changes)'",
             "'自定义域名': 'Custom domain'",
+            "'路由与租户域': 'Routing & tenant domains'",
+            "'同步租户绑定 handle': 'Sync tenant binding handle'",
+            "'已同步租户绑定 handle 并热加载生效': 'Tenant binding handle synced and hot-reloaded'",
             "'批准自定义域申请': 'Approve custom domain request'",
             "'拒绝自定义域申请': 'Reject custom domain request'",
         ] {
